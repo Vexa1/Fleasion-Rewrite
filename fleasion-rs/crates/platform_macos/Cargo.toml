@@ -1,0 +1,31 @@
+[package]
+name = "fleasion-platform-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "macOS integration: Roblox paths, helper daemon, launches and autostart"
+
+[dependencies]
+fleasion-core.workspace = true
+# Shared env-proxy constants (hosts, variable names, loopback port).
+fleasion-proxy.workspace = true
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+x509-parser = { version = "0.16", default-features = false }
+
+# GitHub update check. Pure-Rust TLS: the provider is installed explicitly,
+# so neither OpenSSL nor ring (no C toolchain) enters the build.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-provider-rustcrypto-pq = "0.1"
+
+# Restart-handoff tokens (16 random bytes, hex encoded).
+getrandom = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

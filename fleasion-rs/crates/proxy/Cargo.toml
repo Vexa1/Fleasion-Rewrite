@@ -1,0 +1,51 @@
+[package]
+name = "fleasion-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Local HTTPS interceptor and asset pipeline for Fleasion"
+
+[dependencies]
+fleasion-core.workspace = true
+
+# Certificates: rcgen builds the X.509 structures, p256 signs them. rcgen runs
+# without a crypto backend so no C toolchain is needed to cross-compile.
+rcgen = { version = "0.13", default-features = false, features = ["pem"] }
+p256 = { version = "0.13", features = ["pem", "pkcs8"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha1 = "0.10"
+x509-parser = { version = "0.16", default-features = false }
+time = "0.3"
+
+# Proxy runtime: tokio + hyper for HTTP/1.1, tokio-rustls on the pure-Rust
+# rustls provider. No ring/aws-lc-rs, so no C toolchain is required.
+tokio = { version = "1", features = ["net", "io-util", "macros", "rt", "sync", "time"] }
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+rustls-provider-rustcrypto-pq = "0.1"
+webpki-roots = "1"
+
+# Body codecs: gzip/deflate via miniz_oxide, brotli in pure Rust.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli = "8"
+
+# Asset addons: batch/replacement JSON and cache digests.
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+
+# Auto Replace rules, proxy URLs and traffic-log captures (all pure Rust).
+regex = "1"
+url = "2"
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

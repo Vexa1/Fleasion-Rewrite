@@ -1,0 +1,123 @@
+name: Rust Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish macOS x86_64
+    runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '10.15'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Intel Rust target
+        run: rustup target add x86_64-apple-darwin
+
+      - name: Resolve version and tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' fleasion-rs/Cargo.toml | head -n 1)"
+          if [[ -z "$version" ]]; then
+            echo "::error::Could not read the workspace version from fleasion-rs/Cargo.toml."
+            exit 1
+          fi
+          tag="v${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${tag} from fleasion-rs/Cargo.toml."
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "${tag}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match fleasion-rs/Cargo.toml version ${tag}."
+            exit 1
+          fi
+
+      - name: Build app, zip and dmg
+        working-directory: fleasion-rs
+        shell: bash
+        run: bash build.sh
+
+      - name: Verify architecture and minimum macOS version
+        working-directory: fleasion-rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="dist/Fleasion.app/Contents/MacOS/Fleasion"
+          test -x "$binary"
+          archs="$(lipo -archs "$binary")"
+          echo "Architectures: ${archs}"
+          if [[ "${archs}" != *x86_64* ]]; then
+            echo "::error::Expected an x86_64 binary, got: ${archs}"
+            exit 1
+          fi
+          min_macos="$(otool -l "$binary" | awk '
+            $1 == "cmd" && $2 == "LC_BUILD_VERSION" { build = 1; next }
+            build && $1 == "minos" { print $2; exit }
+            $1 == "cmd" && $2 == "LC_VERSION_MIN_MACOSX" { legacy = 1; next }
+            legacy && $1 == "version" { print $2; exit }
+          ')"
+          if [[ -z "$min_macos" ]]; then
+            echo "::error::Could not read the minimum macOS version from ${binary}."
+            exit 1
+          fi
+          echo "Minimum macOS version: ${min_macos}"
+          if awk -v version="$min_macos" 'BEGIN {
+            split(version, parts, ".")
+            major = parts[1] + 0
+            minor = (2 in parts) ? parts[2] + 0 : 0
+            exit (major > 10 || (major == 10 && minor > 15)) ? 0 : 1
+          }'; then
+            echo "::error::Binary requires macOS ${min_macos}, above the 10.15 target."
+            exit 1
+          fi
+          ls -lh dist/*.dmg dist/*.zip
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.version.outputs.tag }}"
+          version="${{ steps.version.outputs.version }}"
+          dmg="fleasion-rs/dist/Fleasion-${version}-macOS-x86_64.dmg"
+          zip="fleasion-rs/dist/Fleasion-${version}-macOS-x86_64.zip"
+          test -f "$dmg"
+          test -f "$zip"
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<'EOF'
+          ## What's new
+          - Rust rewrite of the Fleasion core for Intel Macs
+          - Live config-folder import and a config-root CLI override
+          - Real Roblox cache clearing from the tray
+
+          **Requirements:** macOS 10.15.7+ (x86_64 only)
+
+          **First launch:** right-click the app and choose **Open**.
+          EOF
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber "$dmg" "$zip"
+            gh release edit "$tag" \
+              --title "Fleasion Rust ${tag}" \
+              --notes-file "$notes"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            gh release create "$tag" \
+              --title "Fleasion Rust ${tag}" \
+              --notes-file "$notes" \
+              "$dmg" "$zip"
+          else
+            gh release create "$tag" \
+              --target "$GITHUB_SHA" \
+              --title "Fleasion Rust ${tag}" \
+              --notes-file "$notes" \
+              "$dmg" "$zip"
+          fi

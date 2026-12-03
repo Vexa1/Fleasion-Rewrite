@@ -1,0 +1,41 @@
+[package]
+name = "fleasion-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "eframe/egui dashboard, tray and asset viewers for Fleasion"
+
+[dependencies]
+fleasion-core.workspace = true
+fleasion-proxy.workspace = true
+
+# Dashboard window: eframe on the glow (OpenGL) backend. No wgpu, no C
+# toolchain; the default fonts keep the binary self-contained.
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts", "x11"] }
+
+# Background proxy runtime and the channels the UI talks to it over.
+tokio = { version = "1", features = ["rt", "sync", "time", "net"] }
+
+# Config profiles and replacement rules are JSON, shared with the Python app.
+serde_json = { version = "1.0", features = ["preserve_order"] }
+
+# Scraper previews: image decoding is pure Rust (png/jpeg/gif/webp/bmp).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+
+# Scraper audio previews use rodio/CoreAudio on macOS only; no Linux audio
+# development packages are needed to build or test the rest of the dashboard.
+[target.'cfg(target_os = "macos")'.dependencies]
+rodio = "0.21"
+# Menu-bar icon and right-click menu. No libxdo default feature: this build is
+# macOS-only and stays pure Rust.
+tray-icon = { version = "0.19", default-features = false }
+# Per-flag/action global hotkeys through Carbon RegisterEventHotKey.
+global-hotkey = "0.6"
+# macOS login item + GitHub release checks.
+fleasion-platform-macos.workspace = true
+
+
+[dev-dependencies]
+tempfile = "3"

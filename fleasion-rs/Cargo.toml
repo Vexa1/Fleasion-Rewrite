@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/proxy",
+    "crates/platform_macos",
+    "crates/gui",
+    "crates/fleasion",
+]
+default-members = ["crates/fleasion"]
+
+[workspace.package]
+version = "2.4.2"
+edition = "2021"
+rust-version = "1.80"
+authors = ["Fleasion contributors", "Fleasion Rust port"]
+repository = "https://github.com/Vexa1/Fleasion-Rewrite"
+
+[workspace.dependencies]
+fleasion-core = { path = "crates/core" }
+fleasion-proxy = { path = "crates/proxy" }
+fleasion-platform-macos = { path = "crates/platform_macos" }
+
+# Low-memory build settings for the 8 GB mid-2012 MacBook Pro.
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

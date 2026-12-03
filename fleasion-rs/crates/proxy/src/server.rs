@@ -1,0 +1,988 @@
+//! The local HTTP/1.1 interception proxy.
+//!
+//! Behaviour mirrors `FleasionProxy` in `src/fleasion/proxy/server.py`:
+//!
+//! * only `CONNECT` is accepted (anything else is `403 Forbidden`);
+//! * `CONNECT host:443` for one of the intercepted Roblox hosts is answered
+//!   with `200 Connection Established`, then the client's TLS session is
+//!   terminated locally with a leaf certificate from our CA and the decrypted
+//!   HTTP/1.1 requests are forwarded upstream;
+//! * every other `CONNECT` is a plain TCP tunnel: bytes are copied in both
+//!   directions and never decrypted.
+//!
+//! Unlike Python's `asyncio` listener, this one is `tokio`-based and exposes an
+//! explicit start/stop pair with a graceful shutdown that stops accepting,
+//! closes the listener and waits for in-flight connections.
+
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{header, HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::upgrade;
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::body_codec::Encoding;
+use crate::ca::CertificateAuthority;
+use crate::error::ProxyError;
+use crate::{tls, ENV_PROXY_PORT, INTERCEPTED_HOSTS};
+
+/// Default loopback address for the env-proxy listener.
+///
+/// [`ENV_PROXY_PORT`] is unprivileged, so no helper or root rights are needed.
+#[must_use]
+pub fn default_bind_addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], ENV_PROXY_PORT))
+}
+
+/// Request metadata handed to a [`ResponseInterceptor`].
+#[derive(Debug)]
+pub struct ResponseContext<'a> {
+    /// Host the client connected to (the `CONNECT` target).
+    pub host: &'a str,
+    /// Request method.
+    pub method: &'a Method,
+    /// Request path and query.
+    pub path: &'a str,
+    /// Response `Content-Type`, if the server sent one.
+    pub content_type: Option<&'a str>,
+}
+
+/// Seam for rewriting intercepted response bodies.
+///
+/// The proxy decodes `gzip`/`deflate`/`br` bodies before calling this and
+/// re-encodes whatever comes back with the same codec, so implementations only
+/// ever see plaintext bytes. Returning `None` leaves the response untouched.
+pub trait ResponseInterceptor: Send + Sync {
+    /// Rewrite a decoded response body, or return `None` to keep the original.
+    fn rewrite(&self, context: &ResponseContext<'_>, body: Vec<u8>) -> Option<Vec<u8>>;
+}
+
+impl<F> ResponseInterceptor for F
+where
+    F: Fn(&ResponseContext<'_>, Vec<u8>) -> Option<Vec<u8>> + Send + Sync,
+{
+    fn rewrite(&self, context: &ResponseContext<'_>, body: Vec<u8>) -> Option<Vec<u8>> {
+        self(context, body)
+    }
+}
+
+/// Redirect intercepted upstream traffic to a fixed socket.
+///
+/// This is the hook the tests use to run a loopback upstream instead of the
+/// real Roblox hosts; the GUI never sets it.
+#[derive(Clone, Debug)]
+pub struct UpstreamOverride {
+    /// Address every intercepted request is sent to.
+    pub addr: SocketAddr,
+    /// Skip TLS for the override (the loopback test upstream is plain HTTP).
+    pub plaintext: bool,
+}
+
+/// Runtime configuration for the interception proxy.
+#[derive(Clone)]
+pub struct ProxyConfig {
+    /// Address to listen on. Use port 0 to let the OS pick one.
+    pub bind_addr: SocketAddr,
+    /// Hosts whose `CONNECT host:443` is TLS-terminated.
+    pub intercepted_hosts: BTreeSet<String>,
+    /// Optional response body rewriter.
+    pub interceptor: Option<Arc<dyn ResponseInterceptor>>,
+    /// Test/tooling override for the upstream connection.
+    pub upstream_override: Option<UpstreamOverride>,
+    /// Maximum request or response body the proxy will buffer, in bytes.
+    pub max_body_bytes: usize,
+    /// TCP connect timeout for upstream and tunnel sockets.
+    pub connect_timeout: Duration,
+    /// Client-facing TLS handshake timeout.
+    pub tls_handshake_timeout: Duration,
+    /// How long `shutdown` waits for in-flight connections before closing them.
+    pub shutdown_grace: Duration,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: default_bind_addr(),
+            intercepted_hosts: INTERCEPTED_HOSTS
+                .iter()
+                .map(|host| (*host).to_owned())
+                .collect(),
+            interceptor: None,
+            upstream_override: None,
+            max_body_bytes: 64 * 1024 * 1024,
+            connect_timeout: Duration::from_secs(10),
+            tls_handshake_timeout: Duration::from_secs(15),
+            shutdown_grace: Duration::from_secs(3),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("intercepted_hosts", &self.intercepted_hosts)
+            .field("interceptor", &self.interceptor.is_some())
+            .field("upstream_override", &self.upstream_override)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("tls_handshake_timeout", &self.tls_handshake_timeout)
+            .field("shutdown_grace", &self.shutdown_grace)
+            .finish()
+    }
+}
+
+/// A started proxy: holds the listener task and the shutdown channel.
+pub struct RunningProxy {
+    local_addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+    accept: Option<JoinHandle<Result<(), ProxyError>>>,
+}
+
+impl RunningProxy {
+    /// Address the listener is bound to (with the real port when port 0 was
+    /// requested).
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Port the listener is bound to.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.local_addr.port()
+    }
+
+    /// Stop accepting, close the listener and wait for in-flight connections.
+    pub async fn shutdown(mut self) -> Result<(), ProxyError> {
+        let _ = self.shutdown.send(true);
+        let Some(accept) = self.accept.take() else {
+            return Ok(());
+        };
+        match accept.await {
+            Ok(result) => result,
+            Err(error) => Err(ProxyError::Config(format!(
+                "proxy listener task failed: {error}"
+            ))),
+        }
+    }
+}
+
+impl Drop for RunningProxy {
+    fn drop(&mut self) {
+        // Ask the listener to stop; the task then drains tracked connections
+        // and exits on its own.
+        let _ = self.shutdown.send(true);
+    }
+}
+
+/// Start the interception proxy and return a handle that stops it.
+pub async fn start(
+    ca: Arc<CertificateAuthority>,
+    config: ProxyConfig,
+) -> Result<RunningProxy, ProxyError> {
+    let client_config = tls::client_config()?;
+    let listener = TcpListener::bind(config.bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let (shutdown, mut shutdown_rx) = watch::channel(false);
+    let grace = config.shutdown_grace;
+    let tasks: Arc<Mutex<JoinSet<()>>> = Arc::new(Mutex::new(JoinSet::new()));
+    let context = Context {
+        ca,
+        config: Arc::new(config),
+        client_config,
+        tasks: Arc::clone(&tasks),
+    };
+
+    let accept = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _peer)) => {
+                            let child = context.clone();
+                            context
+                                .spawn_task(async move { child.serve(stream).await })
+                                .await;
+                        }
+                        Err(error) => return Err(ProxyError::Io(error)),
+                    }
+                }
+            }
+        }
+        // Closing the listener first means new connections fail immediately
+        // rather than sitting in the accept backlog.
+        drop(listener);
+        let mut set = tasks.lock().await;
+        let drained = timeout(grace, async { while set.join_next().await.is_some() {} }).await;
+        if drained.is_err() {
+            // Long-lived tunnels would otherwise pin the process open forever.
+            set.abort_all();
+            while set.join_next().await.is_some() {}
+        }
+        Ok(())
+    });
+
+    Ok(RunningProxy {
+        local_addr,
+        shutdown,
+        accept: Some(accept),
+    })
+}
+
+#[derive(Clone)]
+struct Context {
+    ca: Arc<CertificateAuthority>,
+    config: Arc<ProxyConfig>,
+    client_config: Arc<rustls::ClientConfig>,
+    tasks: Arc<Mutex<JoinSet<()>>>,
+}
+
+impl Context {
+    async fn spawn_task<F>(&self, task: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.tasks.lock().await.spawn(task);
+    }
+
+    async fn serve(self, stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
+        let service = service_fn(move |request| {
+            let context = self.clone();
+            async move { Ok::<_, Infallible>(context.handle(request).await) }
+        });
+        // `with_upgrades` hands the raw socket to `hyper::upgrade::on` after
+        // the CONNECT response has been written.
+        let connection = http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades();
+        let _ = connection.await;
+    }
+
+    async fn handle(&self, mut request: Request<Incoming>) -> Response<Full<Bytes>> {
+        if request.method() != Method::CONNECT {
+            // Python's explicit proxy only ever serves CONNECT.
+            return plain(StatusCode::FORBIDDEN, Some("Connection: close"));
+        }
+        let Some(target) = parse_target(request.uri()) else {
+            return plain(StatusCode::BAD_REQUEST, Some("Connection: close"));
+        };
+        let on_upgrade = upgrade::on(&mut request);
+
+        if self.should_intercept(&target.host, target.port) {
+            let context = self.clone();
+            self.spawn_task(async move {
+                context
+                    .serve_intercepted(on_upgrade, target.host, target.port)
+                    .await;
+            })
+            .await;
+            return established();
+        }
+
+        match timeout(
+            self.config.connect_timeout,
+            TcpStream::connect((target.host.as_str(), target.port)),
+        )
+        .await
+        {
+            Ok(Ok(upstream)) => {
+                let _ = upstream.set_nodelay(true);
+                self.spawn_task(async move {
+                    let Ok(client) = on_upgrade.await else {
+                        return;
+                    };
+                    let mut client = TokioIo::new(client);
+                    let mut upstream = upstream;
+                    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                })
+                .await;
+                established()
+            }
+            // Python answers a failed tunnel with 502 Bad Gateway.
+            _ => plain(StatusCode::BAD_GATEWAY, Some("Connection: close")),
+        }
+    }
+
+    fn should_intercept(&self, host: &str, port: u16) -> bool {
+        port == 443 && self.config.intercepted_hosts.contains(host)
+    }
+
+    async fn serve_intercepted(&self, on_upgrade: upgrade::OnUpgrade, host: String, port: u16) {
+        let Ok(client) = on_upgrade.await else {
+            return;
+        };
+        let Ok(server_config) = tls::server_config(&self.ca, &host) else {
+            return;
+        };
+        let acceptor = TlsAcceptor::from(server_config);
+        let Ok(Ok(session)) = timeout(
+            self.config.tls_handshake_timeout,
+            acceptor.accept(TokioIo::new(client)),
+        )
+        .await
+        else {
+            return;
+        };
+
+        let context = self.clone();
+        let service = service_fn(move |request| {
+            let context = context.clone();
+            let host = host.clone();
+            async move { Ok::<_, Infallible>(context.forward(&host, port, request).await) }
+        });
+        let connection = http1::Builder::new().serve_connection(TokioIo::new(session), service);
+        let _ = connection.await;
+    }
+
+    async fn forward(
+        &self,
+        host: &str,
+        port: u16,
+        request: Request<Incoming>,
+    ) -> Response<Full<Bytes>> {
+        match self.forward_inner(host, port, request).await {
+            Ok(response) => response,
+            Err(_) => plain(StatusCode::BAD_GATEWAY, Some("Connection: close")),
+        }
+    }
+
+    async fn forward_inner(
+        &self,
+        host: &str,
+        port: u16,
+        request: Request<Incoming>,
+    ) -> Result<Response<Full<Bytes>>, ProxyError> {
+        let (parts, body) = request.into_parts();
+        let method = parts.method;
+        let body = collect(body, self.config.max_body_bytes).await?;
+
+        let mut headers = parts.headers.clone();
+        strip_hop_by_hop(&mut headers);
+        headers.remove(header::CONTENT_LENGTH);
+
+        let path = parts
+            .uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str)
+            .to_owned();
+        let uri: Uri = path
+            .parse()
+            .map_err(|error: http::uri::InvalidUri| ProxyError::Http(error.to_string()))?;
+
+        let mut upstream_request = Request::new(Full::new(Bytes::from(body)));
+        *upstream_request.method_mut() = method.clone();
+        *upstream_request.uri_mut() = uri;
+        *upstream_request.version_mut() = Version::HTTP_11;
+        *upstream_request.headers_mut() = headers;
+
+        let response = match self.config.upstream_override.clone() {
+            Some(overrides) => {
+                let stream = timeout(
+                    self.config.connect_timeout,
+                    TcpStream::connect(overrides.addr),
+                )
+                .await
+                .map_err(|_| timed_out("upstream override"))??;
+                let _ = stream.set_nodelay(true);
+                if overrides.plaintext {
+                    send(stream, upstream_request).await?
+                } else {
+                    let name = server_name(host)?;
+                    let session = TlsConnector::from(Arc::clone(&self.client_config))
+                        .connect(name, stream)
+                        .await
+                        .map_err(|error| ProxyError::Tls(error.to_string()))?;
+                    send(session, upstream_request).await?
+                }
+            }
+            None => {
+                let stream = timeout(
+                    self.config.connect_timeout,
+                    TcpStream::connect((host, port)),
+                )
+                .await
+                .map_err(|_| timed_out(host))??;
+                let _ = stream.set_nodelay(true);
+                let name = server_name(host)?;
+                let session = TlsConnector::from(Arc::clone(&self.client_config))
+                    .connect(name, stream)
+                    .await
+                    .map_err(|error| ProxyError::Tls(error.to_string()))?;
+                send(session, upstream_request).await?
+            }
+        };
+
+        let (parts, body) = response.into_parts();
+        let body = collect(body, self.config.max_body_bytes).await?;
+        let mut headers = parts.headers.clone();
+        strip_hop_by_hop(&mut headers);
+        if method == Method::HEAD {
+            // A HEAD reply carries the length of the body it describes.
+            headers.remove(header::TRANSFER_ENCODING);
+        } else {
+            headers.remove(header::CONTENT_LENGTH);
+        }
+        let body = self.rewrite_body(host, &method, &path, &headers, body);
+
+        let mut response = Response::new(Full::new(Bytes::from(body)));
+        *response.status_mut() = parts.status;
+        *response.version_mut() = Version::HTTP_11;
+        *response.headers_mut() = headers;
+        Ok(response)
+    }
+
+    fn rewrite_body(
+        &self,
+        host: &str,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+        body: Vec<u8>,
+    ) -> Vec<u8> {
+        let Some(interceptor) = self.config.interceptor.as_ref() else {
+            return body;
+        };
+        let encoding = headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .and_then(Encoding::from_content_encoding);
+        let (plain, reencode) = match encoding {
+            Some(encoding) => match encoding.decode(&body) {
+                Ok(plain) => (plain, Some(encoding)),
+                // An unfamiliar or corrupt stream passes through untouched
+                // rather than being handed half-decoded to the interceptor.
+                Err(_) => return body,
+            },
+            None => (body.clone(), None),
+        };
+        let context = ResponseContext {
+            host,
+            method,
+            path,
+            content_type: headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+        };
+        let Some(rewritten) = interceptor.rewrite(&context, plain) else {
+            return body;
+        };
+        match reencode {
+            Some(encoding) => encoding.encode(&rewritten).unwrap_or(body),
+            None => rewritten,
+        }
+    }
+}
+
+struct Target {
+    host: String,
+    port: u16,
+}
+
+/// Parse a `CONNECT host:port` authority into a normalised host and port.
+fn parse_target(uri: &Uri) -> Option<Target> {
+    let authority = uri.authority()?;
+    let port = authority.port_u16()?;
+    if port == 0 {
+        return None;
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        return None;
+    }
+    let host = host.strip_prefix('[').unwrap_or(host);
+    let host = host.strip_suffix(']').unwrap_or(host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some(Target { host, port })
+}
+
+fn server_name(host: &str) -> Result<ServerName<'static>, ProxyError> {
+    ServerName::try_from(host.to_owned())
+        .map_err(|error| ProxyError::Tls(format!("invalid upstream host {host}: {error}")))
+}
+
+fn timed_out(what: &str) -> ProxyError {
+    ProxyError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("timed out connecting to {what}"),
+    ))
+}
+
+async fn send<S>(stream: S, request: Request<Full<Bytes>>) -> Result<Response<Incoming>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|error| ProxyError::Http(error.to_string()))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    sender
+        .send_request(request)
+        .await
+        .map_err(|error| ProxyError::Http(error.to_string()))
+}
+
+async fn collect<B>(body: B, limit: usize) -> Result<Vec<u8>, ProxyError>
+where
+    B: http_body::Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let collected = Limited::new(body, limit).collect().await.map_err(|error| {
+        if error
+            .downcast_ref::<http_body_util::LengthLimitError>()
+            .is_some()
+        {
+            ProxyError::BodyTooLarge { limit }
+        } else {
+            ProxyError::Http(error.to_string())
+        }
+    })?;
+    Ok(collected.to_bytes().to_vec())
+}
+
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    for name in [
+        header::CONNECTION,
+        header::TRANSFER_ENCODING,
+        header::PROXY_AUTHENTICATE,
+        header::PROXY_AUTHORIZATION,
+        header::TE,
+        header::TRAILER,
+        header::UPGRADE,
+    ] {
+        headers.remove(name);
+    }
+    headers.remove("proxy-connection");
+    headers.remove("keep-alive");
+}
+
+fn established() -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = StatusCode::OK;
+    response
+        .headers_mut()
+        .insert("proxy-agent", http::HeaderValue::from_static("Fleasion"));
+    response
+}
+
+fn plain(status: StatusCode, extra: Option<&str>) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = status;
+    if let Some(line) = extra {
+        if let Some((name, value)) = line.split_once(':') {
+            if let (Ok(name), Ok(value)) = (
+                http::HeaderName::try_from(name.trim()),
+                http::HeaderValue::try_from(value.trim()),
+            ) {
+                response.headers_mut().insert(name, value);
+            }
+        }
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use hyper::body::Incoming as ClientIncoming;
+    use rustls::pki_types::CertificateDer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    struct Uppercase;
+
+    impl ResponseInterceptor for Uppercase {
+        fn rewrite(&self, _context: &ResponseContext<'_>, body: Vec<u8>) -> Option<Vec<u8>> {
+            Some(
+                String::from_utf8_lossy(&body)
+                    .to_ascii_uppercase()
+                    .into_bytes(),
+            )
+        }
+    }
+
+    fn test_config() -> ProxyConfig {
+        ProxyConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            shutdown_grace: Duration::from_millis(200),
+            ..ProxyConfig::default()
+        }
+    }
+
+    fn test_ca() -> (tempfile::TempDir, Arc<CertificateAuthority>) {
+        let dir = tempfile::tempdir().expect("temp");
+        let ca = CertificateAuthority::ensure(dir.path()).expect("ca");
+        (dir, Arc::new(ca))
+    }
+
+    fn trusting_config(ca: &CertificateAuthority) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca.certificate_der().to_vec()))
+            .expect("add ca");
+        let mut config = rustls::ClientConfig::builder_with_provider(tls::provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(config)
+    }
+
+    async fn spawn_echo() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = socket.split();
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn spawn_http_upstream(
+        status: StatusCode,
+        headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+    ) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = Arc::clone(&log);
+                let headers = headers.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<ClientIncoming>| {
+                        let log = Arc::clone(&log);
+                        let headers = headers.clone();
+                        let body = body.clone();
+                        async move {
+                            log.lock().expect("lock").push(format!(
+                                "{} {}",
+                                request.method(),
+                                request.uri()
+                            ));
+                            let mut response = Response::new(Full::new(Bytes::from(body)));
+                            *response.status_mut() = status;
+                            for (name, value) in headers {
+                                if let (Ok(name), Ok(value)) = (
+                                    http::HeaderName::try_from(name),
+                                    http::HeaderValue::try_from(value),
+                                ) {
+                                    response.headers_mut().insert(name, value);
+                                }
+                            }
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    async fn connect_through(proxy: SocketAddr, host: &str, port: u16) -> (TcpStream, String) {
+        let mut stream = TcpStream::connect(proxy).await.expect("connect proxy");
+        stream
+            .write_all(
+                format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .expect("write connect");
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut byte).await.expect("read head");
+            assert_eq!(read, 1, "proxy closed before finishing the CONNECT reply");
+            head.push(byte[0]);
+            assert!(head.len() < 8192, "CONNECT reply never terminated");
+        }
+        (stream, String::from_utf8(head).expect("utf8 head"))
+    }
+
+    async fn tls_request(
+        stream: TcpStream,
+        config: Arc<rustls::ClientConfig>,
+        host: &str,
+        path: &str,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let connector = TlsConnector::from(config);
+        let name = ServerName::try_from(host.to_owned()).expect("server name");
+        let session = connector.connect(name, stream).await.expect("tls");
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(session))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header(header::HOST, host)
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        let response = sender.send_request(request).await.expect("response");
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.expect("body").to_bytes().to_vec();
+        (parts.status, parts.headers, body)
+    }
+
+    #[tokio::test]
+    async fn default_configuration_uses_the_unprivileged_loopback_port() {
+        let config = ProxyConfig::default();
+        assert_eq!(config.bind_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(config.bind_addr.port(), ENV_PROXY_PORT);
+        assert_eq!(config.intercepted_hosts.len(), INTERCEPTED_HOSTS.len());
+        for host in INTERCEPTED_HOSTS {
+            assert!(config.intercepted_hosts.contains(host));
+        }
+        assert!(config.interceptor.is_none());
+    }
+
+    #[tokio::test]
+    async fn unrecognised_hosts_are_tunnelled_without_decryption() {
+        let (_ca_dir, ca) = test_ca();
+        let echo = spawn_echo().await;
+        let config = test_config();
+        let proxy = start(ca, config).await.expect("start");
+        let (mut stream, head) =
+            connect_through(proxy.local_addr(), "127.0.0.1", echo.port()).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "unexpected reply: {head}");
+        // hyper serialises header names lowercase; HTTP/1.1 names are
+        // case-insensitive, but the value must be Python's.
+        assert!(head.to_ascii_lowercase().contains("proxy-agent: fleasion"));
+
+        stream
+            .write_all(b"ping through the tunnel")
+            .await
+            .expect("write");
+        let mut echoed = vec![0_u8; b"ping through the tunnel".len()];
+        stream.read_exact(&mut echoed).await.expect("read echo");
+        assert_eq!(&echoed, b"ping through the tunnel");
+
+        proxy.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn intercepted_hosts_are_forwarded_over_a_local_tls_session() {
+        let (_ca_dir, ca) = test_ca();
+        let (upstream, seen) = spawn_http_upstream(
+            StatusCode::OK,
+            vec![("content-type", "application/octet-stream".to_owned())],
+            b"asset-bytes".to_vec(),
+        )
+        .await;
+        let config = ProxyConfig {
+            upstream_override: Some(UpstreamOverride {
+                addr: upstream,
+                plaintext: true,
+            }),
+            ..test_config()
+        };
+        let proxy = start(Arc::clone(&ca), config).await.expect("start");
+        let (stream, head) =
+            connect_through(proxy.local_addr(), "assetdelivery.roblox.com", 443).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "unexpected reply: {head}");
+
+        let (status, _, body) = tls_request(
+            stream,
+            trusting_config(&ca),
+            "assetdelivery.roblox.com",
+            "/asset/?id=1818",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"asset-bytes");
+        assert_eq!(
+            seen.lock().expect("lock").as_slice(),
+            ["GET /asset/?id=1818".to_owned()]
+        );
+
+        proxy.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn compressed_bodies_are_decoded_rewritten_and_reencoded() {
+        let payload = br#"{"assetId":1818,"name":"texture"}"#;
+        for encoding in [Encoding::Gzip, Encoding::Deflate, Encoding::Brotli] {
+            let (_ca_dir, ca) = test_ca();
+            let compressed = encoding.encode(payload).expect("encode");
+            let (upstream, _seen) = spawn_http_upstream(
+                StatusCode::OK,
+                vec![
+                    ("content-encoding", encoding.content_encoding().to_owned()),
+                    ("content-type", "application/json".to_owned()),
+                ],
+                compressed,
+            )
+            .await;
+            let config = ProxyConfig {
+                interceptor: Some(Arc::new(Uppercase)),
+                upstream_override: Some(UpstreamOverride {
+                    addr: upstream,
+                    plaintext: true,
+                }),
+                ..test_config()
+            };
+            let proxy = start(Arc::clone(&ca), config).await.expect("start");
+            let (stream, _head) =
+                connect_through(proxy.local_addr(), "assetdelivery.roblox.com", 443).await;
+            let (status, headers, body) = tls_request(
+                stream,
+                trusting_config(&ca),
+                "assetdelivery.roblox.com",
+                "/asset/?id=1818",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|value| value.to_str().ok()),
+                Some(encoding.content_encoding())
+            );
+            let decoded = encoding.decode(&body).expect("client decodes");
+            assert_eq!(
+                String::from_utf8(decoded).expect("utf8"),
+                String::from_utf8(payload.to_vec())
+                    .expect("utf8")
+                    .to_ascii_uppercase(),
+                "{encoding:?}"
+            );
+            proxy.shutdown().await.expect("shutdown");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_connect_requests_are_rejected() {
+        let (_ca_dir, ca) = test_ca();
+        let config = test_config();
+        let proxy = start(ca, config).await.expect("start");
+        let mut stream = TcpStream::connect(proxy.local_addr())
+            .await
+            .expect("connect");
+        stream
+            .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .expect("write");
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut byte).await.expect("read");
+            if read == 0 {
+                break;
+            }
+            head.push(byte[0]);
+            assert!(head.len() < 8192);
+        }
+        let head = String::from_utf8(head).expect("utf8");
+        assert!(head.starts_with("HTTP/1.1 403"), "unexpected reply: {head}");
+        assert!(head.to_ascii_lowercase().contains("connection: close"));
+
+        proxy.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn failed_tunnel_upstream_returns_bad_gateway() {
+        let (_ca_dir, ca) = test_ca();
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            listener.local_addr().expect("addr")
+        };
+        let config = test_config();
+        let proxy = start(ca, config).await.expect("start");
+        let (_stream, head) = connect_through(proxy.local_addr(), "127.0.0.1", closed.port()).await;
+        assert!(head.starts_with("HTTP/1.1 502"), "unexpected reply: {head}");
+        proxy.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_the_listener() {
+        let (_ca_dir, ca) = test_ca();
+        let config = test_config();
+        let proxy = start(ca, config).await.expect("start");
+        let addr = proxy.local_addr();
+        assert!(TcpStream::connect(addr).await.is_ok());
+        proxy.shutdown().await.expect("shutdown");
+        assert!(
+            TcpStream::connect(addr).await.is_err(),
+            "listener still accepting after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_force_closes_an_open_tunnel_after_the_grace_period() {
+        let (_ca_dir, ca) = test_ca();
+        let echo = spawn_echo().await;
+        let config = test_config();
+        let proxy = start(ca, config).await.expect("start");
+        let (mut stream, head) =
+            connect_through(proxy.local_addr(), "127.0.0.1", echo.port()).await;
+        assert!(head.starts_with("HTTP/1.1 200"));
+        stream.write_all(b"still open").await.expect("write");
+        let mut echoed = [0_u8; 10];
+        stream.read_exact(&mut echoed).await.expect("echo");
+
+        let started = std::time::Instant::now();
+        timeout(Duration::from_secs(5), proxy.shutdown())
+            .await
+            .expect("shutdown must not hang")
+            .expect("shutdown");
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "shutdown skipped the grace period"
+        );
+
+        // The long-lived tunnel is gone once shutdown returns.
+        let mut buffer = [0_u8; 4];
+        let read = timeout(Duration::from_secs(2), stream.read(&mut buffer))
+            .await
+            .expect("read must finish")
+            .expect("read");
+        assert_eq!(read, 0, "tunnel still open after shutdown");
+    }
+}

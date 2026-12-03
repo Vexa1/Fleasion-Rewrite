@@ -1,0 +1,17 @@
+[package]
+name = "fleasion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Roblox asset interceptor and replacer, pure Rust"
+
+[[bin]]
+name = "fleasion"
+path = "src/main.rs"
+
+[dependencies]
+fleasion-core.workspace = true
+fleasion-proxy.workspace = true
+fleasion-gui = { path = "../gui" }

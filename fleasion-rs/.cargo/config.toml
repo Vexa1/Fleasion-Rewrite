@@ -1,0 +1,14 @@
+# Cargo configuration for the mid-2012 Intel MacBook Pro (x86_64, macOS 10.15.7).
+# `cargo check`/`cargo build` therefore target Darwin by default; every crate here
+# is pure Rust, so checking against that target only needs the rust-std component.
+
+[build]
+target = "x86_64-apple-darwin"
+# Stay inside 8 GB of RAM: two parallel rustc processes.
+jobs = 2
+
+[env]
+MACOSX_DEPLOYMENT_TARGET = "10.15"
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-mmacosx-version-min=10.15"]
