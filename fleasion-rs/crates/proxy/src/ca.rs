@@ -6,16 +6,21 @@
 //! certificates are signed on demand for any hostname and cached next to the
 //! CA, so a repeated interception reuses the same files.
 //!
-//! Differences from the Python implementation, both deliberate:
+//! Everything here matches `certs.py` exactly, because Roblox validates the
+//! proxy against the certificate that is copied into its own `ssl/cacert.pem`
+//! and rejects anything it does not expect with `TlsVerificationFail`:
 //!
-//! * Keys are ECDSA P-256 rather than RSA-2048. Signing and key generation stay
-//!   in pure Rust (`p256`), which keeps cross-compiling free of a C toolchain,
-//!   and P-256 key generation is instant on a 2012 CPU.
-//! * Private keys are stored as PKCS#8 PEM (`PRIVATE KEY`) instead of Python's
-//!   PKCS#1 (`RSA PRIVATE KEY`). Nothing but Fleasion reads these files.
+//! * RSA-2048 keys for the CA and for every leaf, with `sha256WithRSAEncryption`
+//!   signatures (RustCrypto's `rsa`, still pure Rust, so no C toolchain).
+//! * Private keys stored as PKCS#1 PEM (`RSA PRIVATE KEY`), the encoding
+//!   `cryptography`'s `TraditionalOpenSSL` format writes.
+//! * `CN=Fleasion Proxy CA, O=Fleasion`, critical `basicConstraints`,
+//!   critical `keyUsage`, a SHA-1 subject key identifier over the DER-encoded
+//!   SubjectPublicKeyInfo, 3650 CA / 825 leaf days and a five-minute backdated
+//!   `notBefore`.
 //!
-//! File names, the CA/LF validity windows, the "regenerate before expiry"
-//! margins, owner-only key permissions and the reuse rules follow Python.
+//! File names, the "regenerate before expiry" margins, owner-only key
+//! permissions and the reuse rules also follow Python.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -25,18 +30,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use p256::ecdsa::signature::{Signer as _, Verifier as _};
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint as _;
-use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
-use p256::SecretKey;
 use rand_core::{OsRng, RngCore as _};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RemoteKeyPair, SanType,
-    SerialNumber, SignatureAlgorithm, PKCS_ECDSA_P256_SHA256,
+    SerialNumber, SignatureAlgorithm, PKCS_RSA_SHA256,
 };
+use rsa::pkcs1::{DecodeRsaPrivateKey as _, EncodeRsaPrivateKey as _, EncodeRsaPublicKey as _};
+use rsa::pkcs1v15::{
+    Signature as RsaSignature, SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey,
+};
+use rsa::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, EncodePublicKey as _, LineEnding};
+use rsa::signature::{SignatureEncoding as _, Signer as _, Verifier as _};
+use rsa::{RsaPrivateKey, RsaPublicKey};
 use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
 use time::{Duration, OffsetDateTime};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::{GeneralName, ParsedExtension};
@@ -64,6 +72,8 @@ pub const LEAF_CERT_VALIDITY_DAYS: i64 = 825;
 pub const LEAF_MIN_REMAINING_DAYS: i64 = 7;
 /// Certificates start slightly in the past so a slow clock cannot reject them.
 pub const NOT_VALID_BEFORE_SKEW_MINUTES: i64 = 5;
+/// Key size for the CA and every leaf, matching Python's `rsa.generate_private_key`.
+pub const RSA_KEY_BITS: usize = 2048;
 
 /// Everything that can go wrong while creating or caching certificates.
 #[derive(Debug)]
@@ -172,7 +182,7 @@ impl HostCertificate {
         &self.cert_pem
     }
 
-    /// Private key as PKCS#8 PEM.
+    /// Private key as PKCS#1 PEM (`RSA PRIVATE KEY`), like Python's.
     #[must_use]
     pub fn private_key_pem(&self) -> &str {
         &self.key_pem
@@ -213,9 +223,10 @@ pub struct CertificateAuthority {
     cert_der: Vec<u8>,
     subject: String,
     key_id: Vec<u8>,
-    verifying_key: VerifyingKey,
+    public_key: RsaPublicKey,
     issuer: Certificate,
     key_pair: KeyPair,
+    generated: bool,
     leaves: Mutex<HashMap<String, Arc<HostCertificate>>>,
 }
 
@@ -263,6 +274,21 @@ impl CertificateAuthority {
     #[must_use]
     pub fn certificate_der(&self) -> &[u8] {
         &self.cert_der
+    }
+
+    /// Upper-case hex SHA-256 fingerprint of the root certificate, the value
+    /// logged whenever the CA is installed into a Roblox bundle or keychain.
+    #[must_use]
+    pub fn fingerprint_sha256(&self) -> String {
+        fingerprint_sha256_der(&self.cert_der)
+    }
+
+    /// Whether this CA was minted by [`Self::ensure`] instead of loaded from
+    /// disk. A freshly generated CA must be re-installed wherever the old one
+    /// was trusted, so callers re-run the bundle patch and keychain trust.
+    #[must_use]
+    pub fn was_generated(&self) -> bool {
+        self.generated
     }
 
     /// Path of the root certificate file.
@@ -375,10 +401,7 @@ impl CertificateAuthority {
             path: cert_path.to_path_buf(),
             reason,
         })?;
-        let secret = SecretKey::from_pkcs8_pem(key_pem).map_err(|error| CaError::CorruptKey {
-            path: key_path.to_path_buf(),
-            reason: error.to_string(),
-        })?;
+        let private = load_private_key(key_pem, key_path)?;
 
         let parsed =
             parse_certificate(&cert_der).map_err(|reason| CaError::CorruptCertificate {
@@ -387,8 +410,10 @@ impl CertificateAuthority {
             })?;
 
         // Same rules as Python's `generate_ca` reuse check: the key must match
-        // the certificate, have enough validity left and carry a key id.
-        if parsed.raw_public_key != secret_public_point(&secret) {
+        // the certificate, have enough validity left and carry a key id. A CA
+        // left over from the old ECDSA build fails the RSA parse above, so it
+        // is replaced rather than kept next to an RSA leaf.
+        if parsed.spki_der != private_spki(&private) {
             return Ok(None);
         }
         if parsed.key_id.is_empty() {
@@ -398,10 +423,8 @@ impl CertificateAuthority {
             return Ok(None);
         }
 
-        let key_pair = key_pair_from_secret(&secret)?;
+        let key_pair = key_pair_from_private(&private)?;
         let issuer = issuer_from_der(&cert_der, &key_pair, &parsed.key_id)?;
-        let verifying_key = VerifyingKey::from_sec1_bytes(&parsed.raw_public_key)
-            .map_err(|error| CaError::Crypto(error.to_string()))?;
 
         Ok(Some(Self {
             dir: dir.to_path_buf(),
@@ -409,19 +432,21 @@ impl CertificateAuthority {
             cert_der,
             subject: parsed.subject,
             key_id: parsed.key_id,
-            verifying_key,
+            public_key: private.to_public_key(),
             issuer,
             key_pair,
+            generated: false,
             leaves: Mutex::new(HashMap::new()),
         }))
     }
 
     /// Create a new root CA and write it to `dir`, replacing any leftovers.
     fn generate(dir: &Path) -> Result<Self, CaError> {
-        let secret = SecretKey::random(&mut OsRng);
-        let key_pair = key_pair_from_secret(&secret)?;
-        let key_pem = secret
-            .to_pkcs8_pem(LineEnding::LF)
+        let private = RsaPrivateKey::new(&mut OsRng, RSA_KEY_BITS)
+            .map_err(|error| CaError::Crypto(error.to_string()))?;
+        let key_pair = key_pair_from_private(&private)?;
+        let key_pem = private
+            .to_pkcs1_pem(LineEnding::LF)
             .map_err(|error| CaError::Crypto(error.to_string()))?
             .to_string();
 
@@ -438,7 +463,7 @@ impl CertificateAuthority {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.serial_number = Some(random_serial());
         params.key_identifier_method =
-            KeyIdMethod::PreSpecified(key_id_of(&secret_public_point(&secret)));
+            KeyIdMethod::PreSpecified(key_id_of(&private_spki(&private)));
         params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyCertSign,
@@ -462,18 +487,16 @@ impl CertificateAuthority {
         fs::write(&cert_path, cert_pem.as_bytes())
             .map_err(|error| CaError::io(&cert_path, error))?;
 
-        let verifying_key = VerifyingKey::from_sec1_bytes(&parsed.raw_public_key)
-            .map_err(|error| CaError::Crypto(error.to_string()))?;
-
         Ok(Self {
             dir: dir.to_path_buf(),
             cert_pem,
             cert_der,
             subject: parsed.subject,
             key_id: parsed.key_id,
-            verifying_key,
+            public_key: private.to_public_key(),
             issuer: certificate,
             key_pair,
+            generated: true,
             leaves: Mutex::new(HashMap::new()),
         })
     }
@@ -496,7 +519,7 @@ impl CertificateAuthority {
         let Ok(cert_der) = decode_pem(&cert_pem) else {
             return Ok(None);
         };
-        let Ok(secret) = SecretKey::from_pkcs8_pem(&key_pem) else {
+        let Ok(private) = load_private_key(&key_pem, key_path) else {
             return Ok(None);
         };
         let Ok(parsed) = parse_certificate(&cert_der) else {
@@ -504,19 +527,16 @@ impl CertificateAuthority {
         };
 
         let covers_host = parsed.covers_host(host);
-        let matching_key = parsed.raw_public_key == secret_public_point(&secret);
+        let matching_key = parsed.spki_der == private_spki(&private);
         let fresh = has_enough_validity(parsed.not_after, LEAF_MIN_REMAINING_DAYS);
         let currently_valid = parsed.not_before <= current_unix_timestamp();
         let signed_by_us = parsed.issuer == self.subject
             && !parsed.key_id.is_empty()
             && !parsed.authority_key_id.is_empty()
             && parsed.authority_key_id == self.key_id
-            && parsed.ecdsa_sha256
+            && parsed.rsa_sha256
             && parsed.server_auth
-            && self
-                .verifying_key
-                .verify(&parsed.tbs, &parsed.signature)
-                .is_ok();
+            && self.verify_signature(&parsed.tbs, &parsed.signature);
 
         if !(covers_host
             && matching_key
@@ -534,7 +554,7 @@ impl CertificateAuthority {
             cert_pem,
             key_pem,
             cert_der,
-            key_der: secret
+            key_der: private
                 .to_pkcs8_der()
                 .map_err(|error| CaError::Crypto(error.to_string()))?
                 .as_bytes()
@@ -551,10 +571,11 @@ impl CertificateAuthority {
         cert_path: &Path,
         key_path: &Path,
     ) -> Result<HostCertificate, CaError> {
-        let secret = SecretKey::random(&mut OsRng);
-        let key_pair = key_pair_from_secret(&secret)?;
-        let key_pem = secret
-            .to_pkcs8_pem(LineEnding::LF)
+        let private = RsaPrivateKey::new(&mut OsRng, RSA_KEY_BITS)
+            .map_err(|error| CaError::Crypto(error.to_string()))?;
+        let key_pair = key_pair_from_private(&private)?;
+        let key_pem = private
+            .to_pkcs1_pem(LineEnding::LF)
             .map_err(|error| CaError::Crypto(error.to_string()))?
             .to_string();
 
@@ -572,7 +593,7 @@ impl CertificateAuthority {
         params.is_ca = IsCa::ExplicitNoCa;
         params.serial_number = Some(random_serial());
         params.key_identifier_method =
-            KeyIdMethod::PreSpecified(key_id_of(&secret_public_point(&secret)));
+            KeyIdMethod::PreSpecified(key_id_of(&private_spki(&private)));
         params.use_authority_key_identifier_extension = true;
         params.subject_alt_names = vec![san_for_host(host)?];
         params.key_usages = vec![
@@ -595,7 +616,7 @@ impl CertificateAuthority {
             cert_pem,
             key_pem,
             cert_der,
-            key_der: secret
+            key_der: private
                 .to_pkcs8_der()
                 .map_err(|error| CaError::Crypto(error.to_string()))?
                 .as_bytes()
@@ -604,49 +625,72 @@ impl CertificateAuthority {
             key_path: key_path.to_path_buf(),
         })
     }
+
+    /// Verify a leaf signature with this CA's RSA public key.
+    fn verify_signature(&self, message: &[u8], signature: &[u8]) -> bool {
+        let Ok(signature) = RsaSignature::try_from(signature) else {
+            return false;
+        };
+        RsaVerifyingKey::<Sha256>::new(self.public_key.clone())
+            .verify(message, &signature)
+            .is_ok()
+    }
 }
 
-/// Signing key handed to `rcgen`; keeps every private key inside `p256`.
-#[derive(Debug)]
-struct P256Signer {
-    signing_key: SigningKey,
-    raw_public_key: Vec<u8>,
+/// Signing key handed to `rcgen`; keeps every RSA private key inside `rsa`.
+///
+/// `rcgen` hands the DER-encoded `tbsCertificate` to [`RemoteKeyPair::sign`]
+/// and expects the raw signature back, so this is a plain PKCS#1 v1.5
+/// SHA-256 signature — the same bytes `cryptography`'s `.sign(key, SHA256())`
+/// produces for Python's RSA leaves.
+struct RsaSigner {
+    signing_key: RsaSigningKey<Sha256>,
+    /// `RSAPublicKey` DER, the raw key bits an X.509 SubjectPublicKeyInfo wraps.
+    public_key_der: Vec<u8>,
 }
 
-impl P256Signer {
-    fn new(secret: &SecretKey) -> Self {
-        let signing_key = SigningKey::from(secret.clone());
-        let raw_public_key = signing_key
-            .verifying_key()
-            .to_encoded_point(false)
-            .as_bytes()
-            .to_vec();
+impl RsaSigner {
+    fn new(private: &RsaPrivateKey) -> Self {
         Self {
-            signing_key,
-            raw_public_key,
+            signing_key: RsaSigningKey::<Sha256>::new(private.clone()),
+            public_key_der: private
+                .to_public_key()
+                .to_pkcs1_der()
+                .map(|der| der.as_bytes().to_vec())
+                .unwrap_or_default(),
         }
     }
 }
 
-impl RemoteKeyPair for P256Signer {
+impl RemoteKeyPair for RsaSigner {
     fn public_key(&self) -> &[u8] {
-        &self.raw_public_key
+        &self.public_key_der
     }
 
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        let signature: Signature = self.signing_key.sign(msg);
-        Ok(signature.to_der().as_bytes().to_vec())
+        Ok(self.signing_key.sign(msg).to_vec())
     }
 
     fn algorithm(&self) -> &'static SignatureAlgorithm {
-        &PKCS_ECDSA_P256_SHA256
+        &PKCS_RSA_SHA256
     }
 }
 
-/// Subject key identifier: SHA-1 of the raw public key, as OpenSSL and
-/// Python's `x509.SubjectKeyIdentifier.from_public_key` compute it.
-fn key_id_of(raw_public_key: &[u8]) -> Vec<u8> {
-    Sha1::digest(raw_public_key).to_vec()
+/// Subject key identifier: SHA-1 of the DER-encoded SubjectPublicKeyInfo, the
+/// exact input Python's `x509.SubjectKeyIdentifier.from_public_key` and
+/// OpenSSL's `X509V3_EXT_SKID` use.
+fn key_id_of(spki_der: &[u8]) -> Vec<u8> {
+    Sha1::digest(spki_der).to_vec()
+}
+
+/// Upper-case hex SHA-256 fingerprint of a DER certificate.
+#[must_use]
+pub fn fingerprint_sha256_der(der: &[u8]) -> String {
+    use sha2::Digest as _;
+    Sha256::digest(der)
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect()
 }
 
 /// Positive 63-bit random serial, matching `x509.random_serial_number()`.
@@ -660,9 +704,23 @@ fn random_serial() -> SerialNumber {
     SerialNumber::from(bytes.to_vec())
 }
 
-fn key_pair_from_secret(secret: &SecretKey) -> Result<KeyPair, CaError> {
-    KeyPair::from_remote(Box::new(P256Signer::new(secret)))
+fn key_pair_from_private(private: &RsaPrivateKey) -> Result<KeyPair, CaError> {
+    KeyPair::from_remote(Box::new(RsaSigner::new(private)))
         .map_err(|error| CaError::Certificate(error.to_string()))
+}
+
+/// Load one of our own PKCS#1 (`RSA PRIVATE KEY`) keys.
+///
+/// PKCS#8 is accepted as a fallback so a key written by an older build still
+/// loads instead of forcing a needless regeneration.
+fn load_private_key(pem: &str, path: &Path) -> Result<RsaPrivateKey, CaError> {
+    if let Ok(private) = RsaPrivateKey::from_pkcs1_pem(pem) {
+        return Ok(private);
+    }
+    RsaPrivateKey::from_pkcs8_pem(pem).map_err(|error| CaError::CorruptKey {
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    })
 }
 
 /// Rebuild the signing issuer from a stored CA certificate.
@@ -720,12 +778,17 @@ fn issuer_from_der(der: &[u8], key_pair: &KeyPair, key_id: &[u8]) -> Result<Cert
     Ok(issuer)
 }
 
-fn secret_public_point(secret: &SecretKey) -> Vec<u8> {
-    secret
-        .public_key()
-        .to_encoded_point(false)
-        .as_bytes()
-        .to_vec()
+/// DER SubjectPublicKeyInfo of an RSA public key.
+fn public_key_spki(public: &RsaPublicKey) -> Vec<u8> {
+    public
+        .to_public_key_der()
+        .map(|document| document.as_bytes().to_vec())
+        .unwrap_or_default()
+}
+
+/// DER SubjectPublicKeyInfo of an RSA private key's public half.
+fn private_spki(private: &RsaPrivateKey) -> Vec<u8> {
+    public_key_spki(&private.to_public_key())
 }
 
 /// Facts about a certificate needed for reuse checks.
@@ -734,16 +797,18 @@ struct ParsedCertificate {
     issuer: String,
     not_before: i64,
     not_after: i64,
-    raw_public_key: Vec<u8>,
+    /// DER SubjectPublicKeyInfo, compared against the private key's public half.
+    spki_der: Vec<u8>,
     key_id: Vec<u8>,
     authority_key_id: Vec<u8>,
     dns_names: Vec<String>,
     ip_addresses: Vec<String>,
     common_names: Vec<String>,
     server_auth: bool,
-    ecdsa_sha256: bool,
+    /// `sha256WithRSAEncryption`, the only signature algorithm Python emits.
+    rsa_sha256: bool,
     tbs: Vec<u8>,
-    signature: Signature,
+    signature: Vec<u8>,
 }
 
 impl ParsedCertificate {
@@ -810,23 +875,22 @@ fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, String> {
         }
     }
 
-    let signature_der = cert.signature_value.data.to_vec();
-    let signature = Signature::from_der(&signature_der).map_err(|error| error.to_string())?;
-    let ecdsa_sha256 = cert.signature_algorithm.algorithm.to_id_string() == "1.2.840.10045.4.3.2";
+    let signature = cert.signature_value.data.to_vec();
+    let rsa_sha256 = cert.signature_algorithm.algorithm.to_id_string() == "1.2.840.113549.1.1.11";
 
     Ok(ParsedCertificate {
         subject: cert.subject().to_string(),
         issuer: cert.issuer().to_string(),
         not_before: cert.validity().not_before.timestamp(),
         not_after: cert.validity().not_after.timestamp(),
-        raw_public_key: cert.public_key().subject_public_key.data.to_vec(),
+        spki_der: cert.public_key().raw.to_vec(),
         key_id,
         authority_key_id,
         dns_names,
         ip_addresses,
         common_names,
         server_auth,
-        ecdsa_sha256,
+        rsa_sha256,
         tbs: cert.tbs_certificate.as_ref().to_vec(),
         signature,
     })
@@ -925,6 +989,9 @@ fn write_private_key(path: &Path, data: &[u8]) -> Result<(), CaError> {
 
 #[cfg(test)]
 mod tests {
+    use rsa::pkcs8::DecodePublicKey as _;
+    use rsa::traits::PublicKeyParts as _;
+
     use super::*;
 
     fn open_ca(dir: &Path) -> CertificateAuthority {
@@ -937,14 +1004,12 @@ mod tests {
 
     fn verify_with_ca(ca: &CertificateAuthority, cert: &HostCertificate) {
         let leaf = parsed(cert);
-        let ca_key = VerifyingKey::from_sec1_bytes(
-            &parse_certificate(ca.certificate_der())
-                .expect("CA parses")
-                .raw_public_key,
-        )
-        .expect("CA key");
-        ca_key
-            .verify(&leaf.tbs, &leaf.signature)
+        assert!(leaf.rsa_sha256, "leaves must use sha256WithRSAEncryption");
+        let ca_parsed = parse_certificate(ca.certificate_der()).expect("CA parses");
+        let public = RsaPublicKey::from_public_key_der(&ca_parsed.spki_der).expect("CA key");
+        let signature = RsaSignature::try_from(leaf.signature.as_slice()).expect("signature");
+        RsaVerifyingKey::<Sha256>::new(public)
+            .verify(&leaf.tbs, &signature)
             .expect("leaf is signed by the CA");
     }
 
@@ -1030,7 +1095,7 @@ mod tests {
         assert_eq!(dns.host(), "assetdelivery.roblox.com");
         assert!(dns_parsed.covers_host("assetdelivery.roblox.com"));
         assert!(dns_parsed.covers_common_name("assetdelivery.roblox.com"));
-        assert!(dns_parsed.ecdsa_sha256);
+        assert!(dns_parsed.rsa_sha256);
         assert_eq!(dns_parsed.authority_key_id, ca.key_id);
         verify_with_ca(&ca, &dns);
 
@@ -1186,8 +1251,178 @@ mod tests {
             leaf.certificate_der()
         );
         assert!(!leaf.private_key_der().is_empty());
-        assert!(leaf
-            .private_key_pem()
-            .starts_with("-----BEGIN PRIVATE KEY-----"));
+        assert!(
+            leaf.private_key_pem()
+                .starts_with("-----BEGIN RSA PRIVATE KEY-----"),
+            "leaves must be stored the way Python stores them"
+        );
+        assert!(fs::read_to_string(ca.private_key_path())
+            .expect("CA key")
+            .starts_with("-----BEGIN RSA PRIVATE KEY-----"));
+    }
+
+    #[test]
+    fn keys_and_signatures_match_the_python_shape() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = open_ca(dir.path());
+
+        let ca_parsed = parse_certificate(ca.certificate_der()).expect("CA parses");
+        let ca_public = RsaPublicKey::from_public_key_der(&ca_parsed.spki_der).expect("CA key");
+        assert_eq!(ca_public.n().bits(), RSA_KEY_BITS, "CA must be RSA-2048");
+
+        let leaf = ca.leaf_for_host("clientsettings.roblox.com").expect("leaf");
+        let leaf_parsed = parsed(&leaf);
+        let leaf_public =
+            RsaPublicKey::from_public_key_der(&leaf_parsed.spki_der).expect("leaf key");
+        assert_eq!(
+            leaf_public.n().bits(),
+            RSA_KEY_BITS,
+            "leaf must be RSA-2048"
+        );
+        assert_eq!(
+            leaf_public.e().to_bytes_be(),
+            vec![0x01, 0x00, 0x01],
+            "leaves must use e=65537"
+        );
+        // The subject key identifier is SHA-1 over the DER SubjectPublicKeyInfo,
+        // exactly as `x509.SubjectKeyIdentifier.from_public_key` computes it.
+        assert_eq!(leaf_parsed.key_id, key_id_of(&leaf_parsed.spki_der));
+        assert_eq!(leaf_parsed.authority_key_id, ca_parsed.key_id);
+    }
+
+    /// `(OID, critical)` for every extension, so criticality can be compared
+    /// with Python's `cryptography` builder flags.
+    fn extension_criticalities(der: &[u8]) -> Vec<(String, bool)> {
+        let (_, cert) = X509Certificate::from_der(der).expect("certificate parses");
+        cert.extensions()
+            .iter()
+            .map(|extension| (extension.oid.to_id_string(), extension.critical))
+            .collect()
+    }
+
+    #[test]
+    fn extensions_match_the_python_criticality() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = open_ca(dir.path());
+
+        let ca_extensions = extension_criticalities(ca.certificate_der());
+        assert!(
+            ca_extensions.contains(&("2.5.29.19".to_owned(), true)),
+            "CA basicConstraints must be critical: {ca_extensions:?}"
+        );
+        assert!(
+            ca_extensions.contains(&("2.5.29.15".to_owned(), true)),
+            "CA keyUsage must be critical: {ca_extensions:?}"
+        );
+        assert!(
+            ca_extensions.contains(&("2.5.29.14".to_owned(), false)),
+            "CA subjectKeyIdentifier must not be critical: {ca_extensions:?}"
+        );
+        let (_, ca_parsed) = X509Certificate::from_der(ca.certificate_der()).expect("CA parses");
+        let ca_usage = ca_parsed
+            .key_usage()
+            .expect("CA key usage")
+            .expect("present");
+        assert!(ca_usage.value.key_cert_sign(), "CA must be allowed to sign");
+
+        let leaf = ca.leaf_for_host("clientsettings.roblox.com").expect("leaf");
+        let leaf_extensions = extension_criticalities(leaf.certificate_der());
+        assert!(
+            leaf_extensions.contains(&("2.5.29.19".to_owned(), true)),
+            "leaf basicConstraints must be critical: {leaf_extensions:?}"
+        );
+        assert!(
+            leaf_extensions.contains(&("2.5.29.15".to_owned(), true)),
+            "leaf keyUsage must be critical: {leaf_extensions:?}"
+        );
+        assert!(
+            leaf_extensions.contains(&("2.5.29.37".to_owned(), false)),
+            "leaf extendedKeyUsage must not be critical: {leaf_extensions:?}"
+        );
+        assert!(
+            leaf_extensions.contains(&("2.5.29.35".to_owned(), false)),
+            "leaf authorityKeyIdentifier must not be critical: {leaf_extensions:?}"
+        );
+        let (_, leaf_parsed) =
+            X509Certificate::from_der(leaf.certificate_der()).expect("leaf parses");
+        let basic = leaf_parsed
+            .basic_constraints()
+            .expect("query")
+            .expect("present");
+        assert!(!basic.value.ca, "leaf must not be a CA");
+        let usage = leaf_parsed.key_usage().expect("query").expect("present");
+        assert!(usage.value.digital_signature() && usage.value.key_encipherment());
+        assert!(!usage.value.key_cert_sign());
+    }
+
+    #[test]
+    fn chain_verifies_with_rustls_using_only_the_bundle_ca() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc as StdArc;
+
+        use rustls::pki_types::{CertificateDer, ServerName};
+        use rustls::{ClientConnection, RootCertStore, ServerConnection, StreamOwned};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = open_ca(dir.path());
+        let host = "clientsettings.roblox.com";
+
+        // Simulate Roblox: an upstream bundle with unrelated blocks, then ours
+        // appended exactly as `cert_bundle::ensure_ca` would write it.
+        let other = open_ca(&dir.path().join("other"));
+        let other_leaf = other
+            .leaf_for_host("assetdelivery.roblox.com")
+            .expect("leaf");
+        let bundle = format!("{}{}\n", other_leaf.certificate_pem(), ca.certificate_pem());
+        let cacert = dir.path().join("cacert.pem");
+        fs::write(&cacert, &bundle).expect("write bundle");
+
+        // Read the bundle back and trust every certificate in it, like Roblox.
+        let text = fs::read_to_string(&cacert).expect("read bundle");
+        let mut roots = RootCertStore::empty();
+        for der in crate::selftest::pem_certificates(&text) {
+            roots.add(CertificateDer::from(der)).expect("root parses");
+        }
+        assert_eq!(roots.len(), 2, "both bundle certificates must be trusted");
+
+        let server_config = crate::tls::server_config(&ca, host).expect("server config");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("accept");
+            let connection = ServerConnection::new(server_config).expect("server connection");
+            let mut stream = StreamOwned::new(connection, socket);
+            let mut buffer = [0u8; 64];
+            let _ = stream.read(&mut buffer);
+        });
+
+        let mut client_config = ClientConnection::new(
+            StdArc::new(
+                rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                    .with_safe_default_protocol_versions()
+                    .expect("versions")
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            ),
+            ServerName::try_from(host.to_owned()).expect("name"),
+        )
+        .expect("client connection");
+
+        let mut socket = TcpStream::connect(addr).expect("connect");
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .ok();
+        while client_config.is_handshaking() {
+            client_config
+                .complete_io(&mut socket)
+                .expect("handshake must verify with the bundle CA only");
+        }
+        let mut stream = StreamOwned::new(client_config, socket);
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: clientsettings.roblox.com\r\n\r\n")
+            .expect("request");
+        stream.flush().expect("flush");
+        server.join().expect("server thread");
     }
 }

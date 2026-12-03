@@ -16,6 +16,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use fleasion_proxy::ca::fingerprint_sha256_der;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer as _;
 
@@ -123,6 +124,9 @@ pub struct BundleState {
     pub fleasion_certificates: usize,
     /// Recognised blocks identical to the current CA.
     pub current_certificates: usize,
+    /// SHA-256 fingerprint of the single Fleasion CA block in the file, when
+    /// there is exactly one.
+    pub current_fingerprint: Option<String>,
     /// Health verdict.
     pub health: BundleHealth,
 }
@@ -144,6 +148,29 @@ pub struct CaPatch {
     pub state: BundleState,
     /// Whether a stale or duplicate copy of our CA was removed.
     pub replaced_existing: bool,
+    /// SHA-256 fingerprint of the CA the proxy signs with.
+    pub expected_fingerprint: Option<String>,
+    /// SHA-256 fingerprint of the Fleasion CA block re-read from the file.
+    pub bundle_fingerprint: Option<String>,
+    /// Whether the read-back block is byte-for-byte the proxy's CA.
+    pub fingerprint_matches: bool,
+}
+
+impl CaPatch {
+    /// One-line fingerprint comparison for the dashboard log.
+    #[must_use]
+    pub fn fingerprint_report(&self) -> String {
+        format!(
+            "CA fingerprint {}; bundle fingerprint {}; {}",
+            self.expected_fingerprint.as_deref().unwrap_or("unreadable"),
+            self.bundle_fingerprint.as_deref().unwrap_or("missing"),
+            if self.fingerprint_matches {
+                "match"
+            } else {
+                "MISMATCH"
+            }
+        )
+    }
 }
 
 /// Install `ca_pem` into `cacert` as the only Fleasion CA block.
@@ -202,11 +229,62 @@ pub fn ensure_ca_at(
             .map_err(|error| BundleError::io(cacert, error))?;
     }
 
+    let state = bundle_state(cacert, ca_pem)?;
+
+    // Read the file back and compare fingerprints: the certificate Roblox will
+    // trust has to be the exact one this proxy's leaves are signed with, or the
+    // first settings fetch fails with `TlsVerificationFail` before any FastFlag
+    // applies.
+    let read_back =
+        fsutil::read_text_lossy(cacert).map_err(|error| BundleError::io(cacert, error))?;
+    let expected_fingerprint = pem_fingerprint(ca_pem);
+    let read_back_fingerprints = fleasion_ca_fingerprints(&read_back);
+    let bundle_fingerprint = match read_back_fingerprints.len() {
+        1 => read_back_fingerprints.first().cloned(),
+        _ => None,
+    };
+    let fingerprint_matches = match (&expected_fingerprint, &bundle_fingerprint) {
+        (Some(expected), Some(found)) => expected == found && read_back_fingerprints.len() == 1,
+        _ => false,
+    };
+
     Ok(CaPatch {
         changed,
-        state: bundle_state(cacert, ca_pem)?,
+        state,
         replaced_existing: fleasion_count > 0 && (fleasion_count != 1 || current_count != 1),
+        expected_fingerprint,
+        bundle_fingerprint,
+        fingerprint_matches,
     })
+}
+
+/// SHA-256 fingerprint of the first certificate block in `pem`.
+#[must_use]
+pub fn pem_fingerprint(pem: &str) -> Option<String> {
+    let (_, block) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).ok()?;
+    Some(fingerprint_sha256_der(&block.contents))
+}
+
+/// SHA-256 fingerprints of every Fleasion CA block in a bundle.
+#[must_use]
+pub fn fleasion_ca_fingerprints(bundle: &str) -> Vec<String> {
+    let normalized = normalize_newlines(bundle);
+    pem_blocks(&normalized)
+        .into_iter()
+        .filter(|block| is_fleasion_ca_block(block))
+        .filter_map(pem_fingerprint)
+        .collect()
+}
+
+/// Canonical PEM of every Fleasion CA block in a bundle.
+#[must_use]
+pub fn fleasion_ca_pems(bundle: &str) -> Vec<String> {
+    let normalized = normalize_newlines(bundle);
+    pem_blocks(&normalized)
+        .into_iter()
+        .filter(|block| is_fleasion_ca_block(block))
+        .map(normalize_pem_block)
+        .collect()
 }
 
 /// Remove every Fleasion CA block from `cacert`, leaving the rest untouched.
@@ -255,6 +333,7 @@ pub fn bundle_state(cacert: &Path, ca_pem: &str) -> Result<BundleState, BundleEr
                 total_certificates: 0,
                 fleasion_certificates: 0,
                 current_certificates: 0,
+                current_fingerprint: None,
                 health: BundleHealth::Missing,
             });
         }
@@ -265,6 +344,14 @@ pub fn bundle_state(cacert: &Path, ca_pem: &str) -> Result<BundleState, BundleEr
     let normalized = normalize_newlines(&text);
     let total = pem_blocks(&normalized).len();
     let (_, fleasion, current) = analyze_and_strip(&normalized, ca_pem);
+    let fingerprints = fleasion_ca_fingerprints(&normalized);
+    let current_fingerprint = match fingerprints.len() {
+        1 => fingerprints.first().cloned(),
+        _ => None,
+    };
+    let expected_fingerprint = pem_fingerprint(ca_pem);
+    let fingerprint_matches =
+        current_fingerprint.is_some() && current_fingerprint == expected_fingerprint;
 
     let health = if metadata.len() < MIN_HEALTHY_SIZE_BYTES {
         BundleHealth::TooSmall
@@ -274,7 +361,7 @@ pub fn bundle_state(cacert: &Path, ca_pem: &str) -> Result<BundleState, BundleEr
         BundleHealth::CaMissing
     } else if fleasion != 1 {
         BundleHealth::CaDuplicateOrStale
-    } else if current != 1 {
+    } else if current != 1 || !fingerprint_matches {
         BundleHealth::CaNotCurrent
     } else {
         BundleHealth::Healthy
@@ -286,6 +373,7 @@ pub fn bundle_state(cacert: &Path, ca_pem: &str) -> Result<BundleState, BundleEr
         total_certificates: total,
         fleasion_certificates: fleasion,
         current_certificates: current,
+        current_fingerprint,
         health,
     })
 }

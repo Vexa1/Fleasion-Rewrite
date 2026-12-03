@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cert_bundle::{is_fleasion_ca_block, normalize_pem_block};
+use crate::cert_bundle::{is_fleasion_ca_block, normalize_pem_block, pem_fingerprint};
 
 /// `/usr/bin/security`, the only tool used for keychain trust.
 const SECURITY: &str = "/usr/bin/security";
@@ -41,6 +41,12 @@ pub struct TrustReport {
     pub removed_stale: usize,
     /// Keychain that was touched.
     pub keychain: PathBuf,
+    /// SHA-256 fingerprint of the CA that was trusted.
+    pub fingerprint: Option<String>,
+    /// `security verify-cert` accepted the CA for the SSL policy.
+    pub verified: bool,
+    /// Why `security verify-cert` was not conclusive, when it was not.
+    pub verify_error: Option<String>,
     /// Why the pass failed, when it did.
     pub error: Option<String>,
 }
@@ -119,6 +125,29 @@ fn delete_certificate(keychain: &Path, thumbprint: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Ask `security` to evaluate the CA for the SSL policy.
+///
+/// This is the check macOS itself uses when a client validates against the
+/// system store, so it catches a trust setting that was stored but ignored.
+fn verify_trust(ca_cert: &Path, keychain: &Path) -> Result<(), String> {
+    let output = Command::new(SECURITY)
+        .args(["verify-cert", "-c"])
+        .arg(ca_cert)
+        .args(["-p", "ssl", "-k"])
+        .arg(keychain)
+        .output()
+        .map_err(|error| format!("could not run security verify-cert: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(if text.is_empty() {
+        format!("security verify-cert exited with {}", output.status)
+    } else {
+        text
+    })
+}
+
 /// Trust `ca_cert` in the login keychain, removing stale Fleasion CAs first.
 ///
 /// Returns a report instead of failing the caller so the dashboard can show the
@@ -131,9 +160,13 @@ pub fn install_trust(ca_cert: &Path, ca_pem: &str) -> TrustReport {
             changed: false,
             removed_stale: 0,
             keychain: PathBuf::new(),
+            fingerprint: pem_fingerprint(ca_pem),
+            verified: false,
+            verify_error: None,
             error: Some("the login keychain was not found".to_owned()),
         };
     };
+    let fingerprint = pem_fingerprint(ca_pem);
     let current = normalize_pem_block(ca_pem);
     let stored = stored_certificates(&keychain);
     let already_current = stored.iter().any(|entry| entry.pem == current);
@@ -149,11 +182,18 @@ pub fn install_trust(ca_cert: &Path, ca_pem: &str) -> TrustReport {
         }
     }
     if already_current {
+        let (verified, verify_error) = match verify_trust(ca_cert, &keychain) {
+            Ok(()) => (true, None),
+            Err(error) => (false, Some(error)),
+        };
         return TrustReport {
             trusted: true,
             changed,
             removed_stale,
             keychain,
+            fingerprint,
+            verified,
+            verify_error,
             error: None,
         };
     }
@@ -164,13 +204,22 @@ pub fn install_trust(ca_cert: &Path, ca_pem: &str) -> TrustReport {
         .arg(ca_cert)
         .output();
     match result {
-        Ok(output) if output.status.success() => TrustReport {
-            trusted: true,
-            changed: true,
-            removed_stale,
-            keychain,
-            error: None,
-        },
+        Ok(output) if output.status.success() => {
+            let (verified, verify_error) = match verify_trust(ca_cert, &keychain) {
+                Ok(()) => (true, None),
+                Err(error) => (false, Some(error)),
+            };
+            TrustReport {
+                trusted: true,
+                changed: true,
+                removed_stale,
+                keychain,
+                fingerprint,
+                verified,
+                verify_error,
+                error: None,
+            }
+        }
         Ok(output) => {
             let text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             TrustReport {
@@ -178,6 +227,9 @@ pub fn install_trust(ca_cert: &Path, ca_pem: &str) -> TrustReport {
                 changed,
                 removed_stale,
                 keychain,
+                fingerprint,
+                verified: false,
+                verify_error: None,
                 error: Some(if text.is_empty() {
                     format!("security exited with {}", output.status)
                 } else {
@@ -190,6 +242,9 @@ pub fn install_trust(ca_cert: &Path, ca_pem: &str) -> TrustReport {
             changed,
             removed_stale,
             keychain,
+            fingerprint,
+            verified: false,
+            verify_error: None,
             error: Some(format!("could not run security: {error}")),
         },
     }
@@ -207,6 +262,9 @@ pub fn strip_trust() -> TrustReport {
             changed: false,
             removed_stale: 0,
             keychain: PathBuf::new(),
+            fingerprint: None,
+            verified: false,
+            verify_error: None,
             error: Some("the login keychain was not found".to_owned()),
         };
     };
@@ -222,6 +280,9 @@ pub fn strip_trust() -> TrustReport {
         changed: removed_stale > 0,
         removed_stale,
         keychain,
+        fingerprint: None,
+        verified: false,
+        verify_error: None,
         error: None,
     }
 }

@@ -95,6 +95,9 @@ impl ReadOnlyGuard {
 
     /// Temporarily allow writes without forgetting the recorded modes.
     pub fn unlock(&self, paths: &[PathBuf]) -> usize {
+        // Serialise with `protect`: a background re-apply pass must not put the
+        // read-only bit back between this unlock and the caller's write.
+        let _modes = self.lock();
         let mut unlocked = 0;
         for path in paths {
             if path.exists() && fsutil::make_writable(path).unwrap_or(false) {
@@ -102,6 +105,34 @@ impl ReadOnlyGuard {
             }
         }
         unlocked
+    }
+
+    /// Run `action` with `paths` writable while holding the guard lock.
+    ///
+    /// The lock is held across the write, so a concurrent watcher pass cannot
+    /// re-apply the read-only bits mid-write and make it fail with `EACCES`.
+    /// Recorded modes are re-applied read-only afterwards, exactly as `protect`
+    /// would leave them.
+    pub fn with_writable<T>(&self, paths: &[PathBuf], action: impl FnOnce() -> T) -> T {
+        let modes = self.lock();
+        for path in paths {
+            if path.is_file() {
+                fsutil::clear_write_barriers(path);
+                let _ = fsutil::make_writable(path);
+            }
+        }
+        let result = action();
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(mode) = modes.get(path).copied() {
+                let _ = fsutil::set_mode(path, mode & !0o200);
+            } else {
+                let _ = fsutil::make_read_only(path);
+            }
+        }
+        result
     }
 
     /// Put the recorded mode back and stop tracking these paths.
@@ -229,6 +260,22 @@ mod tests {
         assert_eq!(reopened.tracked(), 1);
         assert_eq!(reopened.restore_all(), 1);
         assert_eq!(fsutil::mode_of(&file).expect("mode") & 0o777, 0o644);
+    }
+
+    #[test]
+    fn with_writable_writes_and_leaves_the_files_read_only() {
+        let dir = tempfile::tempdir().expect("temp");
+        let file = guarded_file(dir.path());
+        let guard = ReadOnlyGuard::at_file(dir.path().join("modes.json"));
+        guard.protect(std::slice::from_ref(&file));
+
+        guard.with_writable(std::slice::from_ref(&file), || {
+            fs::write(&file, "patched").expect("write inside the window");
+        });
+
+        assert_eq!(fs::read_to_string(&file).expect("read"), "patched");
+        assert_eq!(fsutil::mode_of(&file).expect("mode") & 0o200, 0);
+        assert!(guard.is_protected(&file));
     }
 
     #[test]

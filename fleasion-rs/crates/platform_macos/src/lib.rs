@@ -27,6 +27,7 @@ pub mod patcher;
 pub mod roblox_status;
 pub mod root_helper;
 pub mod rosemary;
+pub mod self_test;
 pub mod single_instance;
 pub mod system_proxy;
 pub mod update_check;
@@ -68,6 +69,7 @@ pub use root_helper::{
 pub use rosemary::{
     managed_launch_plan, managed_prefix_directory, rosemary_environment, PinnedBuild,
 };
+pub use self_test::{run_ca_self_test, CaSelfTest, SELF_TEST_HOST};
 pub use single_instance::{
     claim, claim_at, other_fleasion_pids, run_restart_handoff_parent, send_command, ControlCommand,
     ControlServer, ControlServerThread, RestartHandoffError, SingleInstanceLock,

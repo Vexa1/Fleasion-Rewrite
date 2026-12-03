@@ -293,6 +293,9 @@ pub struct FleasionApp {
     restoring_everything: bool,
     launching_roblox: bool,
     launch_link: String,
+    /// Why the last CA self-test failed, which blocks Launch Roblox.
+    #[cfg(target_os = "macos")]
+    ca_self_test_failure: Option<String>,
     #[cfg(target_os = "macos")]
     roblox_ca_watcher: Option<RobloxCaWatcher>,
     #[cfg(target_os = "macos")]
@@ -434,6 +437,8 @@ impl FleasionApp {
             launching_roblox: false,
             launch_link: String::new(),
             #[cfg(target_os = "macos")]
+            ca_self_test_failure: None,
+            #[cfg(target_os = "macos")]
             roblox_ca_watcher: None,
             #[cfg(target_os = "macos")]
             system_proxy_session: None,
@@ -518,26 +523,7 @@ impl FleasionApp {
         let report =
             fleasion_platform_macos::install_trust(&ca.certificate_path(), ca.certificate_pem());
         if report.trusted {
-            self.push_log(
-                LogLevel::Info,
-                if report.changed {
-                    format!(
-                        "Trusted the Fleasion CA in the login keychain ({}) .",
-                        report.keychain.display()
-                    )
-                } else {
-                    "The Fleasion CA is already trusted in the login keychain.".to_owned()
-                },
-            );
-            if report.removed_stale > 0 {
-                self.push_log(
-                    LogLevel::Info,
-                    format!(
-                        "Removed {} stale Fleasion CA(s) from the login keychain.",
-                        report.removed_stale
-                    ),
-                );
-            }
+            self.log_trust_report(&report);
             return;
         }
         let detail = report
@@ -561,6 +547,164 @@ impl FleasionApp {
 
     #[cfg(not(target_os = "macos"))]
     fn ensure_login_keychain_trust(&mut self) {}
+
+    /// Log one keychain trust pass, including the CA fingerprint and whether
+    /// `security verify-cert` accepted it for the SSL policy.
+    #[cfg(target_os = "macos")]
+    fn log_trust_report(&mut self, report: &fleasion_platform_macos::keychain::TrustReport) {
+        self.push_log(
+            LogLevel::Info,
+            if report.changed {
+                format!(
+                    "Trusted the Fleasion CA in the login keychain ({}) .",
+                    report.keychain.display()
+                )
+            } else {
+                "The Fleasion CA is already trusted in the login keychain.".to_owned()
+            },
+        );
+        if let Some(fingerprint) = &report.fingerprint {
+            self.push_log(
+                LogLevel::Info,
+                format!("Keychain CA SHA-256 fingerprint: {fingerprint}."),
+            );
+        }
+        if report.removed_stale > 0 {
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "Removed {} stale Fleasion CA(s) from the login keychain.",
+                    report.removed_stale
+                ),
+            );
+        }
+        if report.verified {
+            self.push_log(
+                LogLevel::Info,
+                "security verify-cert accepted the Fleasion CA for the SSL policy.".to_owned(),
+            );
+        } else if let Some(error) = &report.verify_error {
+            self.push_log(
+                LogLevel::Warn,
+                format!("security verify-cert did not confirm the CA trust: {error}"),
+            );
+        }
+    }
+
+    /// Prepare the proxy CA before the listener starts.
+    ///
+    /// A valid CA on disk is reused untouched. Only when none exists (or the
+    /// stored one is stale) is a new one minted, and then the Roblox bundles
+    /// and the login keychain are re-pointed at it immediately so the CA in
+    /// `cacert.pem` is never a different certificate from the one the proxy
+    /// signs with.
+    #[cfg(target_os = "macos")]
+    fn ensure_proxy_ca_installed(&mut self) {
+        let ca = match CertificateAuthority::ensure_default() {
+            Ok(ca) => ca,
+            Err(error) => {
+                self.push_log(
+                    LogLevel::Error,
+                    format!("The proxy CA could not be prepared: {error}"),
+                );
+                return;
+            }
+        };
+        if !ca.was_generated() {
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "Using the existing Fleasion CA (SHA-256 {}).",
+                    ca.fingerprint_sha256()
+                ),
+            );
+            return;
+        }
+
+        self.push_log(
+            LogLevel::Warn,
+            format!(
+                "Generated a new Fleasion CA (SHA-256 {}); re-installing it into Roblox and the login keychain.",
+                ca.fingerprint_sha256()
+            ),
+        );
+        let patcher = RobloxPatcher::new(ca.certificate_pem().to_owned());
+        self.log_ca_patch(&patcher.apply());
+        let report =
+            fleasion_platform_macos::install_trust(&ca.certificate_path(), ca.certificate_pem());
+        self.log_trust_report(&report);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ensure_proxy_ca_installed(&mut self) {}
+
+    /// Startup self-test: trust only the CA read back from Roblox's bundle and
+    /// complete a TLS handshake with the local proxy.
+    ///
+    /// Returns `false` when Roblox must not be launched, and leaves the reason
+    /// in the dashboard. The patch is re-applied first, so a Roblox update that
+    /// replaced `cacert.pem` is repaired before the check.
+    #[cfg(target_os = "macos")]
+    fn run_ca_self_test(&mut self, addr: std::net::SocketAddr) -> bool {
+        let ca = match CertificateAuthority::ensure_default() {
+            Ok(ca) => ca,
+            Err(error) => {
+                let reason = format!("the proxy CA is unavailable: {error}");
+                self.ca_self_test_failure = Some(reason.clone());
+                self.report_integration_failure("Roblox CA self-test failed", reason);
+                return false;
+            }
+        };
+        let patcher = RobloxPatcher::new(ca.certificate_pem().to_owned());
+        let report = fleasion_platform_macos::run_ca_self_test(
+            &patcher,
+            addr,
+            fleasion_platform_macos::SELF_TEST_HOST,
+        );
+        for line in &report.lines {
+            self.push_log(
+                if report.passed() {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Error
+                },
+                format!("Roblox CA self-test: {line}"),
+            );
+        }
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "Roblox CA self-test fingerprints: proxy CA {}; matched bundles {}.",
+                report.ca_fingerprint.as_deref().unwrap_or("unreadable"),
+                report.matched
+            ),
+        );
+
+        if report.passed() {
+            self.ca_self_test_failure = None;
+            self.push_log(
+                LogLevel::Info,
+                format!("Roblox CA self-test passed: {}.", report.summary()),
+            );
+            return true;
+        }
+
+        let reason = report.summary();
+        self.ca_self_test_failure = Some(reason.clone());
+        self.report_integration_failure(
+            "Roblox CA self-test failed",
+            format!(
+                "{reason}. The self-test connects to the local proxy for {} trusting only the CA stored in Roblox's ssl/cacert.pem, the same check Roblox makes, so launching now would fail with TlsVerificationFail.",
+                fleasion_platform_macos::SELF_TEST_HOST
+            ),
+        );
+        false
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn run_ca_self_test(&mut self, _addr: std::net::SocketAddr) -> bool {
+        true
+    }
 
     fn start_proxy(&mut self) {
         if !self.status.can_start() {
@@ -591,6 +735,8 @@ impl FleasionApp {
         }
         self.failure = None;
         self.asset_traffic_seen = false;
+        #[cfg(target_os = "macos")]
+        self.ensure_proxy_ca_installed();
         self.status = ProxyStatus::Starting;
         self.push_log(
             LogLevel::Info,
@@ -1103,7 +1249,7 @@ impl FleasionApp {
                         LogLevel::Error
                     },
                     format!(
-                        "{resources}/ssl/cacert.pem: health={} ({} bytes, {} certs, {} Fleasion, {} current); backup {}; {}.",
+                        "{resources}/ssl/cacert.pem: health={} ({} bytes, {} certs, {} Fleasion, {} current); backup {}; {}; {}.",
                         state.health.reason(),
                         state.size,
                         state.total_certificates,
@@ -1118,7 +1264,8 @@ impl FleasionApp {
                             "CA verified present"
                         } else {
                             "CA NOT present after write"
-                        }
+                        },
+                        install.primary_fingerprint
                     ),
                 );
             } else {
@@ -1183,7 +1330,7 @@ impl FleasionApp {
                         LogLevel::Error
                     },
                     format!(
-                        "Installer cacert.pem {}: health={health}; backup {}; {}.",
+                        "Installer cacert.pem {}: health={health}; backup {}; {}; {}.",
                         installer.path.display(),
                         if installer.backed_up {
                             "present"
@@ -1194,7 +1341,8 @@ impl FleasionApp {
                             "CA verified present"
                         } else {
                             "CA NOT present after write"
-                        }
+                        },
+                        installer.fingerprint_report()
                     ),
                 );
             }
@@ -1236,6 +1384,16 @@ impl FleasionApp {
                 "Launch Roblox failed",
                 "Start the proxy before launching Roblox.".to_owned(),
             );
+            return;
+        }
+        let ProxyStatus::Running { addr } = self.status else {
+            self.report_integration_failure(
+                "Launch Roblox failed",
+                "The proxy is not listening yet; start it before launching Roblox.".to_owned(),
+            );
+            return;
+        };
+        if !self.run_ca_self_test(addr) {
             return;
         }
         let ca = match CertificateAuthority::ensure_default() {
@@ -1887,6 +2045,9 @@ impl FleasionApp {
                 self.proxy_features_enabled = true;
                 self.start_roblox_ca_watcher();
                 self.ensure_login_keychain_trust();
+                if matches!(self.status, ProxyStatus::Running { .. }) {
+                    self.run_ca_self_test(addr);
+                }
                 if !was_stopping {
                     self.apply_system_proxy(addr.port());
                 }

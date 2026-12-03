@@ -15,8 +15,8 @@
 - Chunk 4: `fleasion-proxy::ca` — local root CA and per-host leaf certificates (`utils/certs.py`):
   - `CertificateAuthority::ensure(dir)` / `ensure_default()` creates `<config>/proxy_ca/{ca.crt,ca.key}` once, or reloads it; a CA that is unreadable, mismatched with its key, missing a key id or within 30 days of expiry is regenerated, exactly like Python.
   - `leaf_for_host(host)` signs an `825`-day leaf (SNI-agnostic; SAN DNS or IP), caches it in memory and on disk as `<host>.crt`/`<host>.key` (`*` → `_wildcard_`), and reuses the files only when CN/SAN cover the host, the issuer is this CA, the key matches, the leaf verifies against the CA public key and 7+ days remain.
-  - Exposes PEM/DER for chain and PKCS#8 key plus on-disk paths for the future rustls listener; keys are written owner-only (0600) with a chmod after write.
-  - Pure Rust stack: `rcgen` (no crypto backend) for ASN.1, `p256` for ECDSA P-256 sign/verify, `x509-parser` (no `verify`/ring feature) for reuse checks, `sha1` for key identifiers, `time` for validity windows. Nothing requires a C toolchain, so the Darwin cross-check works.
+  - Exposes PEM/DER for chain and a PKCS#8 DER key (PKCS#1 PEM on disk, like Python) plus on-disk paths for the rustls listener; keys are written owner-only (0600) with a chmod after write.
+  - Pure Rust stack: `rcgen` (no crypto backend) for ASN.1, the RustCrypto `rsa` crate for RSA-2048 PKCS#1 v1.5 SHA-256 sign/verify, `x509-parser` (no `verify`/ring feature) for reuse checks, `sha1` for subject key identifiers over the DER SubjectPublicKeyInfo, `sha2` for fingerprints, `time` for validity windows. Nothing requires a C toolchain, so the Darwin cross-check works.
 - Verification: `cargo check --workspace --all-targets` passes for `x86_64-apple-darwin`; `cargo test -p fleasion-proxy -p fleasion-core --target x86_64-unknown-linux-gnu` → 10 + 49 passed (tests compile for Darwin but can only run on a host target here).
 - Toolchain note: rustup + `rust-std-x86_64-apple-darwin` installed in the build VM (cargo 1.100.1).
 
@@ -36,7 +36,7 @@
   - TLS interception only for port 443 targets in `intercepted_hosts` (defaults to the six `INTERCEPTED_HOSTS`); every other host is a raw `copy_bidirectional` tunnel that is never decrypted.
   - Intercepted sessions terminate TLS with a leaf from our CA, then forward each HTTP/1.1 request over a fresh TLS connection to the real host (ALPN `http/1.1` both ways), verified against the Mozilla root bundle (`webpki-roots`).
   - `body_codec.rs`: gzip, deflate (zlib or raw) and brotli decode/encode; responses are decoded before a `ResponseInterceptor` sees them and re-encoded with the same codec; with no interceptor the original bytes pass through untouched.
-  - TLS runs on `rustls-provider-rustcrypto-pq` (pure Rust, TLS 1.2 + 1.3, ECDSA P-256 signing and verification), so there is still no `ring`/`aws-lc-rs`/OpenSSL and no C toolchain (`cargo tree -i ring` → no such package).
+  - TLS runs on `rustls-provider-rustcrypto-pq` (pure Rust, TLS 1.2 + 1.3, RSA-2048 signing and verification for our leaves), so there is still no `ring`/`aws-lc-rs`/OpenSSL and no C toolchain (`cargo tree -i ring` → no such package).
 - Verification: `cargo check --workspace --all-targets` passes for `x86_64-apple-darwin` with no warnings; `cargo test -p fleasion-core -p fleasion-proxy -p fleasion-platform-macos --target x86_64-unknown-linux-gnu` → 49 + 27 + 32 passed.
 
 - Chunk 7: `fleasion-platform-macos` Roblox Env Proxy routing (`env_proxy.rs`, `env_lifecycle.rs`, `links.rs`), porting `platform_macos.relaunch_roblox_with_proxy_env`, `env_lifecycle.EnvProxyLifecycleController` and `roblox_launch.py`:
@@ -158,7 +158,7 @@
 - Draco: no pure-Rust decoder; decide before mesh import.
 - The macOS hotkey backend is new (Python has no macOS backend): `global-hotkey` uses Carbon `RegisterEventHotKey`, which needs Accessibility/Input Monitoring permission on Catalina and was compiled but not run here.
 - `build.target` is pinned to darwin, so `cargo test` binaries cannot execute in the VM.
-- CA keys are ECDSA P-256 (Python: RSA-2048): a `proxy_ca/` left by the Python build has an RSA key, so the port regenerates the CA once and the user re-imports the certificate. Private keys are PKCS#8 PEM (`PRIVATE KEY`) instead of Python's `RSA PRIVATE KEY`.
+- The CA and every leaf are RSA-2048 with `sha256WithRSAEncryption`, stored as PKCS#1 PEM (`RSA PRIVATE KEY`), matching `certs.py` byte-for-byte in key type, subject (`CN=Fleasion Proxy CA, O=Fleasion`), criticality of `basicConstraints`/`keyUsage`, SHA-1 subject key identifiers over the DER SubjectPublicKeyInfo, 3650/825-day lifetimes and the five-minute backdated `notBefore`.
 - Custom-Flag Windows cache priming is only active when a `flag_cache.dat` path is injected; macOS seeding needs the resource directories injected (discovery lives in `fleasion-platform-macos`). Neither GUI nor proxy startup calls the priming methods yet.
 - The ClientSettings merge API is not wired into `server.rs`: `merge_response` returns the delivered signature and the caller must pass it to `note_response_success` after the body reaches the client (Python commits freshness only after its writer drains). No response interceptor is registered yet, so custom flags are not yet applied at runtime.
 - Modifications: custom fonts, OBJ→mesh, KTX2 image coercion, SolidModel/TexturePack conversions and the framerate-cap XML writer (`global_settings_manager.py`) are not ported; font-target entries report `UnsupportedConversion`, and `global_settings` is persisted/migrated but not written to Roblox. Asset-ID sources need an `AssetFetcher` implementation from the GUI/proxy. The read-only file guard is not ported.

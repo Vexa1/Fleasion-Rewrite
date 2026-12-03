@@ -10,10 +10,11 @@ description = "Local HTTPS interceptor and asset pipeline for Fleasion"
 [dependencies]
 fleasion-core.workspace = true
 
-# Certificates: rcgen builds the X.509 structures, p256 signs them. rcgen runs
-# without a crypto backend so no C toolchain is needed to cross-compile.
+# Certificates: rcgen builds the X.509 structures, the RustCrypto `rsa` crate
+# signs them. Both are pure Rust, so no C toolchain is needed to cross-compile,
+# and RSA-2048 matches the Python implementation's keys exactly.
 rcgen = { version = "0.13", default-features = false, features = ["pem"] }
-p256 = { version = "0.13", features = ["pem", "pkcs8"] }
+rsa = { version = "0.9", features = ["sha2", "pem"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha1 = "0.10"
 x509-parser = { version = "0.16", default-features = false }

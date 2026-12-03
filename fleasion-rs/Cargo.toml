@@ -10,7 +10,7 @@ members = [
 default-members = ["crates/fleasion"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.80"
 authors = ["Fleasion contributors", "Fleasion Rust port"]
@@ -24,6 +24,11 @@ fleasion-platform-macos = { path = "crates/platform_macos" }
 # Low-memory build settings for the 8 GB mid-2012 MacBook Pro.
 [profile.dev]
 opt-level = 1
+
+# RSA-2048 key generation and signing are bignum-bound; unoptimised
+# `num-bigint-dig` makes a CA take seconds instead of milliseconds.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

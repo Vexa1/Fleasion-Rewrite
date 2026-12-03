@@ -40,8 +40,31 @@ pub struct CaFileOutcome {
     pub backed_up: bool,
     /// Whether the re-read bundle contains exactly the current CA.
     pub verified: bool,
+    /// SHA-256 of the CA the proxy signs with.
+    pub expected_fingerprint: Option<String>,
+    /// SHA-256 of the Fleasion CA block re-read from the file.
+    pub bundle_fingerprint: Option<String>,
+    /// Whether the two fingerprints are equal.
+    pub fingerprint_matches: bool,
     /// Any error encountered for this file.
     pub error: Option<String>,
+}
+
+impl CaFileOutcome {
+    /// One-line fingerprint comparison for the dashboard log.
+    #[must_use]
+    pub fn fingerprint_report(&self) -> String {
+        format!(
+            "CA fingerprint {}; bundle fingerprint {}; {}",
+            self.expected_fingerprint.as_deref().unwrap_or("unreadable"),
+            self.bundle_fingerprint.as_deref().unwrap_or("missing"),
+            if self.fingerprint_matches {
+                "match"
+            } else {
+                "MISMATCH"
+            }
+        )
+    }
 }
 
 /// Outcome of undoing Fleasion's Roblox patches.
@@ -64,6 +87,8 @@ pub struct InstallOutcome {
     pub cacert_verified: bool,
     /// Whether the primary CA has a saved original.
     pub cacert_backed_up: bool,
+    /// Fingerprint comparison for the primary `ssl/cacert.pem`.
+    pub primary_fingerprint: String,
     /// Whether a startup settings file changed.
     pub settings_changed: bool,
     /// Whether every startup settings path verified the CA flag.
@@ -237,6 +262,7 @@ impl RobloxPatcher {
             cacert_changed: primary.changed,
             cacert_verified: primary.verified,
             cacert_backed_up: primary.backed_up,
+            primary_fingerprint: primary.fingerprint_report(),
             settings_changed: false,
             settings_verified: false,
             settings: Vec::new(),
@@ -287,7 +313,10 @@ impl RobloxPatcher {
                 changed: patch.changed,
                 state: Some(patch.state.clone()),
                 backed_up: self.backups.has_backup(&cacert),
-                verified: patch.state.healthy(),
+                verified: patch.state.healthy() && patch.fingerprint_matches,
+                expected_fingerprint: patch.expected_fingerprint,
+                bundle_fingerprint: patch.bundle_fingerprint,
+                fingerprint_matches: patch.fingerprint_matches,
                 error: None,
             },
             Err(error) => CaFileOutcome {
@@ -296,9 +325,18 @@ impl RobloxPatcher {
                 state: None,
                 backed_up: self.backups.has_backup(&cacert),
                 verified: false,
+                expected_fingerprint: cert_bundle::pem_fingerprint(&self.ca_pem),
+                bundle_fingerprint: None,
+                fingerprint_matches: false,
                 error: Some(error.to_string()),
             },
         }
+    }
+
+    /// SHA-256 fingerprint of the CA this patcher installs.
+    #[must_use]
+    pub fn ca_fingerprint(&self) -> Option<String> {
+        cert_bundle::pem_fingerprint(&self.ca_pem)
     }
 
     /// Files Fleasion holds read-only for one install.
@@ -392,10 +430,9 @@ impl RobloxPatcher {
     /// with this so the guard's recorded modes stay accurate.
     pub fn with_files_unlocked<T>(&self, resources: &Path, action: impl FnOnce() -> T) -> T {
         let files = self.managed_files(resources);
-        self.guard.unlock(&files);
-        let result = action();
-        self.guard.protect(&files);
-        result
+        // Hold the guard lock across the write so a concurrent watcher pass
+        // cannot make the files read-only again mid-write.
+        self.guard.with_writable(&files, action)
     }
 
     /// Whether a managed file is currently guarded.
@@ -619,8 +656,10 @@ mod tests {
         let mut watcher = patcher.start_watcher(Duration::from_millis(50));
 
         let cacert = resources.join("ssl").join("cacert.pem");
-        fsutil::make_writable(&cacert).expect("writable");
-        fs::write(&cacert, bundle("roblox-update")).expect("replace bundle");
+        // Simulate the launcher replacing the bundle the way Roblox does.
+        patcher.with_files_unlocked(&resources, || {
+            fs::write(&cacert, bundle("roblox-update")).expect("replace bundle");
+        });
         assert!(!cert_bundle::contains_current_ca(
             &fs::read_to_string(&cacert).expect("read"),
             &ca
