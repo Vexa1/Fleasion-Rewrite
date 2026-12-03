@@ -7,12 +7,21 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender};
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use std::sync::Arc;
 
 use eframe::egui::{self, Color32, RichText};
 use fleasion_core::paths::{proxy_ca_dir, settings_file};
 use fleasion_core::{cache_dir, config_dir, Settings};
+#[cfg(target_os = "macos")]
+use fleasion_platform_macos::{ApplyOutcome, RobloxPatcher, SystemProxySession, Watcher};
+#[cfg(target_os = "macos")]
+use fleasion_proxy::ca::CertificateAuthority;
 
 use crate::events::AppEvent;
 use crate::gate::ProxyGate;
@@ -26,6 +35,10 @@ use crate::DashboardTab;
 
 /// How many log rows the panel keeps.
 pub const LOG_LIMIT: usize = 2000;
+
+/// How often the Roblox CA/flag patch is re-checked while the proxy runs.
+#[cfg(target_os = "macos")]
+const ROBLOX_CA_REAPPLY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Proxy listener lifecycle as shown in the status strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +101,28 @@ impl ProxyStatus {
     }
 }
 
+/// Human-readable label for a saved routing mode.
+#[must_use]
+fn proxy_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "system_proxy" => "System Proxy",
+        _ => "Env Proxy",
+    }
+}
+
+/// Cached Roblox process state for the Proxy tab status lines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RobloxStatus {
+    /// Whether a Player process was found.
+    running: bool,
+    /// Whether its launch environment points at the Fleasion listener.
+    using_proxy: bool,
+}
+
+/// How often the Roblox process environment is re-read.
+#[cfg(target_os = "macos")]
+const ROBLOX_STATUS_INTERVAL: Duration = Duration::from_secs(2);
+
 /// A startup/stop failure kept visible until the next command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyFailure {
@@ -143,6 +178,105 @@ fn clock_now() -> String {
     )
 }
 
+/// Live patch watcher started with the proxy.
+#[cfg(target_os = "macos")]
+struct RobloxCaWatcher {
+    patcher: Arc<RobloxPatcher>,
+    watcher: Watcher,
+    last_outcome: Option<ApplyOutcome>,
+}
+
+/// Translate one env-proxy launch result into dashboard messages.
+#[cfg(target_os = "macos")]
+fn env_proxy_launch_outcome(
+    outcome: &fleasion_platform_macos::LaunchOutcome,
+) -> crate::events::RobloxLaunchOutcome {
+    use fleasion_platform_macos::{LaunchOutcome, LaunchSkip};
+    let mut messages = Vec::new();
+    match outcome {
+        LaunchOutcome::Launched {
+            app,
+            repairs,
+            had_target,
+        } => {
+            messages.push(format!(
+                "Launched Roblox through the Fleasion env proxy: {}",
+                app.display()
+            ));
+            if *had_target {
+                messages.push("The launch URI was handed to the new Player.".to_owned());
+            }
+            if *repairs > 0 {
+                messages.push(format!(
+                    "The Roblox CA bundle was repaired {repairs} time(s) after launch."
+                ));
+            }
+            crate::events::RobloxLaunchOutcome {
+                pid: None,
+                messages,
+                error: None,
+            }
+        }
+        LaunchOutcome::AlreadyHandled => crate::events::RobloxLaunchOutcome {
+            pid: None,
+            messages: vec!["A Roblox launch was already handled for this window.".to_owned()],
+            error: None,
+        },
+        LaunchOutcome::Adopted { app } => crate::events::RobloxLaunchOutcome {
+            pid: None,
+            messages: vec![format!(
+                "Adopted the running Roblox Player at {} without relaunching it.",
+                app.display()
+            )],
+            error: None,
+        },
+        LaunchOutcome::Skipped(skip) => crate::events::RobloxLaunchOutcome {
+            pid: None,
+            messages: Vec::new(),
+            error: Some(match skip {
+                LaunchSkip::ProxyNotReady => {
+                    "The local proxy was not accepting connections at 127.0.0.1:58443.".to_owned()
+                }
+                LaunchSkip::NoPlayerApp => {
+                    "No Roblox Player app bundle was found. Install Roblox or set its path."
+                        .to_owned()
+                }
+                LaunchSkip::ExistingPlayerStillRunning => {
+                    "The running Roblox Player did not exit, so it was not relaunched. Quit Roblox and try again."
+                        .to_owned()
+                }
+                LaunchSkip::LaunchFailed => {
+                    "open did not start RobloxPlayer. Check the log for the LaunchServices error."
+                        .to_owned()
+                }
+                LaunchSkip::Cancelled => "The launch was cancelled.".to_owned(),
+            }),
+        },
+    }
+}
+
+/// Translate one Roblox URI handoff into dashboard messages.
+#[cfg(target_os = "macos")]
+fn uri_launch_outcome(
+    outcome: &fleasion_platform_macos::UriLaunchOutcome,
+) -> crate::events::RobloxLaunchOutcome {
+    match outcome {
+        fleasion_platform_macos::UriLaunchOutcome::OwnedPlayerKept => {
+            crate::events::RobloxLaunchOutcome {
+                pid: None,
+                messages: vec![
+                    "Roblox is already running with the proxy environment; the link was left to it."
+                        .to_owned(),
+                ],
+                error: None,
+            }
+        }
+        fleasion_platform_macos::UriLaunchOutcome::Relaunched(inner) => {
+            env_proxy_launch_outcome(inner)
+        }
+    }
+}
+
 /// The dashboard application state.
 pub struct FleasionApp {
     tab: DashboardTab,
@@ -150,6 +284,19 @@ pub struct FleasionApp {
     status: ProxyStatus,
     failure: Option<ProxyFailure>,
     proxy_features_enabled: bool,
+    asset_traffic_seen: bool,
+    roblox_status: RobloxStatus,
+    #[cfg(target_os = "macos")]
+    last_roblox_status_check: Option<Instant>,
+    proxy_testing: bool,
+    confirm_restore_everything: bool,
+    restoring_everything: bool,
+    launching_roblox: bool,
+    launch_link: String,
+    #[cfg(target_os = "macos")]
+    roblox_ca_watcher: Option<RobloxCaWatcher>,
+    #[cfg(target_os = "macos")]
+    system_proxy_session: Option<SystemProxySession>,
     misc_gate: ProxyGate,
     subplace_gate: ProxyGate,
     replacer_gate: ProxyGate,
@@ -198,6 +345,39 @@ impl FleasionApp {
             }
         };
         let proxy_features_enabled = settings.proxy_features_enabled();
+        #[cfg(target_os = "macos")]
+        match fleasion_platform_macos::recover_pending() {
+            Ok(Some(report)) => {
+                logs.push_back(LogEntry::new(
+                    LogLevel::Warn,
+                    format!(
+                        "Restored system proxy settings left by an earlier crash for {} network service(s): {}.",
+                        report.services.len(),
+                        report.services.join(", ")
+                    ),
+                ));
+                for warning in report.warnings {
+                    logs.push_back(LogEntry::new(LogLevel::Warn, warning));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => logs.push_back(LogEntry::new(
+                LogLevel::Error,
+                format!("Could not restore stale system proxy settings: {error}"),
+            )),
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(content) = std::fs::read_to_string("/etc/hosts") {
+            let leftovers = fleasion_platform_macos::hosts_leftover_count(&content);
+            if leftovers > 0 {
+                logs.push_back(LogEntry::new(
+                    LogLevel::Warn,
+                    format!(
+                        "Found {leftovers} Fleasion leftover line(s) in /etc/hosts; use Restore everything to remove them."
+                    ),
+                ));
+            }
+        }
         logs.push_back(LogEntry::new(
             LogLevel::Info,
             format!(
@@ -244,6 +424,19 @@ impl FleasionApp {
             status: ProxyStatus::Stopped,
             failure: None,
             proxy_features_enabled,
+            asset_traffic_seen: false,
+            roblox_status: RobloxStatus::default(),
+            #[cfg(target_os = "macos")]
+            last_roblox_status_check: None,
+            proxy_testing: false,
+            confirm_restore_everything: false,
+            restoring_everything: false,
+            launching_roblox: false,
+            launch_link: String::new(),
+            #[cfg(target_os = "macos")]
+            roblox_ca_watcher: None,
+            #[cfg(target_os = "macos")]
+            system_proxy_session: None,
             misc_gate: ProxyGate::new(),
             subplace_gate: ProxyGate::new(),
             replacer_gate: ProxyGate::new(),
@@ -281,14 +474,133 @@ impl FleasionApp {
         }
     }
 
+    /// Response rewriter that merges custom FastFlags into ClientSettings.
+    ///
+    /// Python's `CustomFflagModifier` always merges (its `is_enabled()` is
+    /// always true), so this is registered on every start; it reloads the saved
+    /// flags whenever `settings.json` changes, and always adds
+    /// `DFIntSecondsBetweenDynamicVariableReloading=0`.
+    fn client_settings_interceptor(&self) -> Option<Arc<dyn fleasion_proxy::ResponseInterceptor>> {
+        use fleasion_proxy::addons::custom_fflags::{CustomFflagConfig, CustomFflagModifier};
+        let config = CustomFflagConfig::from_settings(&self.settings);
+        let modifier =
+            CustomFflagModifier::with_settings_path(config, fleasion_core::paths::settings_file());
+        Some(Arc::new(
+            move |context: &fleasion_proxy::ResponseContext<'_>, body: Vec<u8>| {
+                if !CustomFflagModifier::handles_path(context.path) {
+                    return None;
+                }
+                let merge = modifier.merge_response(context.path, body.clone());
+                merge.modified(&body).then_some(merge.body)
+            },
+        ))
+    }
+
+    /// Trust the proxy CA in the login keychain before Roblox is launched.
+    ///
+    /// Python aborts macOS proxy startup when `security add-trusted-cert`
+    /// fails, because Roblox validates against the system store whenever
+    /// `DFFlagHttpUseEmbeddedCaCerts` is false and every bootstrapper's HTTP
+    /// client always does. The listener is already bound at this point, so the
+    /// same failure stops it and reports the exact `security` text.
+    #[cfg(target_os = "macos")]
+    fn ensure_login_keychain_trust(&mut self) {
+        let ca = match CertificateAuthority::ensure_default() {
+            Ok(ca) => ca,
+            Err(error) => {
+                self.push_log(
+                    LogLevel::Error,
+                    format!("Login keychain CA trust skipped: {error}"),
+                );
+                return;
+            }
+        };
+        let report =
+            fleasion_platform_macos::install_trust(&ca.certificate_path(), ca.certificate_pem());
+        if report.trusted {
+            self.push_log(
+                LogLevel::Info,
+                if report.changed {
+                    format!(
+                        "Trusted the Fleasion CA in the login keychain ({}) .",
+                        report.keychain.display()
+                    )
+                } else {
+                    "The Fleasion CA is already trusted in the login keychain.".to_owned()
+                },
+            );
+            if report.removed_stale > 0 {
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Removed {} stale Fleasion CA(s) from the login keychain.",
+                        report.removed_stale
+                    ),
+                );
+            }
+            return;
+        }
+        let detail = report
+            .error
+            .unwrap_or_else(|| "the login keychain refused the certificate".to_owned());
+        self.push_log(
+            LogLevel::Error,
+            format!("Could not trust the Fleasion CA in the login keychain: {detail}"),
+        );
+        self.failure = Some(ProxyFailure {
+            summary: "The Fleasion CA could not be trusted in your login keychain.".to_owned(),
+            detail: format!(
+                "{detail} Unlock login.keychain if macOS asked, then start the proxy again."
+            ),
+        });
+        self.status = ProxyStatus::Failed;
+        self.proxy_features_enabled = false;
+        self.stop_roblox_ca_watcher();
+        self.worker.stop();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ensure_login_keychain_trust(&mut self) {}
+
     fn start_proxy(&mut self) {
         if !self.status.can_start() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if self.system_proxy_session.is_some() {
+            // A failed stop leaves the listener alive but the saved snapshot
+            // pending. Put the original settings back before binding a new
+            // port, otherwise system traffic can point at the old listener.
+            if let Err(error) = self.restore_system_proxy("restart") {
+                self.status = ProxyStatus::Failed;
+                self.failure = Some(ProxyFailure {
+                    summary: "System Proxy settings could not be restored before restarting."
+                        .to_owned(),
+                    detail: error,
+                });
+                return;
+            }
+        }
+        if self.settings.proxy_mode() == "system_proxy" && !cfg!(target_os = "macos") {
+            self.failure = Some(ProxyFailure {
+                summary: "System Proxy mode is available in the macOS build.".to_owned(),
+                detail: "Network service proxy settings are managed with networksetup.".to_owned(),
+            });
+            self.status = ProxyStatus::Failed;
+            return;
+        }
         self.failure = None;
+        self.asset_traffic_seen = false;
         self.status = ProxyStatus::Starting;
-        self.push_log(LogLevel::Info, "Requested a proxy start.");
-        if !self.worker.start() {
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "Requested a proxy start in {} mode.",
+                proxy_mode_label(self.settings.proxy_mode())
+            ),
+        );
+        let interceptor = self.client_settings_interceptor();
+        if !self.worker.start(interceptor) {
             self.status = ProxyStatus::Failed;
             self.failure = Some(ProxyFailure {
                 summary: "The background proxy runtime is not available.".to_owned(),
@@ -302,6 +614,18 @@ impl FleasionApp {
         if !self.status.can_stop() {
             return;
         }
+        let previous = self.status;
+        if let Err(error) = self.restore_system_proxy("stop") {
+            // Keep the listener alive when the system settings could not be
+            // put back, so traffic does not point at a dead port.
+            self.status = previous;
+            self.proxy_features_enabled = true;
+            self.failure = Some(ProxyFailure {
+                summary: "System Proxy settings could not be restored.".to_owned(),
+                detail: error,
+            });
+            return;
+        }
         self.status = ProxyStatus::Stopping;
         self.push_log(LogLevel::Info, "Requested a proxy stop.");
         if !self.worker.stop() {
@@ -311,6 +635,779 @@ impl FleasionApp {
                 detail: "Its command channel closed unexpectedly.".to_owned(),
             });
             self.proxy_features_enabled = false;
+        }
+    }
+
+    fn test_proxy(&mut self, ctx: &egui::Context) {
+        if self.proxy_testing {
+            return;
+        }
+        let ProxyStatus::Running { addr } = self.status else {
+            self.push_log(LogLevel::Warn, "Start the proxy before testing it.");
+            return;
+        };
+        let ca_path = match fleasion_proxy::ca::CertificateAuthority::ensure_default() {
+            Ok(ca) => ca.certificate_path(),
+            Err(error) => {
+                self.report_integration_failure(
+                    "Proxy test failed",
+                    format!("Could not load the proxy CA: {error}"),
+                );
+                return;
+            }
+        };
+
+        self.proxy_testing = true;
+        self.push_log(
+            LogLevel::Info,
+            format!("Testing the proxy through {addr} with an HTTPS Roblox API request."),
+        );
+        let sender = self.events_tx.clone();
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("fleasion-proxy-test".to_owned())
+            .spawn(move || {
+                let proxy = format!("http://{addr}");
+                let args = vec![
+                    "--proxy".to_owned(),
+                    proxy,
+                    "--noproxy".to_owned(),
+                    String::new(),
+                    "--cacert".to_owned(),
+                    ca_path.display().to_string(),
+                    "--connect-timeout".to_owned(),
+                    "10".to_owned(),
+                    "--max-time".to_owned(),
+                    "20".to_owned(),
+                    "--silent".to_owned(),
+                    "--show-error".to_owned(),
+                    "--output".to_owned(),
+                    "/dev/null".to_owned(),
+                    "--write-out".to_owned(),
+                    "%{http_code}".to_owned(),
+                    "https://apis.roblox.com/".to_owned(),
+                ];
+                let result = Command::new("curl").args(&args).output();
+                let (success, message) = match result {
+                    Ok(output) if output.status.success() => {
+                        let code = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                        if code.is_empty() {
+                            (
+                                false,
+                                "Proxy test failed: curl returned no HTTP status.".to_owned(),
+                            )
+                        } else {
+                            (
+                                true,
+                                format!(
+                                    "Proxy test passed: HTTPS through {addr} returned HTTP {code}."
+                                ),
+                            )
+                        }
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                        let status = output
+                            .status
+                            .code()
+                            .map_or_else(|| "terminated".to_owned(), |code| code.to_string());
+                        (
+                            false,
+                            format!(
+                                "Proxy test failed (curl exit {status}): {}",
+                                if stderr.is_empty() {
+                                    "no error output"
+                                } else {
+                                    stderr.as_str()
+                                }
+                            ),
+                        )
+                    }
+                    Err(error) => (
+                        false,
+                        format!("Proxy test failed: could not run curl: {error}"),
+                    ),
+                };
+                let _ = sender.send(AppEvent::ProxyTestFinished { success, message });
+                repaint.request_repaint();
+            });
+        if let Err(error) = spawned {
+            self.proxy_testing = false;
+            self.report_integration_failure("Proxy test failed", error.to_string());
+        }
+    }
+
+    fn restore_everything(&mut self, ctx: &egui::Context) {
+        if self.restoring_everything {
+            return;
+        }
+        self.confirm_restore_everything = false;
+
+        #[cfg(target_os = "macos")]
+        {
+            self.stop_roblox_ca_watcher();
+            if let Err(error) = self.restore_system_proxy("restore everything") {
+                // The listener is still up, so keep its Roblox patch watcher
+                // alive when the system settings could not be restored.
+                self.start_roblox_ca_watcher();
+                self.report_integration_failure("Restore everything failed", error);
+                return;
+            }
+            self.stop_proxy();
+
+            let ca_pem = fleasion_proxy::ca::CertificateAuthority::ensure_default()
+                .map(|ca| ca.certificate_pem().to_owned())
+                .unwrap_or_default();
+            self.restoring_everything = true;
+            let sender = self.events_tx.clone();
+            let repaint = ctx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("fleasion-restore-everything".to_owned())
+                .spawn(move || {
+                    let patcher = RobloxPatcher::new(ca_pem);
+                    let restored = patcher.restore_detailed();
+                    let mut messages = Vec::new();
+                    if restored.touched == 0 {
+                        messages.push(
+                            "No Roblox install needed CA or FastFlag restoration.".to_owned(),
+                        );
+                    } else {
+                        messages.push(format!(
+                            "Restored the CA and FastFlag files for {} Roblox install(s).",
+                            restored.touched
+                        ));
+                    }
+                    let mut errors = restored.errors;
+                    let trust = fleasion_platform_macos::strip_trust();
+                    if trust.changed {
+                        messages.push(format!(
+                            "Removed {} Fleasion CA(s) from the login keychain.",
+                            trust.removed_stale
+                        ));
+                    }
+                    if let Some(error) = trust.error {
+                        errors.push(format!("login keychain cleanup failed: {error}"));
+                    }
+                    let hosts_error = match fleasion_platform_macos::clean_hosts_leftovers() {
+                        Ok(0) => {
+                            messages.push("No Fleasion leftovers in /etc/hosts.".to_owned());
+                            None
+                        }
+                        Ok(removed) => {
+                            messages.push(format!(
+                                "Removed {removed} Fleasion leftover line(s) from /etc/hosts."
+                            ));
+                            None
+                        }
+                        Err(error) => Some(format!("/etc/hosts cleanup failed: {error}")),
+                    };
+                    if let Some(error) = hosts_error {
+                        errors.push(error);
+                    }
+                    let error = (!errors.is_empty()).then(|| errors.join("; "));
+                    let _ = sender.send(AppEvent::RestoreEverythingFinished { messages, error });
+                    repaint.request_repaint();
+                });
+            if let Err(error) = spawned {
+                self.restoring_everything = false;
+                self.report_integration_failure("Restore everything failed", error.to_string());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = ctx;
+            self.push_log(
+                LogLevel::Warn,
+                "Restore everything is available in the macOS build.",
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll_roblox_status(&mut self) {
+        if self
+            .last_roblox_status_check
+            .is_some_and(|last| last.elapsed() < ROBLOX_STATUS_INTERVAL)
+        {
+            return;
+        }
+        self.last_roblox_status_check = Some(Instant::now());
+        let port = match self.status {
+            ProxyStatus::Running { addr } => addr.port(),
+            _ => fleasion_proxy::ENV_PROXY_PORT,
+        };
+        let status = fleasion_platform_macos::inspect_roblox_proxy(port);
+        self.roblox_status = RobloxStatus {
+            running: status.running,
+            using_proxy: status.using_proxy,
+        };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn poll_roblox_status(&mut self) {}
+
+    #[cfg(target_os = "macos")]
+    fn system_proxy_active(&self) -> bool {
+        self.system_proxy_session.is_some()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn system_proxy_active(&self) -> bool {
+        false
+    }
+
+    fn roblox_is_using_proxy(&self) -> bool {
+        matches!(self.status, ProxyStatus::Running { .. })
+            && self.roblox_status.running
+            && (self.roblox_status.using_proxy || self.system_proxy_active())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_system_proxy(&mut self, port: u16) {
+        if self.settings.proxy_mode() != "system_proxy" || self.system_proxy_session.is_some() {
+            return;
+        }
+        match SystemProxySession::apply(port) {
+            Ok(session) => {
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "System Proxy enabled for {} network service(s): {}.",
+                        session.services().len(),
+                        session.services().join(", ")
+                    ),
+                );
+                for warning in session.warnings() {
+                    self.push_log(LogLevel::Warn, warning.clone());
+                }
+                self.system_proxy_session = Some(session);
+            }
+            Err(error) => {
+                self.proxy_features_enabled = false;
+                self.failure = Some(ProxyFailure {
+                    summary: "System Proxy mode could not be enabled.".to_owned(),
+                    detail: error.to_string(),
+                });
+                self.push_log(
+                    LogLevel::Error,
+                    format!("System Proxy setup failed: {error}"),
+                );
+                self.status = ProxyStatus::Stopping;
+                self.stop_roblox_ca_watcher();
+                if !self.worker.stop() {
+                    self.status = ProxyStatus::Failed;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn apply_system_proxy(&mut self, _port: u16) {}
+
+    #[cfg(target_os = "macos")]
+    fn restore_system_proxy(&mut self, reason: &str) -> Result<(), String> {
+        let Some(mut session) = self.system_proxy_session.take() else {
+            return Ok(());
+        };
+        match session.restore() {
+            Ok(report) => {
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Restored original system proxy settings for {} network service(s) ({}).",
+                        report.services.len(),
+                        reason
+                    ),
+                );
+                for warning in report.warnings {
+                    self.push_log(LogLevel::Warn, warning);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.system_proxy_session = Some(session);
+                Err(error.to_string())
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn restore_system_proxy(&mut self, _reason: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_proxy_mode(&mut self, mode: &str) {
+        let system_proxy_pending = {
+            #[cfg(target_os = "macos")]
+            {
+                self.system_proxy_session.is_some()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        };
+        if self.status.is_active() || system_proxy_pending {
+            self.push_log(
+                LogLevel::Warn,
+                "Stop the proxy and restore System Proxy settings before changing the routing mode.",
+            );
+            return;
+        }
+        let previous = self.settings.proxy_mode();
+        if previous == mode {
+            return;
+        }
+        match self.settings.set_proxy_mode(mode) {
+            Ok(()) => {
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Routing mode set to {}.",
+                        proxy_mode_label(self.settings.proxy_mode())
+                    ),
+                );
+                if self.settings.run_on_boot() {
+                    if let Err(error) =
+                        integration::sync_autostart(true, self.settings.proxy_mode())
+                    {
+                        self.push_log(
+                            LogLevel::Warn,
+                            format!("Run-on-boot proxy mode was not updated: {error}"),
+                        );
+                    }
+                }
+                self.sync_tray_settings();
+            }
+            Err(error) => {
+                self.report_integration_failure("Routing mode not saved", error.to_string())
+            }
+        }
+    }
+
+    fn take_launch_link(&mut self) -> Option<String> {
+        let link = self.launch_link.trim().to_owned();
+        if link.is_empty() {
+            None
+        } else {
+            self.launch_link.clear();
+            Some(link)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_roblox_ca_watcher(&mut self) {
+        if self.roblox_ca_watcher.is_some() {
+            return;
+        }
+        let ca = match CertificateAuthority::ensure_default() {
+            Ok(ca) => ca,
+            Err(error) => {
+                self.push_log(
+                    LogLevel::Error,
+                    format!("Roblox CA patch could not load the proxy CA: {error}"),
+                );
+                return;
+            }
+        };
+        let patcher = Arc::new(RobloxPatcher::new(ca.certificate_pem().to_owned()));
+        let watcher = patcher.start_watcher(ROBLOX_CA_REAPPLY_INTERVAL);
+        let last_outcome = patcher.last_outcome();
+        if let Some(outcome) = &last_outcome {
+            self.log_ca_patch(outcome);
+        }
+        self.roblox_ca_watcher = Some(RobloxCaWatcher {
+            patcher,
+            watcher,
+            last_outcome,
+        });
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "Roblox CA/flag re-apply watcher active (every {} seconds).",
+                ROBLOX_CA_REAPPLY_INTERVAL.as_secs()
+            ),
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn start_roblox_ca_watcher(&mut self) {}
+
+    #[cfg(target_os = "macos")]
+    fn stop_roblox_ca_watcher(&mut self) {
+        if let Some(mut state) = self.roblox_ca_watcher.take() {
+            state.watcher.stop();
+            self.push_log(
+                LogLevel::Info,
+                "Roblox CA/flag watcher stopped; the patched files stay in place.",
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn stop_roblox_ca_watcher(&mut self) {}
+
+    #[cfg(target_os = "macos")]
+    fn poll_roblox_ca_watcher(&mut self) {
+        let Some(state) = self.roblox_ca_watcher.as_ref() else {
+            return;
+        };
+        let Some(outcome) = state.patcher.last_outcome() else {
+            return;
+        };
+        if state.last_outcome.as_ref() == Some(&outcome) {
+            return;
+        }
+        if let Some(state) = self.roblox_ca_watcher.as_mut() {
+            state.last_outcome = Some(outcome.clone());
+        }
+        self.log_ca_patch(&outcome);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn poll_roblox_ca_watcher(&mut self) {}
+
+    #[cfg(target_os = "macos")]
+    fn log_ca_patch(&mut self, outcome: &ApplyOutcome) {
+        if outcome.installs.is_empty() {
+            self.push_log(
+                LogLevel::Warn,
+                "Roblox CA patch: no Roblox installs found; the watcher will retry.",
+            );
+            return;
+        }
+
+        self.push_log(
+            if outcome.failed() == 0 {
+                LogLevel::Info
+            } else {
+                LogLevel::Error
+            },
+            format!(
+                "Roblox CA patch: {}/{} install(s) verified; backups in {}.",
+                outcome.patched(),
+                outcome.installs.len(),
+                fleasion_core::paths::roblox_backup_dir().display()
+            ),
+        );
+
+        for install in &outcome.installs {
+            let resources = install.resources.display();
+            if let Some(state) = &install.bundle {
+                self.push_log(
+                    if state.healthy() && install.cacert_backed_up {
+                        LogLevel::Info
+                    } else if state.healthy() {
+                        LogLevel::Warn
+                    } else {
+                        LogLevel::Error
+                    },
+                    format!(
+                        "{resources}/ssl/cacert.pem: health={} ({} bytes, {} certs, {} Fleasion, {} current); backup {}; {}.",
+                        state.health.reason(),
+                        state.size,
+                        state.total_certificates,
+                        state.fleasion_certificates,
+                        state.current_certificates,
+                        if install.cacert_backed_up {
+                            "present"
+                        } else {
+                            "missing"
+                        },
+                        if install.cacert_verified {
+                            "CA verified present"
+                        } else {
+                            "CA NOT present after write"
+                        }
+                    ),
+                );
+            } else {
+                self.push_log(
+                    LogLevel::Error,
+                    format!("{resources}/ssl/cacert.pem could not be read after the write."),
+                );
+            }
+
+            for flag in &install.settings {
+                let value = flag.value.as_deref().unwrap_or("<missing>");
+                self.push_log(
+                    if flag.verified {
+                        LogLevel::Info
+                    } else {
+                        LogLevel::Error
+                    },
+                    format!(
+                        "{} at {}: {value} ({}).",
+                        fleasion_platform_macos::EMBEDDED_CA_FLAG,
+                        flag.path.display(),
+                        if flag.verified {
+                            "verified present"
+                        } else {
+                            "NOT present after write"
+                        }
+                    ),
+                );
+            }
+            if install.settings.is_empty() {
+                self.push_log(
+                    LogLevel::Error,
+                    format!("No startup settings file was verified for {resources}."),
+                );
+            } else if !install.settings_verified {
+                self.push_log(
+                    LogLevel::Error,
+                    format!(
+                        "The CA FastFlag was not verified in every settings file for {resources}."
+                    ),
+                );
+            }
+
+            for installer in &install.installer_ca {
+                if let Some(error) = &installer.error {
+                    self.push_log(
+                        LogLevel::Error,
+                        format!("Installer cacert.pem {}: {error}", installer.path.display()),
+                    );
+                    continue;
+                }
+                let health = installer
+                    .state
+                    .as_ref()
+                    .map_or("unknown", |state| state.health.reason());
+                self.push_log(
+                    if installer.verified && installer.backed_up {
+                        LogLevel::Info
+                    } else if installer.verified {
+                        LogLevel::Warn
+                    } else {
+                        LogLevel::Error
+                    },
+                    format!(
+                        "Installer cacert.pem {}: health={health}; backup {}; {}.",
+                        installer.path.display(),
+                        if installer.backed_up {
+                            "present"
+                        } else {
+                            "missing"
+                        },
+                        if installer.verified {
+                            "CA verified present"
+                        } else {
+                            "CA NOT present after write"
+                        }
+                    ),
+                );
+            }
+
+            if install.patched() {
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Roblox CA and {} verified present for {resources}.",
+                        fleasion_platform_macos::EMBEDDED_CA_FLAG
+                    ),
+                );
+            } else if let Some(error) = &install.error {
+                self.push_log(
+                    LogLevel::Error,
+                    format!("Roblox CA patch incomplete for {resources}: {error}"),
+                );
+            } else {
+                self.push_log(
+                    LogLevel::Error,
+                    format!("Roblox CA patch incomplete for {resources}."),
+                );
+            }
+        }
+    }
+
+    /// Launch the Player through the Env Proxy (`open --env … -a <bundle>`).
+    ///
+    /// Python never execs `Contents/MacOS/RobloxPlayer` itself: LaunchServices
+    /// delivers a `roblox-player:` URI as an `application:openURLs:` Apple
+    /// Event, and `open --env` carries the nine proxy variables into that
+    /// normal bundle launch. `EnvProxyLauncher` also patches the bundle's CA,
+    /// terminates the old Player, claims the 45 s relaunch window, waits for
+    /// the process and repairs an unhealthy `cacert.pem` up to twice.
+    #[cfg(target_os = "macos")]
+    fn launch_roblox_via_env_proxy(&mut self, ctx: &egui::Context, link: Option<&str>) {
+        if !self.proxy_features_enabled {
+            self.report_integration_failure(
+                "Launch Roblox failed",
+                "Start the proxy before launching Roblox.".to_owned(),
+            );
+            return;
+        }
+        let ca = match CertificateAuthority::ensure_default() {
+            Ok(ca) => ca,
+            Err(error) => {
+                self.report_integration_failure(
+                    "Launch Roblox failed",
+                    format!("The proxy CA is unavailable: {error}"),
+                );
+                return;
+            }
+        };
+        let launcher = Arc::new(fleasion_platform_macos::EnvProxyLauncher::new(
+            Arc::new(fleasion_platform_macos::SystemBackend),
+            Arc::new(RobloxPatcher::new(ca.certificate_pem().to_owned())),
+            fleasion_platform_macos::default_env_proxy_url(),
+        ));
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "Launch Roblox: open --env … -a <Roblox.app>{}",
+                if link.is_some() { " <uri>" } else { "" }
+            ),
+        );
+        self.launching_roblox = true;
+        let sender = self.events_tx.clone();
+        let repaint = ctx.clone();
+        let target = link.map(str::to_owned);
+        let spawned = std::thread::Builder::new()
+            .name("fleasion-roblox-launch".to_owned())
+            .spawn(move || {
+                let outcome = match target.as_deref() {
+                    Some(uri) => launcher
+                        .handle_uri_launch(uri)
+                        .map(|outcome| uri_launch_outcome(&outcome)),
+                    None => launcher
+                        .launch(None)
+                        .map(|outcome| env_proxy_launch_outcome(&outcome)),
+                };
+                let outcome = outcome.unwrap_or_else(|error| crate::events::RobloxLaunchOutcome {
+                    pid: None,
+                    messages: Vec::new(),
+                    error: Some(error.to_string()),
+                });
+                let _ = sender.send(AppEvent::RobloxLaunchFinished(outcome));
+                repaint.request_repaint();
+            });
+        if let Err(error) = spawned {
+            self.launching_roblox = false;
+            self.report_integration_failure(
+                "Launch Roblox failed",
+                format!("The launch worker could not start: {error}"),
+            );
+        }
+    }
+
+    fn launch_roblox(&mut self, ctx: &egui::Context, link: Option<&str>) {
+        if self.launching_roblox {
+            self.push_log(LogLevel::Info, "A Roblox launch is already in progress.");
+            return;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let system_proxy = self.settings.proxy_mode() == "system_proxy";
+            if system_proxy && self.system_proxy_session.is_none() {
+                self.report_integration_failure(
+                    "Launch Roblox failed",
+                    "System Proxy is not active. Start the proxy before launching Roblox."
+                        .to_owned(),
+                );
+                return;
+            }
+            if !system_proxy {
+                self.launch_roblox_via_env_proxy(ctx, link);
+                return;
+            }
+            // System Proxy needs no environment: macOS already points Roblox at
+            // the listener, so the bundle is opened without the nine variables.
+            let request =
+                match fleasion_platform_macos::RobloxLaunchRequest::for_link_without_proxy(link) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        self.report_integration_failure("Launch Roblox failed", error.to_string());
+                        return;
+                    }
+                };
+
+            self.push_log(
+                LogLevel::Info,
+                format!("Launch Roblox binary: {}", request.binary().display()),
+            );
+            let arguments = request.redacted_arguments();
+            self.push_log(
+                LogLevel::Info,
+                if arguments.is_empty() {
+                    "Launch Roblox arguments: (none)".to_owned()
+                } else {
+                    format!("Launch Roblox arguments: {}", arguments.join(" "))
+                },
+            );
+            if request.environment().is_empty() {
+                self.push_log(LogLevel::Info, "Launch Roblox environment: (none)");
+            } else {
+                for (name, value) in request.environment() {
+                    self.push_log(
+                        LogLevel::Info,
+                        format!("Launch Roblox environment: {name}={value}"),
+                    );
+                }
+            }
+
+            self.launching_roblox = true;
+            let sender = self.events_tx.clone();
+            let repaint = ctx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("fleasion-roblox-launch".to_owned())
+                .spawn(move || {
+                    let outcome = match request.launch() {
+                        Ok(report) => {
+                            let mut messages = Vec::new();
+                            if report.cleanup.graceful.is_empty() {
+                                messages.push(
+                                    "No running RobloxPlayer, RobloxMenuBar or RobloxCrashHandler process was found."
+                                        .to_owned(),
+                                );
+                            } else {
+                                for process in &report.cleanup.graceful {
+                                    messages.push(format!(
+                                        "Asked {process} to quit with SIGTERM."
+                                    ));
+                                }
+                                for process in &report.cleanup.forced {
+                                    messages.push(format!(
+                                        "Killed {process} with SIGKILL after it did not exit."
+                                    ));
+                                }
+                            }
+                            messages.push(format!(
+                                "Launched RobloxPlayer directly (pid {}).",
+                                report.pid
+                            ));
+                            crate::events::RobloxLaunchOutcome {
+                                pid: Some(report.pid),
+                                messages,
+                                error: None,
+                            }
+                        }
+                        Err(error) => crate::events::RobloxLaunchOutcome {
+                            pid: None,
+                            messages: Vec::new(),
+                            error: Some(error.to_string()),
+                        },
+                    };
+                    let _ = sender.send(AppEvent::RobloxLaunchFinished(outcome));
+                    repaint.request_repaint();
+                });
+            if let Err(error) = spawned {
+                self.launching_roblox = false;
+                self.report_integration_failure(
+                    "Could not start the Roblox launcher",
+                    error.to_string(),
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (ctx, link);
+            self.push_log(
+                LogLevel::Warn,
+                "Direct Roblox launch is available in the macOS build.",
+            );
         }
     }
 
@@ -544,6 +1641,37 @@ impl FleasionApp {
                     self.push_log(level, message);
                 }
             }
+            AppEvent::RobloxLaunchFinished(outcome) => {
+                self.launching_roblox = false;
+                for message in outcome.messages {
+                    self.push_log(LogLevel::Info, message);
+                }
+                if let Some(error) = outcome.error {
+                    self.report_integration_failure("Launch Roblox failed", error);
+                }
+            }
+            AppEvent::ProxyTestFinished { success, message } => {
+                self.proxy_testing = false;
+                self.push_log(
+                    if success {
+                        LogLevel::Info
+                    } else {
+                        LogLevel::Error
+                    },
+                    message,
+                );
+            }
+            AppEvent::RestoreEverythingFinished { messages, error } => {
+                self.restoring_everything = false;
+                for message in messages {
+                    self.push_log(LogLevel::Info, message);
+                }
+                self.roblox_status = RobloxStatus::default();
+                self.asset_traffic_seen = false;
+                if let Some(error) = error {
+                    self.report_integration_failure("Restore everything failed", error);
+                }
+            }
         }
     }
 
@@ -585,6 +1713,10 @@ impl FleasionApp {
     fn handle_tray_action(&mut self, ctx: &egui::Context, action: TrayAction) {
         match action {
             TrayAction::ToggleDashboard => self.toggle_dashboard(ctx),
+            TrayAction::LaunchRoblox => {
+                let link = self.take_launch_link();
+                self.launch_roblox(ctx, link.as_deref());
+            }
             TrayAction::OpenConfigsFolder => {
                 if let Err(error) = integration::open_folder(&fleasion_core::paths::configs_dir()) {
                     self.report_integration_failure("Could not open the configs folder", error);
@@ -680,6 +1812,12 @@ impl FleasionApp {
             }
             TrayAction::Exit => {
                 self.quitting = true;
+                if let Err(error) = self.restore_system_proxy("exit") {
+                    self.push_log(
+                        LogLevel::Error,
+                        format!("System Proxy settings could not be restored: {error}"),
+                    );
+                }
                 if let Some(tray) = &self.tray {
                     tray.hide();
                 }
@@ -732,7 +1870,7 @@ impl FleasionApp {
 
     fn handle_event(&mut self, event: ProxyEvent) {
         let level = match &event {
-            ProxyEvent::Failed { .. } => LogLevel::Error,
+            ProxyEvent::Failed { .. } | ProxyEvent::Traffic { error: true, .. } => LogLevel::Error,
             _ => LogLevel::Info,
         };
         self.push_log(level, event.log_message());
@@ -740,21 +1878,49 @@ impl FleasionApp {
             ProxyEvent::Starting { .. } => {
                 self.status = ProxyStatus::Starting;
                 self.proxy_features_enabled = true;
+                self.asset_traffic_seen = false;
             }
             ProxyEvent::Running { addr } => {
+                let was_stopping = self.status == ProxyStatus::Stopping;
                 self.status = ProxyStatus::Running { addr };
                 self.failure = None;
                 self.proxy_features_enabled = true;
+                self.start_roblox_ca_watcher();
+                self.ensure_login_keychain_trust();
+                if !was_stopping {
+                    self.apply_system_proxy(addr.port());
+                }
             }
-            ProxyEvent::Stopping => self.status = ProxyStatus::Stopping,
+            ProxyEvent::Stopping => {
+                self.status = ProxyStatus::Stopping;
+                self.stop_roblox_ca_watcher();
+            }
             ProxyEvent::Stopped => {
-                self.status = ProxyStatus::Stopped;
+                self.status = if self.failure.is_some() {
+                    ProxyStatus::Failed
+                } else {
+                    ProxyStatus::Stopped
+                };
                 self.proxy_features_enabled = false;
+                self.asset_traffic_seen = false;
+                self.stop_roblox_ca_watcher();
+            }
+            ProxyEvent::Traffic { .. } => {}
+            ProxyEvent::AssetTraffic => {
+                self.asset_traffic_seen = true;
             }
             ProxyEvent::Failed { summary, detail } => {
+                if let Err(error) = self.restore_system_proxy("proxy failure") {
+                    self.push_log(
+                        LogLevel::Error,
+                        format!("System Proxy settings could not be restored: {error}"),
+                    );
+                }
                 self.status = ProxyStatus::Failed;
                 self.proxy_features_enabled = false;
+                self.asset_traffic_seen = false;
                 self.failure = Some(ProxyFailure { summary, detail });
+                self.stop_roblox_ca_watcher();
             }
         }
     }
@@ -783,6 +1949,21 @@ impl FleasionApp {
             {
                 self.stop_proxy();
             }
+            let launch_label = if self.launching_roblox {
+                "Launching…"
+            } else {
+                "Launch Roblox"
+            };
+            if ui
+                .add_enabled(
+                    !self.launching_roblox,
+                    egui::Button::new(launch_label).min_size(egui::vec2(110.0, 22.0)),
+                )
+                .clicked()
+            {
+                let link = self.take_launch_link();
+                self.launch_roblox(ui.ctx(), link.as_deref());
+            }
         });
     }
 
@@ -798,7 +1979,7 @@ impl FleasionApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(format!("Proxy startup failed: {}", failure.summary))
+                        RichText::new(format!("Proxy error: {}", failure.summary))
                             .strong()
                             .color(Color32::from_rgb(255, 210, 210)),
                     );
@@ -809,10 +1990,58 @@ impl FleasionApp {
                         .color(Color32::from_rgb(240, 190, 190)),
                 );
                 if ui.button("Retry").clicked() {
-                    self.start_proxy();
+                    if self.status.can_stop() {
+                        self.stop_proxy();
+                    } else {
+                        self.start_proxy();
+                    }
                 }
             });
         ui.add_space(4.0);
+    }
+
+    fn routing_mode_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Routing mode").strong());
+        let running = self.status.is_active();
+        #[cfg(target_os = "macos")]
+        let running = running || self.system_proxy_session.is_some();
+        let current = self.settings.proxy_mode();
+        let mut selected = current.to_owned();
+        ui.add_enabled_ui(!running, |ui| {
+            ui.radio_value(&mut selected, "env".to_owned(), "Env Proxy (default)");
+            #[cfg(target_os = "macos")]
+            ui.radio_value(&mut selected, "system_proxy".to_owned(), "System Proxy");
+            #[cfg(not(target_os = "macos"))]
+            ui.add_enabled(
+                false,
+                egui::RadioButton::new(false, "System Proxy (macOS only)"),
+            );
+        });
+        if selected != current {
+            self.set_proxy_mode(&selected);
+        }
+        if running {
+            ui.label(RichText::new("Stop the proxy to change the routing mode.").weak());
+        } else if self.settings.proxy_mode() == "system_proxy" {
+            ui.label(
+                RichText::new(
+                    "System Proxy uses networksetup and is system-wide while active. macOS may \
+                     require an administrator account, but never sudo. The original HTTP, HTTPS, \
+                     SOCKS, PAC, discovery and bypass settings are saved and restored on stop, \
+                     exit, crash, SIGINT and SIGTERM. Other apps that honor the system proxy will \
+                     also use Fleasion's listener while it runs.",
+                )
+                .weak(),
+            );
+        } else {
+            ui.label(
+                RichText::new(
+                    "Env Proxy changes no system network settings. Roblox is launched with the \
+                     matching HTTP and HTTPS proxy environment variables.",
+                )
+                .weak(),
+            );
+        }
     }
 
     fn starts_and_stops(&mut self, ui: &mut egui::Ui) {
@@ -835,6 +2064,36 @@ impl FleasionApp {
             {
                 self.stop_proxy();
             }
+            let can_test =
+                matches!(self.status, ProxyStatus::Running { .. }) && !self.proxy_testing;
+            if ui
+                .add_enabled(
+                    can_test,
+                    egui::Button::new(if self.proxy_testing {
+                        "Testing…"
+                    } else {
+                        "Test proxy"
+                    })
+                    .min_size(egui::vec2(100.0, 28.0)),
+                )
+                .clicked()
+            {
+                self.test_proxy(ui.ctx());
+            }
+            if ui
+                .add_enabled(
+                    !self.restoring_everything,
+                    egui::Button::new(if self.restoring_everything {
+                        "Restoring…"
+                    } else {
+                        "Restore everything"
+                    })
+                    .min_size(egui::vec2(130.0, 28.0)),
+                )
+                .clicked()
+            {
+                self.confirm_restore_everything = true;
+            }
             ui.label(
                 RichText::new(self.status.label())
                     .color(self.status.color())
@@ -846,11 +2105,29 @@ impl FleasionApp {
     fn proxy_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Proxy");
         ui.label(
-            "Env Proxy intercepts the Roblox hosts on a loopback port; Roblox is relaunched with the \
-             matching proxy environment.",
+            "Both modes intercept the Roblox hosts on the same loopback listener. Env Proxy passes \
+             the listener to Roblox through environment variables; System Proxy points macOS network \
+             services at it and restores them when the proxy stops.",
         );
         ui.add_space(8.0);
+        self.routing_mode_ui(ui);
+        ui.add_space(8.0);
         self.starts_and_stops(ui);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Roblox link");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.launch_link)
+                    .hint_text("roblox:… or roblox-player:… (optional)")
+                    .desired_width(460.0),
+            );
+        });
+        ui.label(
+            RichText::new(
+                "Launch Roblox uses this link when present; the field is cleared after a launch.",
+            )
+            .weak(),
+        );
         if let Some(failure) = &self.failure {
             ui.add_space(6.0);
             egui::Frame::new()
@@ -882,8 +2159,17 @@ impl FleasionApp {
                 });
                 ui.end_row();
 
-                ui.label("Proxy mode");
-                ui.label(self.settings.proxy_mode());
+                ui.label("Routing mode");
+                ui.label(proxy_mode_label(self.settings.proxy_mode()));
+                ui.end_row();
+
+                let roblox_using = self.roblox_is_using_proxy();
+                ui.label("Roblox is using the proxy:");
+                ui.label(if roblox_using { "yes" } else { "no" });
+                ui.end_row();
+
+                ui.label("Asset traffic reached proxy:");
+                ui.label(if self.asset_traffic_seen { "yes" } else { "no" });
                 ui.end_row();
 
                 ui.label("CA directory");
@@ -898,6 +2184,13 @@ impl FleasionApp {
                 });
                 ui.end_row();
             });
+        if self.roblox_status.running && !self.roblox_is_using_proxy() {
+            ui.add_space(6.0);
+            ui.colored_label(
+                Color32::from_rgb(226, 178, 79),
+                "Quit Roblox and use Launch Roblox in Fleasion.",
+            );
+        }
         ui.add_space(10.0);
         ui.label(RichText::new("Intercepted hosts").strong());
         for host in fleasion_proxy::INTERCEPTED_HOSTS {
@@ -1267,6 +2560,39 @@ impl FleasionApp {
             }
         }
 
+        if self.confirm_restore_everything {
+            let mut restore = false;
+            let mut cancel = false;
+            egui::Window::new("Restore everything")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        "Stop the proxy, restore the original Roblox CA bundle and FastFlag files, undo System Proxy settings, and remove any Fleasion entries from /etc/hosts?",
+                    );
+                    ui.label(
+                        RichText::new(
+                            "macOS may ask for an administrator password if /etc/hosts needs cleanup.",
+                        )
+                        .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Restore everything").clicked() {
+                            restore = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if restore {
+                self.restore_everything(ctx);
+            } else if cancel {
+                self.confirm_restore_everything = false;
+            }
+        }
+
         if self.confirm_clear_cache {
             let mut clear = false;
             let mut cancel = false;
@@ -1351,11 +2677,35 @@ impl FleasionApp {
     }
 }
 
+impl Drop for FleasionApp {
+    fn drop(&mut self) {
+        // Restore before the proxy worker is dropped so the listener is still
+        // alive while the system settings are put back.
+        if let Err(error) = self.restore_system_proxy("application exit") {
+            self.push_log(
+                LogLevel::Error,
+                format!("System Proxy settings could not be restored: {error}"),
+            );
+        }
+    }
+}
+
 impl eframe::App for FleasionApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Err(error) = self.restore_system_proxy("application exit") {
+            self.push_log(
+                LogLevel::Error,
+                format!("System Proxy settings could not be restored: {error}"),
+            );
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         for event in self.worker.poll() {
             self.handle_event(event);
         }
+        self.poll_roblox_status();
+        self.poll_roblox_ca_watcher();
         self.poll_hotkey_capture(ctx);
         loop {
             let event = self.events_rx.try_recv();

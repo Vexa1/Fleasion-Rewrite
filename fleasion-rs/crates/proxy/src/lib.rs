@@ -28,8 +28,8 @@ pub use body_codec::Encoding;
 pub use error::ProxyError;
 pub use original::fetch_original_avatar_url;
 pub use server::{
-    default_bind_addr, start, ProxyConfig, ResponseContext, ResponseInterceptor, RunningProxy,
-    UpstreamOverride,
+    default_bind_addr, start, ProxyConfig, ProxyLogEvent, ProxyObserver, ResponseContext,
+    ResponseInterceptor, RunningProxy, UpstreamOverride,
 };
 pub use traffic::{InterceptGate, PendingAction, Stage, TrafficEntry, TrafficLog};
 pub use upstream::{AutoConnector, UpstreamEndpoint, UpstreamMode, VpnCaps};
@@ -47,13 +47,19 @@ pub const ENV_PROXY_PORT: u16 = 58443;
 pub const HELPER_CONTROL_PORT: u16 = 58444;
 
 /// Hosts whose TLS traffic is intercepted.
-pub const INTERCEPTED_HOSTS: [&str; 6] = [
+///
+/// The two ClientSettings hosts are included because the custom-FastFlag
+/// modifier is always active: Python's `INTERCEPT_HOSTS` adds them while
+/// `CustomFflagModifier.is_enabled()` holds, which is always.
+pub const INTERCEPTED_HOSTS: [&str; 8] = [
     "assetdelivery.roblox.com",
     "fts.rbxcdn.com",
     "contentdelivery.roblox.com",
     "gamejoin.roblox.com",
     "apis.roblox.com",
     "thumbnails.roblox.com",
+    "clientsettings.roblox.com",
+    "clientsettingscdn.roblox.com",
 ];
 
 /// Assets hosts used for the CDN download path.

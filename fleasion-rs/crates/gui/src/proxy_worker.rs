@@ -8,16 +8,18 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use fleasion_proxy::ca::CertificateAuthority;
-use fleasion_proxy::{default_bind_addr, start, ProxyConfig};
+use fleasion_proxy::{
+    default_bind_addr, start, ProxyConfig, ProxyLogEvent, ProxyObserver, ResponseInterceptor,
+};
 use tokio::sync::mpsc as tokio_mpsc;
 
 /// Commands sent from the dashboard to the proxy thread.
-#[derive(Debug)]
 pub enum ProxyCommand {
     /// Start listening. `ca_dir` overrides the user CA directory (tests).
     Start {
@@ -25,11 +27,32 @@ pub enum ProxyCommand {
         bind_addr: SocketAddr,
         /// Where the proxy CA lives; `None` uses the user's `proxy_ca/`.
         ca_dir: Option<PathBuf>,
+        /// Response body rewriter (the custom-FastFlag ClientSettings merge).
+        interceptor: Option<Arc<dyn ResponseInterceptor>>,
     },
     /// Stop accepting and drain in-flight connections.
     Stop,
     /// Stop and end the worker thread.
     Shutdown,
+}
+
+impl std::fmt::Debug for ProxyCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Start {
+                bind_addr,
+                ca_dir,
+                interceptor,
+            } => formatter
+                .debug_struct("Start")
+                .field("bind_addr", bind_addr)
+                .field("ca_dir", ca_dir)
+                .field("has_interceptor", &interceptor.is_some())
+                .finish(),
+            Self::Stop => formatter.write_str("Stop"),
+            Self::Shutdown => formatter.write_str("Shutdown"),
+        }
+    }
 }
 
 /// Events reported back to the dashboard.
@@ -49,6 +72,15 @@ pub enum ProxyEvent {
     Stopping,
     /// The listener is down.
     Stopped,
+    /// One proxy traffic line for the dashboard log.
+    Traffic {
+        /// Formatted event text.
+        message: String,
+        /// Whether this is an error rather than a routine line.
+        error: bool,
+    },
+    /// Asset traffic reached the proxy in this session (sent once).
+    AssetTraffic,
     /// Startup failed; both lines are shown to the user.
     Failed {
         /// User-facing one-line reason.
@@ -69,7 +101,33 @@ impl ProxyEvent {
             Self::Running { addr } => format!("Proxy listening on {addr}."),
             Self::Stopping => "Stopping the local proxy.".to_owned(),
             Self::Stopped => "Proxy stopped.".to_owned(),
+            Self::Traffic { message, .. } => message.clone(),
+            Self::AssetTraffic => "Asset traffic reached the proxy.".to_owned(),
             Self::Failed { summary, detail } => format!("{summary} {detail}"),
+        }
+    }
+}
+
+/// Bridges proxy traffic events into the dashboard event channel.
+struct WorkerObserver {
+    events: Mutex<std_mpsc::Sender<ProxyEvent>>,
+    asset_traffic_seen: AtomicBool,
+}
+
+impl ProxyObserver for WorkerObserver {
+    fn event(&self, event: ProxyLogEvent) {
+        if event == ProxyLogEvent::AssetTraffic {
+            if !self.asset_traffic_seen.swap(true, Ordering::Relaxed) {
+                if let Ok(events) = self.events.lock() {
+                    let _ = events.send(ProxyEvent::AssetTraffic);
+                }
+            }
+            return;
+        }
+        let message = event.message();
+        let error = event.is_error();
+        if let Ok(events) = self.events.lock() {
+            let _ = events.send(ProxyEvent::Traffic { message, error });
         }
     }
 }
@@ -110,7 +168,11 @@ impl ProxyWorker {
                     let mut running: Option<fleasion_proxy::RunningProxy> = None;
                     while let Some(command) = command_rx.recv().await {
                         match command {
-                            ProxyCommand::Start { bind_addr, ca_dir } => {
+                            ProxyCommand::Start {
+                                bind_addr,
+                                ca_dir,
+                                interceptor,
+                            } => {
                                 if running.is_some() {
                                     let _ = event_tx.send(ProxyEvent::Failed {
                                         summary: "The local proxy is already running.".to_owned(),
@@ -143,8 +205,14 @@ impl ProxyWorker {
                                     }
                                 };
 
+                                let observer = Arc::new(WorkerObserver {
+                                    events: Mutex::new(event_tx.clone()),
+                                    asset_traffic_seen: AtomicBool::new(false),
+                                });
                                 let config = ProxyConfig {
                                     bind_addr,
+                                    interceptor,
+                                    observer: Some(observer),
                                     ..ProxyConfig::default()
                                 };
                                 match start(authority, config).await {
@@ -201,10 +269,11 @@ impl ProxyWorker {
     }
 
     /// Start on the env-proxy loopback port with the user's CA.
-    pub fn start(&self) -> bool {
+    pub fn start(&self, interceptor: Option<Arc<dyn ResponseInterceptor>>) -> bool {
         self.send(ProxyCommand::Start {
             bind_addr: default_bind_addr(),
             ca_dir: None,
+            interceptor,
         })
     }
 
@@ -267,6 +336,7 @@ mod tests {
         assert!(worker.send(ProxyCommand::Start {
             bind_addr: "127.0.0.1:0".parse().expect("addr"),
             ca_dir: Some(dir.path().join("proxy_ca")),
+            interceptor: None,
         }));
 
         let running = wait_for(&worker, |event| matches!(event, ProxyEvent::Running { .. }))
@@ -291,6 +361,7 @@ mod tests {
         assert!(worker.send(ProxyCommand::Start {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
             ca_dir: Some(dir.path().join("proxy_ca")),
+            interceptor: None,
         }));
         let event = wait_for(&worker, |event| matches!(event, ProxyEvent::Failed { .. }))
             .expect("start should fail");

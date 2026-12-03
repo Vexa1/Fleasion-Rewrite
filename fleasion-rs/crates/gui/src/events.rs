@@ -6,6 +6,17 @@
 
 use crate::integration::UpdateNotice;
 
+/// Result of a background direct Roblox launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RobloxLaunchOutcome {
+    /// PID of the launched Player, when the spawn succeeded.
+    pub pid: Option<u32>,
+    /// Cleanup and success lines to append to the dashboard log.
+    pub messages: Vec<String>,
+    /// Failure text, if the launch did not start.
+    pub error: Option<String>,
+}
+
 /// A platform event waiting for the dashboard.
 #[derive(Debug, Clone)]
 pub enum AppEvent {
@@ -23,5 +34,21 @@ pub enum AppEvent {
     CacheCleared {
         /// Per-path progress/failure messages.
         messages: Vec<String>,
+    },
+    /// A direct Roblox launch finished on its worker thread.
+    RobloxLaunchFinished(RobloxLaunchOutcome),
+    /// The Test proxy action finished.
+    ProxyTestFinished {
+        /// Whether the HTTPS request completed through the proxy.
+        success: bool,
+        /// Result line for the dashboard log.
+        message: String,
+    },
+    /// Restore everything finished on its worker thread.
+    RestoreEverythingFinished {
+        /// Completed steps to append to the dashboard log.
+        messages: Vec<String>,
+        /// Failure text when a step could not finish.
+        error: Option<String>,
     },
 }

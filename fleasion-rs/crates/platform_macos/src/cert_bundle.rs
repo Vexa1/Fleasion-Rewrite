@@ -185,9 +185,18 @@ pub fn ensure_ca_at(
 
     if changed {
         if let Some(backups) = backups {
-            backups
-                .ensure_backup(cacert)
-                .map_err(|error| BundleError::io(cacert, error))?;
+            if fleasion_count == 0 {
+                // The bundle currently has none of our CA blocks, so it is a
+                // fresh Roblox original (often after an update). Refresh the
+                // saved original instead of restoring an obsolete version.
+                backups
+                    .refresh_backup(cacert)
+                    .map_err(|error| BundleError::io(cacert, error))?;
+            } else {
+                backups
+                    .ensure_backup(cacert)
+                    .map_err(|error| BundleError::io(cacert, error))?;
+            }
         }
         fsutil::write_preserving_mode(cacert, updated.as_bytes())
             .map_err(|error| BundleError::io(cacert, error))?;
@@ -494,6 +503,23 @@ mod tests {
             BundleHealth::CaMissing
         );
         assert!(!restore(&cacert).expect("restore again"));
+    }
+
+    #[test]
+    fn backup_is_refreshed_when_roblox_replaces_the_bundle() {
+        let dir = tempfile::tempdir().expect("temp");
+        let ca = ca_pem("ca");
+        let first = upstream_bundle("first");
+        let cacert = write_bundle(dir.path(), &first);
+        let backups = BackupStore::at(dir.path().join("backups"));
+
+        ensure_ca(&cacert, &ca, &backups).expect("install");
+        let updated = upstream_bundle("updated");
+        fs::write(&cacert, &updated).expect("replace with update");
+        ensure_ca(&cacert, &ca, &backups).expect("repair");
+
+        assert!(restore_from_backup(&cacert, &backups).expect("restore"));
+        assert_eq!(fs::read_to_string(&cacert).expect("read"), updated);
     }
 
     #[test]

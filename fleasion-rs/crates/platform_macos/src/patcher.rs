@@ -23,19 +23,55 @@ use fleasion_core::stores::RobloxDirStore;
 
 use crate::backup::BackupStore;
 use crate::cert_bundle::{self, BundleState};
-use crate::client_settings;
+use crate::client_settings::{self, FlagChange};
 use crate::discovery;
 use crate::guard::ReadOnlyGuard;
 
+/// CA result for one bundle file, including the installer copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaFileOutcome {
+    /// Path of the `ssl/cacert.pem` that was checked.
+    pub path: PathBuf,
+    /// Whether the file changed.
+    pub changed: bool,
+    /// State re-read from disk after the pass.
+    pub state: Option<BundleState>,
+    /// Whether an original copy exists in the backup store.
+    pub backed_up: bool,
+    /// Whether the re-read bundle contains exactly the current CA.
+    pub verified: bool,
+    /// Any error encountered for this file.
+    pub error: Option<String>,
+}
+
+/// Outcome of undoing Fleasion's Roblox patches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    /// Installs whose CA bundle or startup settings were touched.
+    pub touched: usize,
+    /// Per-file failures that prevented a complete restore.
+    pub errors: Vec<String>,
+}
+
 /// Outcome for one install.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallOutcome {
     /// Resource root that was patched.
     pub resources: PathBuf,
     /// Whether `ssl/cacert.pem` changed.
     pub cacert_changed: bool,
+    /// Whether the primary CA was present after the write.
+    pub cacert_verified: bool,
+    /// Whether the primary CA has a saved original.
+    pub cacert_backed_up: bool,
     /// Whether a startup settings file changed.
     pub settings_changed: bool,
+    /// Whether every startup settings path verified the CA flag.
+    pub settings_verified: bool,
+    /// Startup settings files and their re-read values.
+    pub settings: Vec<FlagChange>,
+    /// Nested installer CA copies that were checked.
+    pub installer_ca: Vec<CaFileOutcome>,
     /// Bundle health after the pass.
     pub bundle: Option<BundleState>,
     /// First error seen for this install, if any.
@@ -43,15 +79,19 @@ pub struct InstallOutcome {
 }
 
 impl InstallOutcome {
-    /// Whether this install is fully patched.
+    /// Whether this install is fully patched and verified.
     #[must_use]
     pub fn patched(&self) -> bool {
-        self.error.is_none() && self.bundle.as_ref().is_some_and(BundleState::healthy)
+        self.error.is_none()
+            && self.cacert_verified
+            && self.bundle.as_ref().is_some_and(BundleState::healthy)
+            && self.settings_verified
+            && self.installer_ca.iter().all(|installer| installer.verified)
     }
 }
 
 /// Outcome of a whole pass.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApplyOutcome {
     /// Installs seen in this pass.
     pub installs: Vec<InstallOutcome>,
@@ -76,9 +116,14 @@ impl ApplyOutcome {
     /// Whether anything was written or repaired in this pass.
     #[must_use]
     pub fn changed(&self) -> bool {
-        self.installs
-            .iter()
-            .any(|install| install.cacert_changed || install.settings_changed)
+        self.installs.iter().any(|install| {
+            install.cacert_changed
+                || install.settings_changed
+                || install
+                    .installer_ca
+                    .iter()
+                    .any(|installer| installer.changed)
+        })
     }
 }
 
@@ -140,6 +185,12 @@ impl RobloxPatcher {
         &self.ca_pem
     }
 
+    /// Directory holding the untouched original files.
+    #[must_use]
+    pub fn backup_root(&self) -> &Path {
+        self.backups.root()
+    }
+
     /// Resource roots this pass would patch.
     #[must_use]
     pub fn resource_dirs(&self) -> Vec<PathBuf> {
@@ -178,27 +229,35 @@ impl RobloxPatcher {
         ApplyOutcome { installs }
     }
 
-    /// Patch one install.
+    /// Patch one install, including its installer bundle copy.
     pub fn apply_to(&self, resources: &Path) -> InstallOutcome {
-        let cacert = resources.join("ssl").join("cacert.pem");
+        let primary = self.ensure_ca_file(resources);
         let mut outcome = InstallOutcome {
             resources: resources.to_path_buf(),
-            cacert_changed: false,
+            cacert_changed: primary.changed,
+            cacert_verified: primary.verified,
+            cacert_backed_up: primary.backed_up,
             settings_changed: false,
-            bundle: None,
-            error: None,
+            settings_verified: false,
+            settings: Vec::new(),
+            installer_ca: Vec::new(),
+            bundle: primary.state,
+            error: primary.error,
         };
 
-        match cert_bundle::ensure_ca(&cacert, &self.ca_pem, &self.backups) {
-            Ok(patch) => {
-                outcome.cacert_changed = patch.changed;
-                outcome.bundle = Some(patch.state);
-            }
-            Err(error) => outcome.error = Some(error.to_string()),
-        }
-
         match client_settings::force_ca_flags(resources, &self.backups) {
-            Ok(changes) => outcome.settings_changed = changes.iter().any(|change| change.changed),
+            Ok(changes) => {
+                outcome.settings_changed = changes.iter().any(|change| change.changed);
+                outcome.settings_verified =
+                    !changes.is_empty() && changes.iter().all(|change| change.verified);
+                if !outcome.settings_verified && outcome.error.is_none() {
+                    outcome.error = Some(format!(
+                        "{} was not present as False in every startup settings file after writing",
+                        client_settings::EMBEDDED_CA_FLAG
+                    ));
+                }
+                outcome.settings = changes;
+            }
             Err(error) => {
                 if outcome.error.is_none() {
                     outcome.error = Some(error.to_string());
@@ -206,8 +265,40 @@ impl RobloxPatcher {
             }
         }
 
+        for installer in discovery::installer_resource_dirs(resources) {
+            let result = self.ensure_ca_file(&installer);
+            if let Some(error) = &result.error {
+                if outcome.error.is_none() {
+                    outcome.error = Some(format!("{}: {error}", result.path.display()));
+                }
+            }
+            outcome.installer_ca.push(result);
+        }
+
         self.guard.protect(&self.managed_files(resources));
         outcome
+    }
+
+    fn ensure_ca_file(&self, resources: &Path) -> CaFileOutcome {
+        let cacert = resources.join("ssl").join("cacert.pem");
+        match cert_bundle::ensure_ca(&cacert, &self.ca_pem, &self.backups) {
+            Ok(patch) => CaFileOutcome {
+                path: cacert.clone(),
+                changed: patch.changed,
+                state: Some(patch.state.clone()),
+                backed_up: self.backups.has_backup(&cacert),
+                verified: patch.state.healthy(),
+                error: None,
+            },
+            Err(error) => CaFileOutcome {
+                path: cacert.clone(),
+                changed: false,
+                state: None,
+                backed_up: self.backups.has_backup(&cacert),
+                verified: false,
+                error: Some(error.to_string()),
+            },
+        }
     }
 
     /// Files Fleasion holds read-only for one install.
@@ -215,6 +306,9 @@ impl RobloxPatcher {
     pub fn managed_files(&self, resources: &Path) -> Vec<PathBuf> {
         let mut files = vec![resources.join("ssl").join("cacert.pem")];
         files.extend(client_settings::settings_paths(resources));
+        for installer in discovery::installer_resource_dirs(resources) {
+            files.push(installer.join("ssl").join("cacert.pem"));
+        }
         files
     }
 
@@ -222,22 +316,39 @@ impl RobloxPatcher {
     ///
     /// Returns the number of installs that were touched.
     pub fn restore(&self) -> usize {
-        let mut restored = 0;
+        self.restore_detailed().touched
+    }
+
+    /// Undo the CA, startup-setting and read-only changes with error details.
+    #[must_use]
+    pub fn restore_detailed(&self) -> RestoreOutcome {
+        let mut outcome = RestoreOutcome::default();
         for resources in self.resource_dirs() {
             let mut touched = false;
             let cacert = resources.join("ssl").join("cacert.pem");
-            if cert_bundle::restore(&cacert).unwrap_or(false) {
-                touched = true;
+            match cert_bundle::restore(&cacert) {
+                Ok(changed) => touched |= changed,
+                Err(error) => outcome
+                    .errors
+                    .push(format!("{}: {error}", cacert.display())),
             }
-            if let Ok(paths) = client_settings::restore_ca_flags(&resources, &self.backups) {
-                touched |= !paths.is_empty();
+            for installer in discovery::installer_resource_dirs(&resources) {
+                let path = installer.join("ssl").join("cacert.pem");
+                match cert_bundle::restore(&path) {
+                    Ok(changed) => touched |= changed,
+                    Err(error) => outcome.errors.push(format!("{}: {error}", path.display())),
+                }
+            }
+            match client_settings::restore_ca_flags(&resources, &self.backups) {
+                Ok(paths) => touched |= !paths.is_empty(),
+                Err(error) => outcome.errors.push(error.to_string()),
             }
             if touched {
-                restored += 1;
+                outcome.touched += 1;
             }
         }
         self.guard.restore_all();
-        restored
+        outcome
     }
 
     /// Start a background pass that re-applies the patches on an interval.
@@ -358,6 +469,23 @@ mod tests {
         resources
     }
 
+    fn installer_copy(resources: &Path) -> PathBuf {
+        let installer = resources
+            .parent()
+            .expect("contents")
+            .join("MacOS")
+            .join("RobloxPlayerInstaller.app")
+            .join("Contents")
+            .join("Resources");
+        fs::create_dir_all(installer.join("ssl")).expect("installer ssl");
+        fs::write(
+            installer.join("ssl").join("cacert.pem"),
+            bundle("installer"),
+        )
+        .expect("installer cacert");
+        installer
+    }
+
     fn patcher(dir: &Path, ca: String, resources: Vec<PathBuf>) -> Arc<RobloxPatcher> {
         Arc::new(RobloxPatcher::with_paths(
             ca,
@@ -386,10 +514,57 @@ mod tests {
             .join("ClientSettings")
             .join("ClientAppSettings.json");
         assert!(client_settings::has_forced_flags(&settings));
+        assert!(outcome.installs[0].cacert_verified);
+        assert!(outcome.installs[0].cacert_backed_up);
+        assert!(outcome.installs[0].settings_verified);
+        assert_eq!(
+            outcome.installs[0].settings[0].value.as_deref(),
+            Some("False")
+        );
 
         assert_eq!(fsutil::mode_of(&cacert).expect("mode") & 0o200, 0);
         assert!(patcher.is_guarded(&cacert));
         assert!(patcher.is_guarded(&settings));
+    }
+
+    #[test]
+    fn patches_verifies_and_backs_up_the_installer_copy() {
+        let dir = tempfile::tempdir().expect("temp");
+        let resources = install(dir.path());
+        let installer = installer_copy(&resources);
+        let ca = ca_pem("ca");
+        let patcher = patcher(dir.path(), ca.clone(), vec![resources.clone()]);
+
+        let outcome = patcher.apply();
+        let install = &outcome.installs[0];
+        assert!(install.patched(), "{install:?}");
+        assert_eq!(install.installer_ca.len(), 1);
+        let installer_outcome = &install.installer_ca[0];
+        assert_eq!(
+            installer_outcome.path,
+            installer.join("ssl").join("cacert.pem")
+        );
+        assert!(installer_outcome.verified, "{installer_outcome:?}");
+        assert!(installer_outcome.backed_up);
+
+        let state = cert_bundle::bundle_state(&installer_outcome.path, &ca).expect("state");
+        assert!(state.healthy());
+        assert!(patcher.is_guarded(&installer_outcome.path));
+    }
+
+    #[test]
+    fn restore_touches_the_installer_copy_too() {
+        let dir = tempfile::tempdir().expect("temp");
+        let resources = install(dir.path());
+        let installer = installer_copy(&resources);
+        let ca = ca_pem("ca");
+        let patcher = patcher(dir.path(), ca.clone(), vec![resources.clone()]);
+        patcher.apply();
+
+        assert_eq!(patcher.restore(), 1);
+        let text =
+            fs::read_to_string(installer.join("ssl").join("cacert.pem")).expect("installer cacert");
+        assert!(!cert_bundle::contains_current_ca(&text, &ca));
     }
 
     #[test]

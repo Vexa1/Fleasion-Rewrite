@@ -51,10 +51,13 @@ impl BackupStore {
         &self.root
     }
 
-    /// Whether an original is already recorded for `path`.
+    /// Whether a usable original is already recorded for `path`.
     #[must_use]
     pub fn has_backup(&self, path: &Path) -> bool {
-        self.record_path(path).is_file()
+        match self.read_record(path) {
+            Ok(Some(record)) => !record.existed || self.data_path(path).is_file(),
+            _ => false,
+        }
     }
 
     /// Copy `path` aside once, before its first modification.
@@ -71,6 +74,31 @@ impl BackupStore {
         if existed {
             let contents = fs::read(path)?;
             fsutil::write_atomic(&self.data_path(path), &contents)?;
+        }
+        let record = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "existed": existed,
+        });
+        fsutil::write_atomic(
+            &self.record_path(path),
+            serde_json::to_vec_pretty(&record)?.as_slice(),
+        )?;
+        Ok(true)
+    }
+
+    /// Replace a recorded original with the file's current bytes.
+    ///
+    /// A Roblox update can replace a file Fleasion backed up earlier. The new
+    /// upstream file is the original that [`Self::restore`] must put back, so
+    /// the record and its data are refreshed before the next patch.
+    pub fn refresh_backup(&self, path: &Path) -> io::Result<bool> {
+        fs::create_dir_all(&self.root)?;
+        let existed = path.exists();
+        if existed {
+            let contents = fs::read(path)?;
+            fsutil::write_atomic(&self.data_path(path), &contents)?;
+        } else {
+            let _ = fs::remove_file(self.data_path(path));
         }
         let record = serde_json::json!({
             "path": path.to_string_lossy(),
@@ -169,6 +197,22 @@ mod tests {
         assert!(store.restore(&file).expect("restore"));
         assert_eq!(fs::read_to_string(&file).expect("read"), "original");
         assert!(!store.has_backup(&file));
+    }
+
+    #[test]
+    fn refresh_replaces_a_stale_original_after_an_upstream_update() {
+        let dir = tempfile::tempdir().expect("temp");
+        let file = dir.path().join("cacert.pem");
+        fs::write(&file, "first upstream").expect("write");
+        let store = BackupStore::at(dir.path().join("backups"));
+
+        store.ensure_backup(&file).expect("backup");
+        fs::write(&file, "updated upstream").expect("update");
+        store.refresh_backup(&file).expect("refresh");
+        fs::write(&file, "patched").expect("patch");
+
+        assert!(store.restore(&file).expect("restore"));
+        assert_eq!(fs::read_to_string(&file).expect("read"), "updated upstream");
     }
 
     #[test]

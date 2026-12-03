@@ -50,6 +50,107 @@ pub fn default_bind_addr() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], ENV_PROXY_PORT))
 }
 
+/// One observable proxy event, formatted for the dashboard log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyLogEvent {
+    /// A parsed CONNECT request.
+    Connect {
+        /// Target host.
+        host: String,
+        /// Target port.
+        port: u16,
+        /// Whether Fleasion terminates this host's TLS.
+        intercepted: bool,
+    },
+    /// A client-facing or upstream TLS handshake failed.
+    TlsFailure {
+        /// Host whose TLS session failed.
+        host: String,
+        /// Human-readable failure reason.
+        reason: String,
+    },
+    /// An upstream connection or HTTP exchange failed.
+    UpstreamError {
+        /// Host the request was for.
+        host: String,
+        /// Human-readable failure reason.
+        reason: String,
+    },
+    /// A batch response was parsed. `count` is `None` when parsing failed.
+    AssetBatch {
+        /// Intercepted host.
+        host: String,
+        /// Request path.
+        path: String,
+        /// Number of assets in the response.
+        count: Option<usize>,
+    },
+    /// Asset traffic reached the proxy listener.
+    AssetTraffic,
+    /// A request was rejected before a target was available.
+    Rejected {
+        /// Human-readable reason.
+        reason: String,
+    },
+}
+
+impl ProxyLogEvent {
+    /// One-line text for the dashboard log.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Connect {
+                host,
+                port,
+                intercepted,
+            } => format!(
+                "CONNECT {host}:{port} ({})",
+                if *intercepted {
+                    "intercepted"
+                } else {
+                    "passthrough"
+                }
+            ),
+            Self::TlsFailure { host, reason } => {
+                format!("TLS handshake failed for {host}: {reason}")
+            }
+            Self::UpstreamError { host, reason } => {
+                format!("Upstream error for {host}: {reason}")
+            }
+            Self::AssetBatch {
+                host,
+                path,
+                count: Some(count),
+            } => format!("Asset batch parsed from {host}{path}: {count} asset(s)"),
+            Self::AssetBatch {
+                host,
+                path,
+                count: None,
+            } => format!("Asset batch parse failed for {host}{path}"),
+            Self::AssetTraffic => "Asset traffic reached the proxy.".to_owned(),
+            Self::Rejected { reason } => format!("Proxy request rejected: {reason}"),
+        }
+    }
+
+    /// Whether the dashboard should show this as an error.
+    #[must_use]
+    pub fn is_error(&self) -> bool {
+        matches!(
+            self,
+            Self::TlsFailure { .. }
+                | Self::UpstreamError { .. }
+                | Self::AssetBatch { count: None, .. }
+                | Self::Rejected { .. }
+        )
+    }
+}
+
+/// Receives proxy traffic events without coupling the proxy to the dashboard.
+pub trait ProxyObserver: Send + Sync {
+    /// Record one event.
+    fn event(&self, event: ProxyLogEvent);
+}
+
 /// Request metadata handed to a [`ResponseInterceptor`].
 #[derive(Debug)]
 pub struct ResponseContext<'a> {
@@ -103,6 +204,8 @@ pub struct ProxyConfig {
     pub intercepted_hosts: BTreeSet<String>,
     /// Optional response body rewriter.
     pub interceptor: Option<Arc<dyn ResponseInterceptor>>,
+    /// Optional traffic observer for logging and dashboard status.
+    pub observer: Option<Arc<dyn ProxyObserver>>,
     /// Test/tooling override for the upstream connection.
     pub upstream_override: Option<UpstreamOverride>,
     /// Maximum request or response body the proxy will buffer, in bytes.
@@ -124,6 +227,7 @@ impl Default for ProxyConfig {
                 .map(|host| (*host).to_owned())
                 .collect(),
             interceptor: None,
+            observer: None,
             upstream_override: None,
             max_body_bytes: 64 * 1024 * 1024,
             connect_timeout: Duration::from_secs(10),
@@ -139,6 +243,7 @@ impl std::fmt::Debug for ProxyConfig {
             .field("bind_addr", &self.bind_addr)
             .field("intercepted_hosts", &self.intercepted_hosts)
             .field("interceptor", &self.interceptor.is_some())
+            .field("observer", &self.observer.is_some())
             .field("upstream_override", &self.upstream_override)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("connect_timeout", &self.connect_timeout)
@@ -260,6 +365,12 @@ struct Context {
 }
 
 impl Context {
+    fn notify(&self, event: ProxyLogEvent) {
+        if let Some(observer) = &self.config.observer {
+            observer.event(event);
+        }
+    }
+
     async fn spawn_task<F>(&self, task: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -284,14 +395,29 @@ impl Context {
     async fn handle(&self, mut request: Request<Incoming>) -> Response<Full<Bytes>> {
         if request.method() != Method::CONNECT {
             // Python's explicit proxy only ever serves CONNECT.
+            self.notify(ProxyLogEvent::Rejected {
+                reason: format!("{} is not a CONNECT request", request.method()),
+            });
             return plain(StatusCode::FORBIDDEN, Some("Connection: close"));
         }
         let Some(target) = parse_target(request.uri()) else {
+            self.notify(ProxyLogEvent::Rejected {
+                reason: format!("malformed CONNECT target {}", request.uri()),
+            });
             return plain(StatusCode::BAD_REQUEST, Some("Connection: close"));
         };
         let on_upgrade = upgrade::on(&mut request);
+        let intercepted = self.should_intercept(&target.host, target.port);
+        self.notify(ProxyLogEvent::Connect {
+            host: target.host.clone(),
+            port: target.port,
+            intercepted,
+        });
 
-        if self.should_intercept(&target.host, target.port) {
+        if intercepted {
+            if is_asset_host(&target.host) {
+                self.notify(ProxyLogEvent::AssetTraffic);
+            }
             let context = self.clone();
             self.spawn_task(async move {
                 context
@@ -310,19 +436,42 @@ impl Context {
         {
             Ok(Ok(upstream)) => {
                 let _ = upstream.set_nodelay(true);
+                let context = self.clone();
+                let host = target.host.clone();
                 self.spawn_task(async move {
                     let Ok(client) = on_upgrade.await else {
                         return;
                     };
                     let mut client = TokioIo::new(client);
                     let mut upstream = upstream;
-                    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                    if let Err(error) = copy_bidirectional(&mut client, &mut upstream).await {
+                        context.notify(ProxyLogEvent::UpstreamError {
+                            host,
+                            reason: format!("tunnel copy failed: {error}"),
+                        });
+                    }
                 })
                 .await;
                 established()
             }
-            // Python answers a failed tunnel with 502 Bad Gateway.
-            _ => plain(StatusCode::BAD_GATEWAY, Some("Connection: close")),
+            Ok(Err(error)) => {
+                let reason = error.to_string();
+                self.notify(ProxyLogEvent::UpstreamError {
+                    host: target.host,
+                    reason,
+                });
+                plain(StatusCode::BAD_GATEWAY, Some("Connection: close"))
+            }
+            Err(_) => {
+                self.notify(ProxyLogEvent::UpstreamError {
+                    host: target.host,
+                    reason: format!(
+                        "timed out connecting after {} second(s)",
+                        self.config.connect_timeout.as_secs()
+                    ),
+                });
+                plain(StatusCode::BAD_GATEWAY, Some("Connection: close"))
+            }
         }
     }
 
@@ -332,19 +481,47 @@ impl Context {
 
     async fn serve_intercepted(&self, on_upgrade: upgrade::OnUpgrade, host: String, port: u16) {
         let Ok(client) = on_upgrade.await else {
+            self.notify(ProxyLogEvent::TlsFailure {
+                host,
+                reason: "client closed the connection before the TLS handshake".to_owned(),
+            });
             return;
         };
-        let Ok(server_config) = tls::server_config(&self.ca, &host) else {
-            return;
+        let server_config = match tls::server_config(&self.ca, &host) {
+            Ok(config) => config,
+            Err(error) => {
+                self.notify(ProxyLogEvent::TlsFailure {
+                    host,
+                    reason: format!("could not create the interception certificate: {error}"),
+                });
+                return;
+            }
         };
         let acceptor = TlsAcceptor::from(server_config);
-        let Ok(Ok(session)) = timeout(
+        let session = match timeout(
             self.config.tls_handshake_timeout,
             acceptor.accept(TokioIo::new(client)),
         )
         .await
-        else {
-            return;
+        {
+            Ok(Ok(session)) => session,
+            Ok(Err(error)) => {
+                self.notify(ProxyLogEvent::TlsFailure {
+                    host,
+                    reason: error.to_string(),
+                });
+                return;
+            }
+            Err(_) => {
+                self.notify(ProxyLogEvent::TlsFailure {
+                    host,
+                    reason: format!(
+                        "handshake timed out after {} second(s)",
+                        self.config.tls_handshake_timeout.as_secs()
+                    ),
+                });
+                return;
+            }
         };
 
         let context = self.clone();
@@ -365,7 +542,13 @@ impl Context {
     ) -> Response<Full<Bytes>> {
         match self.forward_inner(host, port, request).await {
             Ok(response) => response,
-            Err(_) => plain(StatusCode::BAD_GATEWAY, Some("Connection: close")),
+            Err(error) => {
+                self.notify(ProxyLogEvent::UpstreamError {
+                    host: host.to_owned(),
+                    reason: error.to_string(),
+                });
+                plain(StatusCode::BAD_GATEWAY, Some("Connection: close"))
+            }
         }
     }
 
@@ -414,7 +597,13 @@ impl Context {
                     let session = TlsConnector::from(Arc::clone(&self.client_config))
                         .connect(name, stream)
                         .await
-                        .map_err(|error| ProxyError::Tls(error.to_string()))?;
+                        .map_err(|error| {
+                            self.notify(ProxyLogEvent::TlsFailure {
+                                host: host.to_owned(),
+                                reason: error.to_string(),
+                            });
+                            ProxyError::Tls(error.to_string())
+                        })?;
                     send(session, upstream_request).await?
                 }
             }
@@ -430,7 +619,13 @@ impl Context {
                 let session = TlsConnector::from(Arc::clone(&self.client_config))
                     .connect(name, stream)
                     .await
-                    .map_err(|error| ProxyError::Tls(error.to_string()))?;
+                    .map_err(|error| {
+                        self.notify(ProxyLogEvent::TlsFailure {
+                            host: host.to_owned(),
+                            reason: error.to_string(),
+                        });
+                        ProxyError::Tls(error.to_string())
+                    })?;
                 send(session, upstream_request).await?
             }
         };
@@ -462,9 +657,11 @@ impl Context {
         headers: &HeaderMap,
         body: Vec<u8>,
     ) -> Vec<u8> {
-        let Some(interceptor) = self.config.interceptor.as_ref() else {
+        let inspect_batch = crate::addons::is_asset_batch_path(path);
+        let interceptor = self.config.interceptor.as_ref();
+        if !inspect_batch && interceptor.is_none() {
             return body;
-        };
+        }
         let encoding = headers
             .get(header::CONTENT_ENCODING)
             .and_then(|value| value.to_str().ok())
@@ -474,9 +671,32 @@ impl Context {
                 Ok(plain) => (plain, Some(encoding)),
                 // An unfamiliar or corrupt stream passes through untouched
                 // rather than being handed half-decoded to the interceptor.
-                Err(_) => return body,
+                Err(error) => {
+                    if inspect_batch {
+                        self.notify(ProxyLogEvent::AssetBatch {
+                            host: host.to_owned(),
+                            path: path.to_owned(),
+                            count: None,
+                        });
+                        self.notify(ProxyLogEvent::UpstreamError {
+                            host: host.to_owned(),
+                            reason: format!("could not decode an asset batch response: {error}"),
+                        });
+                    }
+                    return body;
+                }
             },
             None => (body.clone(), None),
+        };
+        if inspect_batch {
+            self.notify(ProxyLogEvent::AssetBatch {
+                host: host.to_owned(),
+                path: path.to_owned(),
+                count: asset_count(&plain),
+            });
+        }
+        let Some(interceptor) = interceptor else {
+            return body;
         };
         let context = ResponseContext {
             host,
@@ -494,6 +714,26 @@ impl Context {
             None => rewritten,
         }
     }
+}
+
+/// Number of assets in an asset batch JSON response.
+///
+/// Roblox returns a top-level array for every supported batch API. A few
+/// deployments wrap it in `data` or `assets`; both shapes are accepted.
+fn asset_count(body: &[u8]) -> Option<usize> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    match value {
+        serde_json::Value::Array(items) => Some(items.len()),
+        serde_json::Value::Object(mut object) => object
+            .remove("data")
+            .or_else(|| object.remove("assets"))
+            .and_then(|value| value.as_array().map(Vec::len)),
+        _ => None,
+    }
+}
+
+fn is_asset_host(host: &str) -> bool {
+    host == crate::PROXY_TARGET_HOST || crate::CDN_HOSTS.contains(&host)
 }
 
 struct Target {
@@ -617,6 +857,14 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    struct Recording(Arc<std::sync::Mutex<Vec<ProxyLogEvent>>>);
+
+    impl ProxyObserver for Recording {
+        fn event(&self, event: ProxyLogEvent) {
+            self.0.lock().expect("event lock").push(event);
+        }
+    }
 
     struct Uppercase;
 
@@ -841,6 +1089,92 @@ mod tests {
             seen.lock().expect("lock").as_slice(),
             ["GET /asset/?id=1818".to_owned()]
         );
+
+        proxy.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn connect_and_asset_batches_are_reported() {
+        let (_ca_dir, ca) = test_ca();
+        let (upstream, _seen) = spawn_http_upstream(
+            StatusCode::OK,
+            vec![("content-type", "application/json".to_owned())],
+            br#"[{"assetId":1},{"assetId":2}]"#.to_vec(),
+        )
+        .await;
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = ProxyConfig {
+            observer: Some(Arc::new(Recording(Arc::clone(&events)))),
+            upstream_override: Some(UpstreamOverride {
+                addr: upstream,
+                plaintext: true,
+            }),
+            ..test_config()
+        };
+        let proxy = start(Arc::clone(&ca), config).await.expect("start");
+        let (stream, _head) =
+            connect_through(proxy.local_addr(), "assetdelivery.roblox.com", 443).await;
+        let (status, _, _) = tls_request(
+            stream,
+            trusting_config(&ca),
+            "assetdelivery.roblox.com",
+            "/v1/assets/batch",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let events = events.lock().expect("events");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProxyLogEvent::Connect {
+                host,
+                port: 443,
+                intercepted: true
+            } if host == "assetdelivery.roblox.com"
+        )));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ProxyLogEvent::AssetTraffic)));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProxyLogEvent::AssetBatch {
+                count: Some(2),
+                path,
+                ..
+            } if path == "/v1/assets/batch"
+        )));
+
+        proxy.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn passthrough_connects_and_tunnel_errors_are_reported() {
+        let (_ca_dir, ca) = test_ca();
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            listener.local_addr().expect("addr")
+        };
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = ProxyConfig {
+            observer: Some(Arc::new(Recording(Arc::clone(&events)))),
+            ..test_config()
+        };
+        let proxy = start(ca, config).await.expect("start");
+        let (_stream, head) = connect_through(proxy.local_addr(), "127.0.0.1", closed.port()).await;
+        assert!(head.starts_with("HTTP/1.1 502"), "unexpected reply: {head}");
+
+        let events = events.lock().expect("events");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProxyLogEvent::Connect {
+                host,
+                intercepted: false,
+                ..
+            } if host == "127.0.0.1"
+        )));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ProxyLogEvent::UpstreamError { host, .. } if host == "127.0.0.1")));
 
         proxy.shutdown().await.expect("shutdown");
     }

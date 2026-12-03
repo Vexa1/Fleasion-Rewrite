@@ -14,17 +14,21 @@ pub mod backup;
 pub mod cache_clean;
 pub mod cert_bundle;
 pub mod client_settings;
+pub mod direct_launch;
 pub mod discovery;
 pub mod env_lifecycle;
 pub mod env_proxy;
 pub mod fsutil;
 pub mod guard;
+pub mod keychain;
 pub mod launcher_app;
 pub mod links;
 pub mod patcher;
+pub mod roblox_status;
 pub mod root_helper;
 pub mod rosemary;
 pub mod single_instance;
+pub mod system_proxy;
 pub mod update_check;
 
 pub use autostart::{
@@ -35,6 +39,11 @@ pub use backup::BackupStore;
 pub use cache_clean::delete_cache;
 pub use cert_bundle::{BundleHealth, BundleState, CaPatch};
 pub use client_settings::{forced_flags, EMBEDDED_CA_FLAG};
+pub use direct_launch::{
+    redact_launch_argument, terminate_roblox_processes, LaunchError, ProcessCleanup,
+    RobloxLaunchReport, RobloxLaunchRequest, RobloxProcess, ROBLOX_PLAYER_BINARY,
+    ROBLOX_PROCESS_NAMES,
+};
 pub use env_lifecycle::{
     EnvProxyError, EnvProxyLauncher, LaunchOutcome, LaunchSkip, LaunchTiming, ShutdownOutcome,
     UriLaunchOutcome,
@@ -44,15 +53,17 @@ pub use env_proxy::{
     EnvProxyBackend, SystemBackend, RELAUNCH_MARKER_ENV,
 };
 pub use guard::ReadOnlyGuard;
+pub use keychain::{install_trust, login_keychain, strip_trust, TrustReport};
 pub use launcher_app::{
     create_launcher_app, remove_launcher_app, sync_desktop_integration, BundleOutcome,
     LauncherCommand,
 };
 pub use links::{is_roblox_uri, roblox_uri_from_args, RobloxLaunchUri};
-pub use patcher::{ApplyOutcome, InstallOutcome, RobloxPatcher, Watcher};
+pub use patcher::{ApplyOutcome, InstallOutcome, RestoreOutcome, RobloxPatcher, Watcher};
+pub use roblox_status::{inspect_roblox_proxy, parse_proxy_environment, RobloxProxyStatus};
 pub use root_helper::{
-    install_helper, uninstall_helper, HelperClient, HelperConfig, HelperIdentity, HelperPaths,
-    HelperServer,
+    clean_hosts_leftovers, hosts_leftover_count, install_helper, strip_hosts_leftovers,
+    uninstall_helper, HelperClient, HelperConfig, HelperIdentity, HelperPaths, HelperServer,
 };
 pub use rosemary::{
     managed_launch_plan, managed_prefix_directory, rosemary_environment, PinnedBuild,
@@ -60,6 +71,10 @@ pub use rosemary::{
 pub use single_instance::{
     claim, claim_at, other_fleasion_pids, run_restart_handoff_parent, send_command, ControlCommand,
     ControlServer, ControlServerThread, RestartHandoffError, SingleInstanceLock,
+};
+pub use system_proxy::{
+    recover_pending, watch_system_proxy, CommandRunner, NetworksetupRunner, ProxySetting,
+    RestoreReport, ServiceSnapshot, SystemProxyError, SystemProxySession, SystemProxySnapshot,
 };
 pub use update_check::{ReleaseCandidate, UpdateError, UpdateResolver, Version};
 

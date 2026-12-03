@@ -506,11 +506,13 @@ impl CertificateAuthority {
         let covers_host = parsed.covers_host(host);
         let matching_key = parsed.raw_public_key == secret_public_point(&secret);
         let fresh = has_enough_validity(parsed.not_after, LEAF_MIN_REMAINING_DAYS);
+        let currently_valid = parsed.not_before <= current_unix_timestamp();
         let signed_by_us = parsed.issuer == self.subject
             && !parsed.key_id.is_empty()
             && !parsed.authority_key_id.is_empty()
             && parsed.authority_key_id == self.key_id
             && parsed.ecdsa_sha256
+            && parsed.server_auth
             && self
                 .verifying_key
                 .verify(&parsed.tbs, &parsed.signature)
@@ -519,6 +521,7 @@ impl CertificateAuthority {
         if !(covers_host
             && matching_key
             && fresh
+            && currently_valid
             && signed_by_us
             && parsed.covers_common_name(host))
         {
@@ -729,6 +732,7 @@ fn secret_public_point(secret: &SecretKey) -> Vec<u8> {
 struct ParsedCertificate {
     subject: String,
     issuer: String,
+    not_before: i64,
     not_after: i64,
     raw_public_key: Vec<u8>,
     key_id: Vec<u8>,
@@ -736,6 +740,7 @@ struct ParsedCertificate {
     dns_names: Vec<String>,
     ip_addresses: Vec<String>,
     common_names: Vec<String>,
+    server_auth: bool,
     ecdsa_sha256: bool,
     tbs: Vec<u8>,
     signature: Signature,
@@ -789,6 +794,7 @@ fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, String> {
 
     let mut key_id = Vec::new();
     let mut authority_key_id = Vec::new();
+    let mut server_auth = false;
     for extension in cert.extensions() {
         match extension.parsed_extension() {
             ParsedExtension::SubjectKeyIdentifier(identifier) => {
@@ -799,6 +805,7 @@ fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, String> {
                     authority_key_id = bytes.0.to_vec();
                 }
             }
+            ParsedExtension::ExtendedKeyUsage(usage) => server_auth = usage.server_auth,
             _ => {}
         }
     }
@@ -810,6 +817,7 @@ fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, String> {
     Ok(ParsedCertificate {
         subject: cert.subject().to_string(),
         issuer: cert.issuer().to_string(),
+        not_before: cert.validity().not_before.timestamp(),
         not_after: cert.validity().not_after.timestamp(),
         raw_public_key: cert.public_key().subject_public_key.data.to_vec(),
         key_id,
@@ -817,6 +825,7 @@ fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, String> {
         dns_names,
         ip_addresses,
         common_names,
+        server_auth,
         ecdsa_sha256,
         tbs: cert.tbs_certificate.as_ref().to_vec(),
         signature,
@@ -835,10 +844,14 @@ fn format_ip(bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn has_enough_validity(not_after: i64, minimum_days: i64) -> bool {
-    let now = SystemTime::now()
+fn current_unix_timestamp() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64);
+        .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+fn has_enough_validity(not_after: i64, minimum_days: i64) -> bool {
+    let now = current_unix_timestamp();
     now <= not_after && not_after - now > minimum_days * 86_400
 }
 
@@ -1030,6 +1043,46 @@ mod tests {
             .certificate_path()
             .ends_with("_wildcard_.rbxcdn.com.crt"));
         assert!(parsed(&wildcard).covers_host("*.rbxcdn.com"));
+    }
+
+    #[test]
+    fn leaf_has_sans_valid_dates_and_server_auth() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = open_ca(dir.path());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+
+        for host in ["assetdelivery.roblox.com", "apis.roblox.com"] {
+            let leaf = ca.leaf_for_host(host).expect("dns leaf");
+            let parsed = parsed(&leaf);
+            assert!(parsed.not_before <= now, "{host} is not valid yet");
+            assert!(
+                now - parsed.not_before <= (NOT_VALID_BEFORE_SKEW_MINUTES * 60) + 60,
+                "{host} has an unexpected notBefore skew"
+            );
+            assert!(parsed.not_after > now, "{host} is already expired");
+            let days = (parsed.not_after - now) / 86_400;
+            assert!(
+                (LEAF_CERT_VALIDITY_DAYS - 2..=LEAF_CERT_VALIDITY_DAYS).contains(&days),
+                "{host} has an unexpected lifetime: {days} days"
+            );
+            assert_eq!(parsed.dns_names, vec![host.to_owned()]);
+            assert!(parsed.ip_addresses.is_empty());
+            assert!(parsed.server_auth, "{host} is missing serverAuth");
+        }
+
+        let ip = ca.leaf_for_host("127.0.0.1").expect("ip leaf");
+        let ip_parsed = parsed(&ip);
+        assert!(ip_parsed.dns_names.is_empty());
+        assert_eq!(ip_parsed.ip_addresses, vec!["127.0.0.1"]);
+        assert!(ip_parsed.server_auth);
+
+        let wildcard = ca.leaf_for_host("*.rbxcdn.com").expect("wildcard leaf");
+        let wildcard_parsed = parsed(&wildcard);
+        assert_eq!(wildcard_parsed.dns_names, vec!["*.rbxcdn.com"]);
+        assert!(wildcard_parsed.server_auth);
     }
 
     #[test]

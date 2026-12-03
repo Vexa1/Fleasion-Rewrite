@@ -93,17 +93,8 @@ jobs:
           zip="fleasion-rs/dist/Fleasion-${version}-macOS-x86_64.zip"
           test -f "$dmg"
           test -f "$zip"
-          notes="$RUNNER_TEMP/release-notes.md"
-          cat > "$notes" <<'EOF'
-          ## What's new
-          - Rust rewrite of the Fleasion core for Intel Macs
-          - Live config-folder import and a config-root CLI override
-          - Real Roblox cache clearing from the tray
-
-          **Requirements:** macOS 10.15.7+ (x86_64 only)
-
-          **First launch:** right-click the app and choose **Open**.
-          EOF
+          notes="fleasion-rs/RELEASE_NOTES.md"
+          test -f "$notes"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" --clobber "$dmg" "$zip"
             gh release edit "$tag" \

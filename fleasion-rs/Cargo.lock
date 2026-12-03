@@ -1426,16 +1426,17 @@ dependencies = [
 
 [[package]]
 name = "fleasion"
-version = "2.4.2"
+version = "0.1.1"
 dependencies = [
  "fleasion-core",
  "fleasion-gui",
+ "fleasion-platform-macos",
  "fleasion-proxy",
 ]
 
 [[package]]
 name = "fleasion-core"
-version = "2.4.2"
+version = "0.1.1"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -1456,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "fleasion-gui"
-version = "2.4.2"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "fleasion-core",
@@ -1473,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "fleasion-platform-macos"
-version = "2.4.2"
+version = "0.1.1"
 dependencies = [
  "fleasion-core",
  "fleasion-proxy",
@@ -1482,6 +1483,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-provider-rustcrypto-pq",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -1490,7 +1492,7 @@ dependencies = [
 
 [[package]]
 name = "fleasion-proxy"
-version = "2.4.2"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "brotli",

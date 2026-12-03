@@ -22,6 +22,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -1246,6 +1247,94 @@ fn line_targets_allowed_host(line: &str) -> bool {
         .any(|host| ALLOWED_HOSTS.contains(&host.to_ascii_lowercase().as_str()))
 }
 
+/// Remove Fleasion-owned and allowlisted loopback lines from hosts content.
+///
+/// Returns the cleaned text and the number of removed lines.
+#[must_use]
+pub fn strip_hosts_leftovers(content: &str) -> (String, usize) {
+    let mut cleaned = String::with_capacity(content.len());
+    let mut removed = 0;
+    for line in content.split_inclusive('\n') {
+        if line.contains(HOSTS_MARKER) || line_targets_allowed_host(line) {
+            removed += 1;
+        } else {
+            cleaned.push_str(line);
+        }
+    }
+    (cleaned, removed)
+}
+
+/// Number of Fleasion leftovers in hosts content.
+#[must_use]
+pub fn hosts_leftover_count(content: &str) -> usize {
+    strip_hosts_leftovers(content).1
+}
+
+/// Remove every Fleasion hosts leftover from `/etc/hosts`.
+///
+/// A no-op when the file is already clean. When root is needed, macOS shows
+/// its standard administrator prompt through `osascript`.
+pub fn clean_hosts_leftovers() -> Result<usize, String> {
+    let path = Path::new("/etc/hosts");
+    let content = fs::read_to_string(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let (cleaned, removed) = strip_hosts_leftovers(&content);
+    if removed == 0 {
+        return Ok(0);
+    }
+
+    if fsutil::write_atomic(path, cleaned.as_bytes()).is_ok() {
+        let _ = fsutil::set_mode(path, 0o644);
+        return Ok(removed);
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let temporary =
+        std::env::temp_dir().join(format!("fleasion-hosts-{}-{stamp}.tmp", std::process::id()));
+    fs::write(&temporary, cleaned.as_bytes())
+        .map_err(|error| format!("could not stage the cleaned hosts file: {error}"))?;
+    let command = format!(
+        "/bin/cp {} /etc/hosts && /bin/chmod 644 /etc/hosts",
+        shell_quote(&temporary.display().to_string())
+    );
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        command.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output();
+    let _ = fs::remove_file(&temporary);
+
+    match output {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(if stderr.is_empty() {
+                "the administrator prompt did not allow the hosts cleanup".to_owned()
+            } else {
+                format!("hosts cleanup was not authorised: {stderr}")
+            });
+        }
+        Err(error) => return Err(format!("could not request administrator access: {error}")),
+    }
+
+    let remaining = fs::read_to_string(path)
+        .map(|content| hosts_leftover_count(&content))
+        .map_err(|error| format!("could not verify {}: {error}", path.display()))?;
+    if remaining > 0 {
+        return Err(format!(
+            "{} Fleasion hosts line(s) remained in {}",
+            remaining,
+            path.display()
+        ));
+    }
+    Ok(removed)
+}
+
 fn parse_entries(content: &str) -> BTreeMap<String, Vec<(String, usize, String)>> {
     let mut entries: BTreeMap<String, Vec<(String, usize, String)>> = BTreeMap::new();
     for (index, raw_line) in content.lines().enumerate() {
@@ -1297,12 +1386,8 @@ fn set_hosts(
         }
     }
 
-    let mut body = content
-        .split_inclusive('\n')
-        .filter(|line| !line.contains(HOSTS_MARKER) && !line_targets_allowed_host(line))
-        .collect::<String>()
-        .trim_end_matches('\n')
-        .to_owned();
+    let (cleaned, _) = strip_hosts_leftovers(&content);
+    let mut body = cleaned.trim_end_matches('\n').to_owned();
     if !requested.is_empty() {
         let additions = requested
             .iter()
@@ -1725,6 +1810,21 @@ mod tests {
         // pointing at 127.0.0.1 for allowlisted hosts are managed.
         assert!(cleared.contains("203.0.113.9 assetdelivery.roblox.com"));
         assert!(state.lock().unwrap().active_hosts.is_empty());
+    }
+
+    #[test]
+    fn hosts_leftovers_are_stripped_without_touching_other_lines() {
+        let content = "127.0.0.1\tlocalhost\n\
+                       127.0.0.1 assetdelivery.roblox.com # Fleasion proxy entry\n\
+                       127.0.0.1 apis.roblox.com\n\
+                       10.0.0.1 assetdelivery.roblox.com\n\
+                       # keep this comment\n";
+        let (cleaned, removed) = strip_hosts_leftovers(content);
+        assert_eq!(removed, 2);
+        assert!(cleaned.contains("127.0.0.1\tlocalhost"));
+        assert!(cleaned.contains("10.0.0.1 assetdelivery.roblox.com"));
+        assert!(cleaned.contains("# keep this comment"));
+        assert_eq!(hosts_leftover_count(&cleaned), 0);
     }
 
     #[test]

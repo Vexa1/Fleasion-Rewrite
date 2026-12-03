@@ -196,15 +196,27 @@ impl EnvProxyBackend for SystemBackend {
         if pids.is_empty() {
             return false;
         }
+        // Python asks the bundle to quit first (`_quit_app_bundle`): Roblox
+        // tears its own helpers down, which a bare SIGTERM does not do.
+        if let Some(app) = self.player_app() {
+            quit_app_bundle(&app);
+        }
+        // Capture each PID's identity before signalling so a recycled PID can
+        // never be escalated to SIGKILL (`_verified_escalation_pids`).
+        let identities: Vec<(u32, Option<String>)> = pids
+            .iter()
+            .map(|pid| (*pid, process_identity(*pid)))
+            .collect();
         for pid in &pids {
             signal(*pid, "-TERM");
         }
         let remaining = wait_for_pids_exit(&pids, Duration::from_secs(2));
-        if !remaining.is_empty() {
-            for pid in &remaining {
+        let forced = verified_pids(&remaining, &identities);
+        if !forced.is_empty() {
+            for pid in &forced {
                 signal(*pid, "-KILL");
             }
-            let _ = wait_for_pids_exit(&remaining, Duration::from_secs(3));
+            let _ = wait_for_pids_exit(&forced, Duration::from_secs(3));
         }
         // macOS builds can spawn a replacement process while the app is torn
         // down; treat that as part of the same termination.
@@ -219,12 +231,16 @@ impl EnvProxyBackend for SystemBackend {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
+            let identities: Vec<(u32, Option<String>)> = replacements
+                .iter()
+                .map(|pid| (*pid, process_identity(*pid)))
+                .collect();
             for pid in &replacements {
                 signal(*pid, "-TERM");
             }
             seen.extend(&replacements);
             let alive = wait_for_pids_exit(&replacements, Duration::from_millis(750));
-            for pid in &alive {
+            for pid in &verified_pids(&alive, &identities) {
                 signal(*pid, "-KILL");
             }
             wait_for_pids_exit(&alive, Duration::from_secs(1));
@@ -250,7 +266,7 @@ impl EnvProxyBackend for SystemBackend {
         let mut last_error = String::new();
         let mut launched = false;
         for attempt in 0..LAUNCH_ATTEMPTS {
-            let result = Command::new(&arguments[0])
+            let result = Command::new("/usr/bin/open")
                 .args(&arguments[1..])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -262,7 +278,18 @@ impl EnvProxyBackend for SystemBackend {
                     break;
                 }
                 Ok(output) => {
-                    last_error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    let text = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    if env_flag_unsupported(&text) {
+                        // This `open` predates `--env`. Fall back to the
+                        // per-user launchd environment instead of failing.
+                        launched = open_with_launchctl_env(app, proxy_url, target);
+                        break;
+                    }
+                    last_error = text.trim().to_owned();
                 }
                 Err(error) => {
                     last_error = error.to_string();
@@ -293,6 +320,94 @@ impl EnvProxyBackend for SystemBackend {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+}
+
+/// Whether `open` rejected `--env` because this macOS release predates it.
+#[must_use]
+pub fn env_flag_unsupported(error: &str) -> bool {
+    let lowered = error.to_ascii_lowercase();
+    lowered.contains("unrecognized option")
+        || lowered.contains("invalid option")
+        || lowered.contains("usage: open")
+}
+
+/// Fallback launch for `open` builds without `--env`.
+///
+/// `launchctl setenv` is per-user (no administrator rights) and is inherited by
+/// the next LaunchServices launch. The variables are removed as soon as `open`
+/// returns, so only the Player started in that window sees them.
+fn open_with_launchctl_env(app: &Path, proxy_url: &str, target: Option<&str>) -> bool {
+    let environment = proxy_environment(proxy_url);
+    for (name, value) in &environment {
+        let _ = Command::new("/bin/launchctl")
+            .args(["setenv", name, value])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let mut command = Command::new("/usr/bin/open");
+    command.arg("-a").arg(app);
+    if let Some(target) = target {
+        command.arg(target);
+    }
+    let launched = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    for (name, _) in &environment {
+        let _ = Command::new("/bin/launchctl")
+            .args(["unsetenv", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    launched
+}
+
+/// Ask a macOS app bundle to quit through AppleScript, like
+/// `platform_macos._quit_app_bundle`.
+fn quit_app_bundle(app: &Path) {
+    let Some(name) = app.file_stem().and_then(|stem| stem.to_str()) else {
+        return;
+    };
+    let _ = Command::new("osascript")
+        .args(["-e", &format!("tell application \"{name}\" to quit")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// `ps` identity that changes when macOS recycles a numeric PID.
+fn process_identity(pid: u32) -> Option<String> {
+    let output = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart=", "-o", "comm="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Keep only PIDs whose identity still matches the captured one.
+fn verified_pids(candidates: &[u32], identities: &[(u32, Option<String>)]) -> Vec<u32> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|pid| {
+            let expected = identities
+                .iter()
+                .find(|(known, _)| known == pid)
+                .and_then(|(_, value)| value.clone());
+            expected.is_some() && process_identity(*pid) == expected
+        })
+        .collect()
 }
 
 /// Known Player app bundles, including launcher-managed installs.

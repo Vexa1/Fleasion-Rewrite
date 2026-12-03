@@ -17,6 +17,8 @@ use crate::events::AppEvent;
 pub const MENU_TITLE: &str = "fleasion.title";
 /// Dashboard action.
 pub const MENU_DASHBOARD: &str = "fleasion.dashboard";
+/// Launch Roblox through the direct env-proxy launcher.
+pub const MENU_LAUNCH_ROBLOX: &str = "fleasion.launch_roblox";
 /// Configs submenu.
 pub const MENU_CONFIGS: &str = "fleasion.configs";
 /// Open the configs folder.
@@ -64,6 +66,8 @@ pub const DONATE_URL: &str = "https://ko-fi.com/fleasion";
 pub enum TrayAction {
     /// Show or hide the dashboard.
     ToggleDashboard,
+    /// Launch Roblox directly with the Env Proxy environment.
+    LaunchRoblox,
     /// Open the configs folder.
     OpenConfigsFolder,
     /// Enable or disable one replacement profile.
@@ -186,8 +190,9 @@ mod macos {
     use super::{
         TrayAction, MENU_ABOUT, MENU_ALWAYS_ON_TOP, MENU_CHECK_UPDATES, MENU_CLEAR_CACHE,
         MENU_CLOSE_TO_TRAY, MENU_CONFIGS, MENU_CONFIGS_OPEN, MENU_CONFIG_PREFIX, MENU_DASHBOARD,
-        MENU_DESKTOP_INTEGRATION, MENU_DISCORD, MENU_DONATE, MENU_EXIT, MENU_LOGS, MENU_OPEN_LOGS,
-        MENU_OPEN_ON_LAUNCH, MENU_RUN_ON_BOOT, MENU_SETTINGS, MENU_SETTINGS_OPEN, MENU_TITLE,
+        MENU_DESKTOP_INTEGRATION, MENU_DISCORD, MENU_DONATE, MENU_EXIT, MENU_LAUNCH_ROBLOX,
+        MENU_LOGS, MENU_OPEN_LOGS, MENU_OPEN_ON_LAUNCH, MENU_RUN_ON_BOOT, MENU_SETTINGS,
+        MENU_SETTINGS_OPEN, MENU_TITLE,
     };
     use crate::events::AppEvent;
 
@@ -226,6 +231,13 @@ mod macos {
                 .map_err(|error| error.to_string())?;
             menu.append(&MenuItem::with_id(MENU_DASHBOARD, "Dashboard", true, None))
                 .map_err(|error| error.to_string())?;
+            menu.append(&MenuItem::with_id(
+                MENU_LAUNCH_ROBLOX,
+                "Launch Roblox",
+                true,
+                None,
+            ))
+            .map_err(|error| error.to_string())?;
 
             let configs_menu = Submenu::with_id(MENU_CONFIGS, "Configs", true);
             let config_folder_item =
@@ -397,6 +409,7 @@ mod macos {
             }
             Some(match id {
                 MENU_DASHBOARD => TrayAction::ToggleDashboard,
+                MENU_LAUNCH_ROBLOX => TrayAction::LaunchRoblox,
                 MENU_CONFIGS_OPEN => TrayAction::OpenConfigsFolder,
                 MENU_CLEAR_CACHE => TrayAction::ConfirmClearCache,
                 MENU_LOGS => TrayAction::ShowLogs,

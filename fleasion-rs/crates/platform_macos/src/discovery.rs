@@ -141,6 +141,81 @@ pub fn find_bootstrapper_restore_resource_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Roblox's installer bundle inside a Player app, when it carries its own
+/// `ssl/cacert.pem`. Roblox creates this copy for updates, so it must receive
+/// the same local CA as the live Player bundle.
+#[must_use]
+pub fn installer_resource_dirs(resources: &Path) -> Vec<PathBuf> {
+    if resources.file_name().and_then(|name| name.to_str()) != Some("Resources") {
+        return Vec::new();
+    }
+    let Some(contents) = resources.parent() else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let explicit = contents
+        .join("MacOS")
+        .join("RobloxPlayerInstaller.app")
+        .join("Contents")
+        .join("Resources");
+    push_installer_resources(&mut found, &mut seen, resources, &explicit);
+
+    let macos = contents.join("MacOS");
+    if let Ok(entries) = fs::read_dir(&macos) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if path.extension().and_then(|value| value.to_str()) != Some("app")
+                || !name.to_ascii_lowercase().contains("installer")
+            {
+                continue;
+            }
+            push_installer_resources(
+                &mut found,
+                &mut seen,
+                resources,
+                &path.join("Contents").join("Resources"),
+            );
+        }
+    }
+
+    push_installer_resources(
+        &mut found,
+        &mut seen,
+        resources,
+        &resources.join("Installer"),
+    );
+    found
+}
+
+fn push_installer_resources(
+    found: &mut Vec<PathBuf>,
+    seen: &mut HashSet<String>,
+    primary: &Path,
+    candidate: &Path,
+) {
+    if !candidate.join("ssl").join("cacert.pem").is_file() {
+        return;
+    }
+    let key = candidate
+        .canonicalize()
+        .unwrap_or_else(|_| candidate.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase();
+    let primary_key = primary
+        .canonicalize()
+        .unwrap_or_else(|_| primary.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase();
+    if key != primary_key && seen.insert(key) {
+        found.push(candidate.to_path_buf());
+    }
+}
+
 /// True when `path` holds a Roblox install's resources (`ssl/cacert.pem` or
 /// `content/`), the check Python uses before trusting a candidate.
 #[must_use]
@@ -448,6 +523,23 @@ mod tests {
         let empty = dir.path().join("ModBackup").join("version-empty");
         fs::create_dir_all(&empty).expect("empty");
         assert!(!is_roblox_resources_dir(&empty));
+    }
+
+    #[test]
+    fn installer_bundle_resources_are_discovered() {
+        let dir = tempfile::tempdir().expect("temp");
+        let resources = install(dir.path(), "Roblox.app", ROBLOX_PROCESS);
+        let installer = resources
+            .parent()
+            .expect("contents")
+            .join("MacOS")
+            .join("RobloxPlayerInstaller.app")
+            .join("Contents")
+            .join("Resources");
+        fs::create_dir_all(installer.join("ssl")).expect("installer ssl");
+        fs::write(installer.join("ssl").join("cacert.pem"), "bundle").expect("cacert");
+
+        assert_eq!(installer_resource_dirs(&resources), vec![installer]);
     }
 
     #[test]

@@ -11,6 +11,7 @@ description = "macOS integration: Roblox paths, helper daemon, launches and auto
 fleasion-core.workspace = true
 # Shared env-proxy constants (hosts, variable names, loopback port).
 fleasion-proxy.workspace = true
+serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
 x509-parser = { version = "0.16", default-features = false }

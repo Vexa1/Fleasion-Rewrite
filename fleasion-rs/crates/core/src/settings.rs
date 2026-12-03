@@ -482,14 +482,18 @@ impl Settings {
         self.set_and_save("audio_volume", json!(value.clamp(0, 100)))
     }
 
-    /// Whether Roblox traffic is proxied through the hosts file or env variables.
+    /// How Roblox traffic reaches the local proxy.
+    ///
+    /// The Rust dashboard supports the no-sudo Env Proxy and System Proxy
+    /// modes. Python's legacy `hosts` mode needs the privileged helper and is
+    /// migrated to `env`, which is also the default.
     #[must_use]
     pub fn proxy_mode(&self) -> &'static str {
         match str_value(self.get("proxy_mode"), "env")
             .to_lowercase()
             .as_str()
         {
-            "hosts" => "hosts",
+            "system_proxy" => "system_proxy",
             _ => "env",
         }
     }
@@ -497,7 +501,7 @@ impl Settings {
     /// Persist the proxy mode.
     pub fn set_proxy_mode(&mut self, value: &str) -> Result<(), SettingsSaveError> {
         let normalised = match value.to_lowercase().as_str() {
-            "hosts" => "hosts",
+            "system_proxy" => "system_proxy",
             _ => "env",
         };
         self.set_and_save("proxy_mode", json!(normalised))
@@ -1393,11 +1397,11 @@ mod tests {
         let dir = TempDir::new("merge");
         let path = sample(
             dir.path().join("settings.json"),
-            r#"{"proxy_mode":"hosts","custom_key":42,"language":"fr"}"#,
+            r#"{"proxy_mode":"system_proxy","custom_key":42,"language":"fr"}"#,
         );
 
         let loaded = Settings::open(path).expect("load").settings;
-        assert_eq!(loaded.proxy_mode(), "hosts");
+        assert_eq!(loaded.proxy_mode(), "system_proxy");
         assert_eq!(loaded.language(), "fr");
         assert_eq!(loaded.get("custom_key"), Some(&json!(42)));
         assert!(loaded.run_on_boot(), "missing keys come from defaults");
@@ -1471,6 +1475,17 @@ mod tests {
             .set_upstream_transport_mode("SOCKS5")
             .expect("transport");
         assert_eq!(settings.upstream_transport_mode(), "socks5");
+    }
+
+    #[test]
+    fn legacy_hosts_mode_migrates_to_env() {
+        let dir = TempDir::new("hosts");
+        let path = sample(
+            dir.path().join("settings.json"),
+            r#"{"proxy_mode":"hosts"}"#,
+        );
+        let loaded = Settings::open(path).expect("load").settings;
+        assert_eq!(loaded.proxy_mode(), "env");
     }
 
     #[test]

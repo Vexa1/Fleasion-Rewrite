@@ -33,6 +33,8 @@ enum Command {
     Run(Options),
     Help,
     Version,
+    /// Internal crash watchdog for System Proxy mode; not shown in `--help`.
+    SystemProxyWatchdog(PathBuf),
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
@@ -42,6 +44,17 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--no-dashboard" => options.start_hidden = true,
+            other if other.starts_with("--fleasion-system-proxy-watchdog=") => {
+                let value = other
+                    .trim_start_matches("--fleasion-system-proxy-watchdog=")
+                    .trim();
+                if value.is_empty() {
+                    return Err(
+                        "--fleasion-system-proxy-watchdog= requires a journal path".to_owned()
+                    );
+                }
+                return Ok(Command::SystemProxyWatchdog(PathBuf::from(value)));
+            }
             other => {
                 if let Some(value) = other.strip_prefix("--fleasion-user-localappdata=") {
                     let value = value.trim().trim_matches('"');
@@ -71,6 +84,19 @@ fn main() -> ExitCode {
         Ok(Command::Version) => {
             println!("{APP_NAME} {APP_VERSION}");
             return ExitCode::SUCCESS;
+        }
+        Ok(Command::SystemProxyWatchdog(journal)) => {
+            #[cfg(target_os = "macos")]
+            {
+                fleasion_platform_macos::watch_system_proxy(journal);
+                return ExitCode::SUCCESS;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = journal;
+                eprintln!("fleasion: the system proxy watchdog is macOS-only");
+                return ExitCode::FAILURE;
+            }
         }
         Ok(Command::Run(options)) => options,
         Err(error) => {
@@ -138,6 +164,19 @@ mod tests {
     fn unknown_or_empty_options_are_errors() {
         assert!(parse_args(&args(&["--wat"])).is_err());
         assert!(parse_args(&args(&["--fleasion-user-localappdata="])).is_err());
+        assert!(parse_args(&args(&["--fleasion-system-proxy-watchdog="])).is_err());
+    }
+
+    #[test]
+    fn system_proxy_watchdog_is_an_internal_command() {
+        assert_eq!(
+            parse_args(&args(&[
+                "--fleasion-system-proxy-watchdog=/tmp/fleasion/system_proxy_restore-123.json"
+            ])),
+            Ok(Command::SystemProxyWatchdog(PathBuf::from(
+                "/tmp/fleasion/system_proxy_restore-123.json"
+            )))
+        );
     }
 
     #[test]

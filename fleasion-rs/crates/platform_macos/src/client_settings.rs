@@ -1,14 +1,17 @@
 //! `ClientSettings/ClientAppSettings.json`: the FastFlags Roblox reads at
 //! startup.
 //!
-//! Roblox otherwise verifies TLS against its own embedded CA list, so a patched
-//! `ssl/cacert.pem` is ignored and the client fails with
-//! `HttpError: TlsVerificationFail` while downloading critical settings. The
-//! Python build ships the same override: `DFFlagHttpUseEmbeddedCaCerts=False`
-//! plus `DFIntSecondsBetweenDynamicVariableReloading=0`, written into every
-//! install's startup settings (see the FastFlags section of `README.md` and
-//! `DYNAMIC_VARIABLE_RELOAD_INTERVAL_FLAG` in
-//! `src/fleasion/proxy/addons/custom_fflags.py`).
+//! `DFIntSecondsBetweenDynamicVariableReloading=0` mirrors Python's
+//! `DYNAMIC_VARIABLE_RELOAD_INTERVAL_FLAG`, which is added to every ClientSettings
+//! response and startup file.
+//!
+//! `DFFlagHttpUseEmbeddedCaCerts=False` is a deliberate Rust-only difference:
+//! Python preserves the upstream value because it patches `ssl/cacert.pem`
+//! *and* trusts the CA in the login keychain. This port keeps writing `False`
+//! (as `README.md` documents) because the proxy CA is now trusted in that
+//! keychain too (`platform_macos::keychain`), so the system store Roblox then
+//! uses contains our root; without that trust the client fails with
+//! `HttpError: TlsVerificationFail` while downloading critical settings.
 //!
 //! The file is merged, never replaced: flags the user or a launcher already set
 //! stay exactly as they were. Python also merges into the AppleBlox
@@ -87,6 +90,10 @@ pub struct FlagChange {
     pub changed: bool,
     /// Whether Fleasion created the file.
     pub created: bool,
+    /// Value re-read from disk after the write.
+    pub value: Option<String>,
+    /// Whether the re-read value is exactly `False`.
+    pub verified: bool,
 }
 
 /// Startup settings files for one install.
@@ -151,11 +158,7 @@ pub fn force_ca_flags(
         }
         let after = Value::Object(object.clone());
         if existing_exists && before == after {
-            changes.push(FlagChange {
-                path,
-                changed: false,
-                created: false,
-            });
+            changes.push(flag_change(path, false, false));
             continue;
         }
 
@@ -180,13 +183,43 @@ pub fn force_ca_flags(
             path: path.clone(),
             source: error,
         })?;
-        changes.push(FlagChange {
-            path,
-            changed: true,
-            created: !existing_exists,
-        });
+        changes.push(flag_change(path, true, !existing_exists));
     }
     Ok(changes)
+}
+
+fn flag_change(path: PathBuf, changed: bool, created: bool) -> FlagChange {
+    let value = flag_value(&path, EMBEDDED_CA_FLAG);
+    let verified = value
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("False"));
+    FlagChange {
+        path,
+        changed,
+        created,
+        value,
+        verified,
+    }
+}
+
+/// Read one startup flag as a string from `path`.
+#[must_use]
+pub fn flag_value(path: &Path, name: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let value = serde_json::from_str::<Value>(&text).ok()?;
+    value
+        .as_object()?
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Whether `path` currently carries one flag with the expected value.
+#[must_use]
+pub fn has_flag(path: &Path, name: &str, expected: &str) -> bool {
+    flag_value(path, name)
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case(expected))
 }
 
 /// Restore startup settings from their backups, deleting files Fleasion created.
@@ -231,6 +264,12 @@ pub fn has_forced_flags(path: &Path) -> bool {
     })
 }
 
+/// Whether `path` carries the certificate flag with the exact value.
+#[must_use]
+pub fn has_ca_flag(path: &Path) -> bool {
+    has_flag(path, EMBEDDED_CA_FLAG, "False")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +291,8 @@ mod tests {
 
         let path = &changes[0].path;
         assert!(has_forced_flags(path));
+        assert!(changes[0].verified);
+        assert_eq!(changes[0].value.as_deref(), Some("False"));
         let value: Value =
             serde_json::from_str(&fs::read_to_string(path).expect("read")).expect("json");
         assert_eq!(value[EMBEDDED_CA_FLAG], Value::String("False".to_owned()));
@@ -285,6 +326,7 @@ mod tests {
 
         let second = force_ca_flags(&resources, &backups).expect("force again");
         assert!(!second[0].changed, "an already patched file is left alone");
+        assert!(second[0].verified);
     }
 
     #[test]

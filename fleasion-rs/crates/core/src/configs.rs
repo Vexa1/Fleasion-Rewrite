@@ -1002,12 +1002,12 @@ mod tests {
         let (dir, mut manager) = manager("persist");
         manager
             .settings_mut()
-            .set_proxy_mode("hosts")
+            .set_proxy_mode("system_proxy")
             .expect("save");
         manager.save().expect("save");
 
         let reloaded = ConfigManager::open_in(dir.path().to_path_buf()).expect("reopen");
-        assert_eq!(reloaded.settings().proxy_mode(), "hosts");
+        assert_eq!(reloaded.settings().proxy_mode(), "system_proxy");
         assert!(dir.path().join("settings.json").exists());
     }
 }
