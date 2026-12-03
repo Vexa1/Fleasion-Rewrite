@@ -7,12 +7,14 @@
 //!
 //! This module reproduces that check end to end: re-apply the patch, read the
 //! CA back out of every bundle Roblox will load, compare fingerprints with the
-//! proxy's CA, then complete a real TLS handshake with the local proxy for
-//! `clientsettings.roblox.com` trusting nothing but the certificate that was
-//! read back.
+//! proxy's CA, then reach `clientsettings.roblox.com` the way Roblox does — a
+//! `CONNECT` tunnel through the local HTTP proxy followed by TLS over that same
+//! socket, trusting nothing but the certificate that was read back.
 
 use std::fs;
 use std::net::SocketAddr;
+
+use fleasion_core::flog;
 
 use crate::cert_bundle;
 use crate::patcher::RobloxPatcher;
@@ -65,6 +67,40 @@ impl CaSelfTest {
 /// repaired before the handshake is checked, as Python's startup does.
 #[must_use]
 pub fn run_ca_self_test(patcher: &RobloxPatcher, proxy_addr: SocketAddr, host: &str) -> CaSelfTest {
+    let report = run_ca_self_test_inner(patcher, proxy_addr, host);
+    log_report(&report);
+    report
+}
+
+/// Put every self-test step into the support log.
+fn log_report(report: &CaSelfTest) {
+    flog!(
+        info,
+        Cert,
+        "Self-test: {} bundle(s) matched, {} mismatched, proxy CA {}",
+        report.matched,
+        report.mismatched,
+        report.ca_fingerprint.as_deref().unwrap_or("unreadable")
+    );
+    for line in &report.lines {
+        flog!(info, Cert, "self-test: {line}");
+    }
+    match (&report.error, &report.leaf_fingerprint) {
+        (Some(error), _) => flog!(warn, Cert, "Self-test failed: {error}"),
+        (None, leaf) => flog!(
+            info,
+            Cert,
+            "Self-test passed (leaf SHA-256 {})",
+            leaf.as_deref().unwrap_or("unknown")
+        ),
+    }
+}
+
+fn run_ca_self_test_inner(
+    patcher: &RobloxPatcher,
+    proxy_addr: SocketAddr,
+    host: &str,
+) -> CaSelfTest {
     let mut lines = Vec::new();
     let ca_fingerprint = patcher.ca_fingerprint();
     let outcome = patcher.apply();
@@ -138,12 +174,10 @@ pub fn run_ca_self_test(patcher: &RobloxPatcher, proxy_addr: SocketAddr, host: &
         };
     }
 
-    match fleasion_proxy::probe_tls(proxy_addr, host, &trusted) {
+    match fleasion_proxy::probe_via_proxy(proxy_addr, host, &trusted) {
         Ok(report) => {
-            lines.push(format!(
-                "TLS self-test for {host} via {proxy_addr} passed ({}, leaf SHA-256 {})",
-                report.protocol, report.leaf_fingerprint
-            ));
+            lines.extend(report.lines());
+            lines.push(format!("self-test for {host} passed: {}", report.summary()));
             CaSelfTest {
                 lines,
                 matched,
@@ -156,7 +190,7 @@ pub fn run_ca_self_test(patcher: &RobloxPatcher, proxy_addr: SocketAddr, host: &
         Err(error) => {
             let reason = error.to_string();
             lines.push(format!(
-                "TLS self-test for {host} via {proxy_addr} failed: {reason}"
+                "self-test for {host} via {proxy_addr} failed: {reason}"
             ));
             CaSelfTest {
                 lines,

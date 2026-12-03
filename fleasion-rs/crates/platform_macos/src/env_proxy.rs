@@ -19,9 +19,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use fleasion_core::flog;
 use fleasion_proxy::{ENV_PROXY_NO_PROXY, ENV_PROXY_PORT};
 
-use crate::discovery;
+use crate::direct_launch::redact_launch_argument;
+use crate::roblox_status;
+use crate::{commands, discovery};
 
 /// Loopback host the env proxy listens on.
 pub const ENV_PROXY_HOST: &str = "127.0.0.1";
@@ -263,17 +266,44 @@ impl EnvProxyBackend for SystemBackend {
 
     fn open_player_with_env(&self, app: &Path, proxy_url: &str, target: Option<&str>) -> bool {
         let arguments = open_arguments(app, proxy_url, target);
+        flog!(
+            info,
+            Launch,
+            "Launching Roblox through LaunchServices: {}",
+            commands::format_command_line("/usr/bin/open", &arguments[1..])
+        );
+        for (name, value) in proxy_environment(proxy_url) {
+            flog!(info, Launch, "Proxy environment {name}={value}");
+        }
+        if let Some(target) = target {
+            flog!(
+                info,
+                Launch,
+                "Launch argument: {}",
+                redact_launch_argument(target)
+            );
+        }
+
         let mut last_error = String::new();
         let mut launched = false;
         for attempt in 0..LAUNCH_ATTEMPTS {
-            let result = Command::new("/usr/bin/open")
+            let number = attempt + 1;
+            flog!(info, Launch, "open attempt {number}/{LAUNCH_ATTEMPTS}");
+            let mut command = Command::new("/usr/bin/open");
+            command
                 .args(&arguments[1..])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output();
+                .stderr(Stdio::piped());
+            let result = commands::output(&mut command);
             match result {
                 Ok(output) if output.status.success() => {
+                    flog!(
+                        info,
+                        Launch,
+                        "open attempt {number} succeeded ({})",
+                        commands::describe_status(&output.status)
+                    );
                     launched = true;
                     break;
                 }
@@ -286,26 +316,54 @@ impl EnvProxyBackend for SystemBackend {
                     if env_flag_unsupported(&text) {
                         // This `open` predates `--env`. Fall back to the
                         // per-user launchd environment instead of failing.
+                        flog!(
+                            warn,
+                            Launch,
+                            "open does not support --env on this macOS; falling back to launchctl setenv"
+                        );
                         launched = open_with_launchctl_env(app, proxy_url, target);
                         break;
                     }
                     last_error = text.trim().to_owned();
+                    flog!(
+                        warn,
+                        Launch,
+                        "open attempt {number} failed: {}",
+                        commands::truncate_output(&text)
+                    );
                 }
                 Err(error) => {
                     last_error = error.to_string();
+                    flog!(
+                        warn,
+                        Launch,
+                        "open attempt {number} could not start: {error}"
+                    );
                 }
             }
             if !last_error.contains(LAUNCHSERVICES_BUSY_FRAGMENT) || attempt + 1 == LAUNCH_ATTEMPTS
             {
+                flog!(warn, Launch, "Not retrying the launch: {last_error}");
                 break;
             }
+            flog!(
+                info,
+                Launch,
+                "LaunchServices is busy (-600); retrying in 500 ms"
+            );
             std::thread::sleep(Duration::from_millis(500));
         }
         if !launched {
-            let _ = last_error;
+            flog!(
+                error,
+                Launch,
+                "Roblox launch failed after {LAUNCH_ATTEMPTS} attempt(s): {last_error}"
+            );
             return false;
         }
-        self.wait_for_player_start(Duration::from_secs(15))
+        let started = self.wait_for_player_start(Duration::from_secs(15));
+        log_launch_environment(proxy_url, started);
+        started
     }
 
     fn wait_for_player_start(&self, timeout: Duration) -> bool {
@@ -338,34 +396,91 @@ pub fn env_flag_unsupported(error: &str) -> bool {
 /// returns, so only the Player started in that window sees them.
 fn open_with_launchctl_env(app: &Path, proxy_url: &str, target: Option<&str>) -> bool {
     let environment = proxy_environment(proxy_url);
+    flog!(
+        info,
+        Launch,
+        "Fallback launch: launchctl setenv for {} variable(s), then open",
+        environment.len()
+    );
     for (name, value) in &environment {
-        let _ = Command::new("/bin/launchctl")
+        let mut command = Command::new("/bin/launchctl");
+        command
             .args(["setenv", name, value])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        let _ = commands::status(&mut command);
     }
     let mut command = Command::new("/usr/bin/open");
     command.arg("-a").arg(app);
     if let Some(target) = target {
         command.arg(target);
     }
-    let launched = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
+        .stderr(Stdio::null());
+    let launched = commands::status(&mut command).is_ok_and(|status| status.success());
+    flog!(
+        info,
+        Launch,
+        "launchctl fallback launch succeeded: {launched}"
+    );
     for (name, _) in &environment {
-        let _ = Command::new("/bin/launchctl")
+        let mut command = Command::new("/bin/launchctl");
+        command
             .args(["unsetenv", name])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        let _ = commands::status(&mut command);
     }
     launched
+}
+
+/// Log the Player PIDs and whether each one really carries the proxy variables.
+fn log_launch_environment(proxy_url: &str, started: bool) {
+    let pids = discovery::process_ids(crate::ROBLOX_PROCESS);
+    if !started {
+        flog!(
+            error,
+            Launch,
+            "No Roblox Player process appeared within 15 s (PIDs seen: {pids:?})"
+        );
+        return;
+    }
+    if pids.is_empty() {
+        flog!(
+            warn,
+            Launch,
+            "The launch reported success but no Roblox Player PID was found"
+        );
+        return;
+    }
+    let Some((_, port)) = proxy_socket(proxy_url) else {
+        flog!(warn, Launch, "Could not parse the proxy URL {proxy_url}");
+        return;
+    };
+    flog!(info, Launch, "Roblox Player PID(s): {pids:?}");
+    for pid in pids {
+        match roblox_status::process_has_proxy(pid, port) {
+            Some(true) => flog!(
+                info,
+                Launch,
+                "PID {pid} has the proxy environment for port {port}"
+            ),
+            Some(false) => flog!(
+                warn,
+                Launch,
+                "PID {pid} is MISSING the proxy environment for port {port}"
+            ),
+            None => flog!(
+                warn,
+                Launch,
+                "PID {pid}: ps could not read the launch environment"
+            ),
+        }
+    }
 }
 
 /// Ask a macOS app bundle to quit through AppleScript, like
@@ -374,20 +489,20 @@ fn quit_app_bundle(app: &Path) {
     let Some(name) = app.file_stem().and_then(|stem| stem.to_str()) else {
         return;
     };
-    let _ = Command::new("osascript")
+    let mut command = Command::new("osascript");
+    command
         .args(["-e", &format!("tell application \"{name}\" to quit")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    let _ = commands::status(&mut command);
 }
 
 /// `ps` identity that changes when macOS recycles a numeric PID.
 fn process_identity(pid: u32) -> Option<String> {
-    let output = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "lstart=", "-o", "comm="])
-        .output()
-        .ok()?;
+    let mut command = Command::new("ps");
+    command.args(["-p", &pid.to_string(), "-o", "lstart=", "-o", "comm="]);
+    let output = commands::poll(&mut command).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -427,13 +542,14 @@ fn player_executable(app: &Path) -> PathBuf {
 }
 
 fn signal(pid: u32, signal: &str) {
-    let _ = Command::new("kill")
+    let mut command = Command::new("kill");
+    command
         .arg(signal)
         .arg(pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    let _ = commands::status(&mut command);
 }
 
 fn wait_for_pids_exit(pids: &[u32], timeout: Duration) -> Vec<u32> {
@@ -441,11 +557,9 @@ fn wait_for_pids_exit(pids: &[u32], timeout: Duration) -> Vec<u32> {
     let mut remaining: Vec<u32> = pids.to_vec();
     while !remaining.is_empty() && Instant::now() < deadline {
         remaining.retain(|pid| {
-            Command::new("kill")
-                .arg("-0")
-                .arg(pid.to_string())
-                .status()
-                .is_err()
+            let mut command = Command::new("kill");
+            command.arg("-0").arg(pid.to_string());
+            commands::poll(&mut command).is_err()
         });
         if !remaining.is_empty() {
             std::thread::sleep(Duration::from_millis(50));
@@ -457,13 +571,13 @@ fn wait_for_pids_exit(pids: &[u32], timeout: Duration) -> Vec<u32> {
 /// Open the Player bundle with the proxy environment, detached, once.
 pub fn open_player(app: &Path, proxy_url: &str, target: Option<&str>) -> io::Result<()> {
     let arguments = open_arguments(app, proxy_url, target);
-    Command::new(&arguments[0])
+    let mut command = Command::new(&arguments[0]);
+    command
         .args(&arguments[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
+        .stderr(Stdio::null());
+    commands::spawn(command).map(|_| ())
 }
 
 #[cfg(test)]

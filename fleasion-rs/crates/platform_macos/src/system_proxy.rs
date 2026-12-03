@@ -457,11 +457,9 @@ impl NetworksetupRunner {
 
 impl CommandRunner for NetworksetupRunner {
     fn output(&self, arguments: &[String]) -> Result<String, SystemProxyError> {
-        let output = Command::new(&self.program)
-            .args(arguments)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(SystemProxyError::Io)?;
+        let mut command = Command::new(&self.program);
+        command.args(arguments).stdin(Stdio::null());
+        let output = crate::commands::output(&mut command).map_err(SystemProxyError::Io)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             return Err(SystemProxyError::Command {

@@ -14,6 +14,8 @@ pub mod backup;
 pub mod cache_clean;
 pub mod cert_bundle;
 pub mod client_settings;
+pub mod commands;
+pub mod diagnostics;
 pub mod direct_launch;
 pub mod discovery;
 pub mod env_lifecycle;
@@ -40,6 +42,7 @@ pub use backup::BackupStore;
 pub use cache_clean::delete_cache;
 pub use cert_bundle::{BundleHealth, BundleState, CaPatch};
 pub use client_settings::{forced_flags, EMBEDDED_CA_FLAG};
+pub use diagnostics::{app_version_from_plist, ca_audit, certificate_facts, system_report};
 pub use direct_launch::{
     redact_launch_argument, terminate_roblox_processes, LaunchError, ProcessCleanup,
     RobloxLaunchReport, RobloxLaunchRequest, RobloxProcess, ROBLOX_PLAYER_BINARY,

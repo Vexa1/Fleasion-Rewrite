@@ -7,6 +7,7 @@
 
 use std::process::Command;
 
+use crate::commands;
 use crate::discovery;
 use crate::ROBLOX_PROCESS;
 
@@ -60,14 +61,22 @@ pub fn inspect_roblox_proxy(expected_port: u16) -> RobloxProxyStatus {
 
 /// Read one process's launch environment with `ps -Eww`.
 fn process_environment(pid: u32) -> Option<String> {
-    let output = Command::new("ps")
-        .args(["-Eww", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
+    let mut command = Command::new("ps");
+    command.args(["-Eww", "-p", &pid.to_string()]);
+    let output = commands::output(&mut command).ok()?;
     if !output.status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whether one running process carries the proxy variables for `expected_port`.
+///
+/// `None` means the environment could not be read, which is different from it
+/// being present but wrong.
+#[must_use]
+pub fn process_has_proxy(pid: u32, expected_port: u16) -> Option<bool> {
+    process_environment(pid).map(|environment| parse_proxy_environment(&environment, expected_port))
 }
 
 /// Whether `ps -Eww` output contains a Fleasion proxy variable for `port`.
@@ -122,6 +131,13 @@ mod tests {
             "SOMETHING_ELSE=http://127.0.0.1:58443",
             58443
         ));
+    }
+
+    #[test]
+    fn proxy_detection_reads_the_expected_port_only() {
+        let text = "RobloxPlayer HTTPS_PROXY=http://127.0.0.1:58443";
+        assert!(parse_proxy_environment(text, 58443));
+        assert!(!parse_proxy_environment(text, 58444));
     }
 
     #[test]

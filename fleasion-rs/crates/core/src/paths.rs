@@ -39,6 +39,15 @@ pub fn log_file() -> PathBuf {
     logs_dir().join("fleasion.log")
 }
 
+/// Per-session dashboard logs (`~/Library/Application Support/Fleasion/logs`).
+///
+/// These are the files the Logs view copies and saves to, one
+/// `fleasion-<timestamp>.log` per session, newest five kept.
+#[must_use]
+pub fn session_logs_dir() -> PathBuf {
+    application_support_dir().join("Fleasion").join("logs")
+}
+
 /// Generated CA certificate and key.
 #[must_use]
 pub fn proxy_ca_dir() -> PathBuf {
@@ -206,5 +215,15 @@ mod tests {
         assert_eq!(settings_file(), config_dir().join("settings.json"));
         assert_eq!(configs_dir(), config_dir().join("configs"));
         assert_eq!(config_file("Default"), configs_dir().join("Default.json"));
+    }
+
+    #[test]
+    fn session_logs_live_under_the_literal_fleasion_folder() {
+        assert_eq!(
+            super::session_logs_dir(),
+            crate::application_support_dir()
+                .join("Fleasion")
+                .join("logs")
+        );
     }
 }

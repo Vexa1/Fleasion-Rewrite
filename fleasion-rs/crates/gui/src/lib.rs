@@ -9,17 +9,21 @@ use fleasion_core::{APP_NAME, APP_VERSION};
 
 pub mod app;
 pub mod audio;
+pub mod clipboard;
 pub mod events;
 pub mod gate;
 pub mod hotkeys;
 pub mod integration;
+pub mod logs;
 pub mod proxy_worker;
 pub mod replacer;
 pub mod scraper;
 pub mod tray;
 pub mod viewer3d;
 
-pub use app::{run, run_with_options, FleasionApp, LogEntry, LogLevel, ProxyFailure, ProxyStatus};
+pub use app::{
+    run, run_with_options, Component, FleasionApp, LogEntry, LogLevel, ProxyFailure, ProxyStatus,
+};
 pub use audio::audio_supported;
 pub use events::AppEvent;
 pub use gate::{ProxyGate, DISABLED_MESSAGE, DISMISS_LABEL};

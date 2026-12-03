@@ -16,6 +16,7 @@ pub mod addons;
 pub mod auto_replace;
 pub mod body_codec;
 pub mod ca;
+pub mod diag;
 pub mod error;
 pub mod original;
 pub mod selftest;
@@ -28,7 +29,7 @@ pub use auto_replace::AutoReplaceRule;
 pub use body_codec::Encoding;
 pub use error::ProxyError;
 pub use original::fetch_original_avatar_url;
-pub use selftest::{probe_tls, ProbeError, ProbeReport};
+pub use selftest::{probe_via_proxy, ProbeError, ProbeReport};
 pub use server::{
     default_bind_addr, start, ProxyConfig, ProxyLogEvent, ProxyObserver, ResponseContext,
     ResponseInterceptor, RunningProxy, UpstreamOverride,

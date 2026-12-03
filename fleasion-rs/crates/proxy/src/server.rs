@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{header, HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
@@ -39,6 +39,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::body_codec::Encoding;
 use crate::ca::CertificateAuthority;
+use crate::diag;
 use crate::error::ProxyError;
 use crate::{tls, ENV_PROXY_PORT, INTERCEPTED_HOSTS};
 
@@ -276,6 +277,7 @@ impl RunningProxy {
 
     /// Stop accepting, close the listener and wait for in-flight connections.
     pub async fn shutdown(mut self) -> Result<(), ProxyError> {
+        fleasion_core::flog!(info, Proxy, "Listener on {} stopping", self.local_addr);
         let _ = self.shutdown.send(true);
         let Some(accept) = self.accept.take() else {
             return Ok(());
@@ -305,6 +307,20 @@ pub async fn start(
     let client_config = tls::client_config()?;
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    fleasion_core::flog!(
+        info,
+        Proxy,
+        "Listener started on {local_addr}; {} intercepted host(s) ({}); CONNECT only; ALPN http/1.1; TLS 1.2/1.3; upstream roots Mozilla; connect timeout {} ms; TLS handshake timeout {} ms",
+        config.intercepted_hosts.len(),
+        config
+            .intercepted_hosts
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", "),
+        config.connect_timeout.as_millis(),
+        config.tls_handshake_timeout.as_millis()
+    );
     let (shutdown, mut shutdown_rx) = watch::channel(false);
     let grace = config.shutdown_grace;
     let tasks: Arc<Mutex<JoinSet<()>>> = Arc::new(Mutex::new(JoinSet::new()));
@@ -331,7 +347,14 @@ pub async fn start(
                                 .spawn_task(async move { child.serve(stream).await })
                                 .await;
                         }
-                        Err(error) => return Err(ProxyError::Io(error)),
+                        Err(error) => {
+                            fleasion_core::flog!(
+                                error,
+                                Proxy,
+                                "Accept failed on {local_addr}: {error}"
+                            );
+                            return Err(ProxyError::Io(error));
+                        }
                     }
                 }
             }
@@ -380,27 +403,51 @@ impl Context {
 
     async fn serve(self, stream: TcpStream) {
         let _ = stream.set_nodelay(true);
+        let peer = stream
+            .peer_addr()
+            .map_or_else(|_| "unknown peer".to_owned(), |addr| addr.to_string());
+        let peer_for_log = peer.clone();
+        fleasion_core::flog!(debug, Proxy, "Accepted TCP connection from {peer}");
         let service = service_fn(move |request| {
             let context = self.clone();
-            async move { Ok::<_, Infallible>(context.handle(request).await) }
+            let peer = peer.clone();
+            async move { Ok::<_, Infallible>(context.handle(request, peer).await) }
         });
         // `with_upgrades` hands the raw socket to `hyper::upgrade::on` after
         // the CONNECT response has been written.
         let connection = http1::Builder::new()
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades();
-        let _ = connection.await;
+        if let Err(error) = connection.await {
+            fleasion_core::flog!(
+                debug,
+                Proxy,
+                "Connection from {peer_for_log} ended: {error}"
+            );
+        }
     }
 
-    async fn handle(&self, mut request: Request<Incoming>) -> Response<Full<Bytes>> {
+    async fn handle(&self, mut request: Request<Incoming>, peer: String) -> Response<Full<Bytes>> {
         if request.method() != Method::CONNECT {
             // Python's explicit proxy only ever serves CONNECT.
+            fleasion_core::flog!(
+                warn,
+                Proxy,
+                "Rejected {} from {peer}: not a CONNECT request, answering 403",
+                request.method()
+            );
             self.notify(ProxyLogEvent::Rejected {
                 reason: format!("{} is not a CONNECT request", request.method()),
             });
             return plain(StatusCode::FORBIDDEN, Some("Connection: close"));
         }
         let Some(target) = parse_target(request.uri()) else {
+            fleasion_core::flog!(
+                warn,
+                Proxy,
+                "Rejected a malformed CONNECT target from {peer}: {}, answering 400",
+                request.uri()
+            );
             self.notify(ProxyLogEvent::Rejected {
                 reason: format!("malformed CONNECT target {}", request.uri()),
             });
@@ -408,6 +455,18 @@ impl Context {
         };
         let on_upgrade = upgrade::on(&mut request);
         let intercepted = self.should_intercept(&target.host, target.port);
+        fleasion_core::flog!(
+            info,
+            Proxy,
+            "{peer} CONNECT {}:{} -> {}",
+            target.host,
+            target.port,
+            if intercepted {
+                "intercepted"
+            } else {
+                "passed through"
+            }
+        );
         self.notify(ProxyLogEvent::Connect {
             host: target.host.clone(),
             port: target.port,
@@ -419,9 +478,10 @@ impl Context {
                 self.notify(ProxyLogEvent::AssetTraffic);
             }
             let context = self.clone();
+            let peer_for_task = peer.clone();
             self.spawn_task(async move {
                 context
-                    .serve_intercepted(on_upgrade, target.host, target.port)
+                    .serve_intercepted(on_upgrade, target.host, target.port, peer_for_task)
                     .await;
             })
             .await;
@@ -438,17 +498,39 @@ impl Context {
                 let _ = upstream.set_nodelay(true);
                 let context = self.clone();
                 let host = target.host.clone();
+                let port = target.port;
+                let peer_for_task = peer.clone();
                 self.spawn_task(async move {
                     let Ok(client) = on_upgrade.await else {
+                        fleasion_core::flog!(
+                            warn,
+                            Proxy,
+                            "Passthrough client for {host}:{port} went away before the tunnel opened"
+                        );
                         return;
                     };
                     let mut client = TokioIo::new(client);
                     let mut upstream = upstream;
-                    if let Err(error) = copy_bidirectional(&mut client, &mut upstream).await {
-                        context.notify(ProxyLogEvent::UpstreamError {
-                            host,
-                            reason: format!("tunnel copy failed: {error}"),
-                        });
+                    let started = Instant::now();
+                    match copy_bidirectional(&mut client, &mut upstream).await {
+                        Ok((to_upstream, to_client)) => fleasion_core::flog!(
+                            info,
+                            Proxy,
+                            "Passthrough tunnel {host}:{port} for {peer_for_task} closed after {} ms; {to_upstream} bytes client->upstream, {to_client} bytes upstream->client",
+                            diag::millis(started.elapsed())
+                        ),
+                        Err(error) => {
+                            fleasion_core::flog!(
+                                warn,
+                                Proxy,
+                                "Passthrough tunnel {host}:{port} for {peer_for_task} failed after {} ms: {error}",
+                                diag::millis(started.elapsed())
+                            );
+                            context.notify(ProxyLogEvent::UpstreamError {
+                                host,
+                                reason: format!("tunnel copy failed: {error}"),
+                            });
+                        }
                     }
                 })
                 .await;
@@ -456,6 +538,13 @@ impl Context {
             }
             Ok(Err(error)) => {
                 let reason = error.to_string();
+                fleasion_core::flog!(
+                    error,
+                    Proxy,
+                    "Passthrough connect to {}:{} for {peer} failed: {reason}",
+                    target.host,
+                    target.port
+                );
                 self.notify(ProxyLogEvent::UpstreamError {
                     host: target.host,
                     reason,
@@ -463,12 +552,17 @@ impl Context {
                 plain(StatusCode::BAD_GATEWAY, Some("Connection: close"))
             }
             Err(_) => {
+                let seconds = self.config.connect_timeout.as_secs();
+                fleasion_core::flog!(
+                    error,
+                    Proxy,
+                    "Passthrough connect to {}:{} for {peer} timed out after {seconds} second(s)",
+                    target.host,
+                    target.port
+                );
                 self.notify(ProxyLogEvent::UpstreamError {
                     host: target.host,
-                    reason: format!(
-                        "timed out connecting after {} second(s)",
-                        self.config.connect_timeout.as_secs()
-                    ),
+                    reason: format!("timed out connecting after {seconds} second(s)"),
                 });
                 plain(StatusCode::BAD_GATEWAY, Some("Connection: close"))
             }
@@ -479,8 +573,19 @@ impl Context {
         port == 443 && self.config.intercepted_hosts.contains(host)
     }
 
-    async fn serve_intercepted(&self, on_upgrade: upgrade::OnUpgrade, host: String, port: u16) {
+    async fn serve_intercepted(
+        &self,
+        on_upgrade: upgrade::OnUpgrade,
+        host: String,
+        port: u16,
+        peer: String,
+    ) {
         let Ok(client) = on_upgrade.await else {
+            fleasion_core::flog!(
+                warn,
+                Tls,
+                "Client {peer} closed before the TLS handshake for {host}:{port}"
+            );
             self.notify(ProxyLogEvent::TlsFailure {
                 host,
                 reason: "client closed the connection before the TLS handshake".to_owned(),
@@ -490,6 +595,11 @@ impl Context {
         let server_config = match tls::server_config(&self.ca, &host) {
             Ok(config) => config,
             Err(error) => {
+                fleasion_core::flog!(
+                    error,
+                    Cert,
+                    "Could not build an interception certificate for {host}: {error}"
+                );
                 self.notify(ProxyLogEvent::TlsFailure {
                     host,
                     reason: format!("could not create the interception certificate: {error}"),
@@ -498,40 +608,70 @@ impl Context {
             }
         };
         let acceptor = TlsAcceptor::from(server_config);
+        let started = Instant::now();
         let session = match timeout(
             self.config.tls_handshake_timeout,
             acceptor.accept(TokioIo::new(client)),
         )
         .await
         {
-            Ok(Ok(session)) => session,
+            Ok(Ok(session)) => {
+                let elapsed = diag::millis(started.elapsed());
+                let (_, connection) = session.get_ref();
+                let sni = connection.server_name().unwrap_or(&host).to_owned();
+                let alpn = diag::alpn_name(connection.alpn_protocol());
+                let version = diag::protocol_name(connection.protocol_version());
+                let cipher = diag::cipher_name(connection.negotiated_cipher_suite());
+                fleasion_core::flog!(
+                    info,
+                    Tls,
+                    "TLS handshake OK for {host}:{port} from {peer}; SNI {sni}; ALPN {alpn}; {version}; cipher {cipher}; {elapsed} ms"
+                );
+                session
+            }
             Ok(Err(error)) => {
-                self.notify(ProxyLogEvent::TlsFailure {
-                    host,
-                    reason: error.to_string(),
-                });
+                let reason = diag::describe_tls_failure(&error);
+                fleasion_core::flog!(
+                    error,
+                    Tls,
+                    "TLS handshake failed for {host}:{port} from {peer} after {} ms: {reason}",
+                    diag::millis(started.elapsed())
+                );
+                self.notify(ProxyLogEvent::TlsFailure { host, reason });
                 return;
             }
             Err(_) => {
+                let seconds = self.config.tls_handshake_timeout.as_secs();
+                fleasion_core::flog!(
+                    error,
+                    Tls,
+                    "TLS handshake for {host}:{port} from {peer} timed out after {seconds} second(s)"
+                );
                 self.notify(ProxyLogEvent::TlsFailure {
                     host,
-                    reason: format!(
-                        "handshake timed out after {} second(s)",
-                        self.config.tls_handshake_timeout.as_secs()
-                    ),
+                    reason: format!("handshake timed out after {seconds} second(s)"),
                 });
                 return;
             }
         };
 
+        let host_for_log = host.clone();
+        let peer_for_log = peer.clone();
         let context = self.clone();
         let service = service_fn(move |request| {
             let context = context.clone();
             let host = host.clone();
-            async move { Ok::<_, Infallible>(context.forward(&host, port, request).await) }
+            let peer = peer.clone();
+            async move { Ok::<_, Infallible>(context.forward(&host, port, request, &peer).await) }
         });
         let connection = http1::Builder::new().serve_connection(TokioIo::new(session), service);
-        let _ = connection.await;
+        if let Err(error) = connection.await {
+            fleasion_core::flog!(
+                debug,
+                Proxy,
+                "Intercepted connection {host_for_log}:{port} for {peer_for_log} ended: {error}"
+            );
+        }
     }
 
     async fn forward(
@@ -539,10 +679,20 @@ impl Context {
         host: &str,
         port: u16,
         request: Request<Incoming>,
+        peer: &str,
     ) -> Response<Full<Bytes>> {
-        match self.forward_inner(host, port, request).await {
+        let method = request.method().clone();
+        let path = diag::redacted_path(&request.uri().to_string());
+        let started = Instant::now();
+        match self.forward_inner(host, port, request, peer, started).await {
             Ok(response) => response,
             Err(error) => {
+                fleasion_core::flog!(
+                    error,
+                    Proxy,
+                    "{peer} {method} {host}{path} failed after {} ms: {error}",
+                    diag::millis(started.elapsed())
+                );
                 self.notify(ProxyLogEvent::UpstreamError {
                     host: host.to_owned(),
                     reason: error.to_string(),
@@ -557,10 +707,13 @@ impl Context {
         host: &str,
         port: u16,
         request: Request<Incoming>,
+        peer: &str,
+        started: Instant,
     ) -> Result<Response<Full<Bytes>>, ProxyError> {
         let (parts, body) = request.into_parts();
         let method = parts.method;
         let body = collect(body, self.config.max_body_bytes).await?;
+        let request_bytes = body.len();
 
         let mut headers = parts.headers.clone();
         strip_hop_by_hop(&mut headers);
@@ -593,17 +746,7 @@ impl Context {
                 if overrides.plaintext {
                     send(stream, upstream_request).await?
                 } else {
-                    let name = server_name(host)?;
-                    let session = TlsConnector::from(Arc::clone(&self.client_config))
-                        .connect(name, stream)
-                        .await
-                        .map_err(|error| {
-                            self.notify(ProxyLogEvent::TlsFailure {
-                                host: host.to_owned(),
-                                reason: error.to_string(),
-                            });
-                            ProxyError::Tls(error.to_string())
-                        })?;
+                    let session = self.upstream_tls(host, port, stream).await?;
                     send(session, upstream_request).await?
                 }
             }
@@ -615,17 +758,7 @@ impl Context {
                 .await
                 .map_err(|_| timed_out(host))??;
                 let _ = stream.set_nodelay(true);
-                let name = server_name(host)?;
-                let session = TlsConnector::from(Arc::clone(&self.client_config))
-                    .connect(name, stream)
-                    .await
-                    .map_err(|error| {
-                        self.notify(ProxyLogEvent::TlsFailure {
-                            host: host.to_owned(),
-                            reason: error.to_string(),
-                        });
-                        ProxyError::Tls(error.to_string())
-                    })?;
+                let session = self.upstream_tls(host, port, stream).await?;
                 send(session, upstream_request).await?
             }
         };
@@ -642,11 +775,58 @@ impl Context {
         }
         let body = self.rewrite_body(host, &method, &path, &headers, body);
 
+        fleasion_core::flog!(
+            info,
+            Proxy,
+            "{peer} {method} {host}{} -> {} in {} ms; request {request_bytes} bytes, response {} bytes",
+            diag::redacted_path(&path),
+            parts.status.as_u16(),
+            diag::millis(started.elapsed()),
+            body.len()
+        );
         let mut response = Response::new(Full::new(Bytes::from(body)));
         *response.status_mut() = parts.status;
         *response.version_mut() = Version::HTTP_11;
         *response.headers_mut() = headers;
         Ok(response)
+    }
+
+    /// Wrap an upstream socket in TLS, logging the upgrade and its failures.
+    async fn upstream_tls(
+        &self,
+        host: &str,
+        port: u16,
+        stream: TcpStream,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ProxyError> {
+        let name = server_name(host)?;
+        let started = Instant::now();
+        let session = TlsConnector::from(Arc::clone(&self.client_config))
+            .connect(name, stream)
+            .await
+            .map_err(|error| {
+                let reason = diag::describe_tls_failure(&error);
+                fleasion_core::flog!(
+                    error,
+                    Tls,
+                    "Upstream TLS to {host}:{port} failed after {} ms: {reason}",
+                    diag::millis(started.elapsed())
+                );
+                self.notify(ProxyLogEvent::TlsFailure {
+                    host: host.to_owned(),
+                    reason: reason.clone(),
+                });
+                ProxyError::Tls(reason)
+            })?;
+        let (_, connection) = session.get_ref();
+        fleasion_core::flog!(
+            debug,
+            Tls,
+            "Upstream TLS to {host}:{port} ready in {} ms; {}; cipher {}",
+            diag::millis(started.elapsed()),
+            diag::protocol_name(connection.protocol_version()),
+            diag::cipher_name(connection.negotiated_cipher_suite())
+        );
+        Ok(session)
     }
 
     fn rewrite_body(
@@ -673,6 +853,12 @@ impl Context {
                 // rather than being handed half-decoded to the interceptor.
                 Err(error) => {
                     if inspect_batch {
+                        fleasion_core::flog!(
+                            error,
+                            Scraper,
+                            "Asset batch {host}{} could not be decoded: {error}",
+                            diag::redacted_path(path)
+                        );
                         self.notify(ProxyLogEvent::AssetBatch {
                             host: host.to_owned(),
                             path: path.to_owned(),
@@ -689,10 +875,25 @@ impl Context {
             None => (body.clone(), None),
         };
         if inspect_batch {
+            let count = asset_count(&plain);
+            match count {
+                Some(found) => fleasion_core::flog!(
+                    info,
+                    Scraper,
+                    "Asset batch {host}{}: {found} asset(s) found",
+                    diag::redacted_path(path)
+                ),
+                None => fleasion_core::flog!(
+                    warn,
+                    Scraper,
+                    "Asset batch {host}{} could not be parsed as JSON",
+                    diag::redacted_path(path)
+                ),
+            }
             self.notify(ProxyLogEvent::AssetBatch {
                 host: host.to_owned(),
                 path: path.to_owned(),
-                count: asset_count(&plain),
+                count,
             });
         }
         let Some(interceptor) = interceptor else {

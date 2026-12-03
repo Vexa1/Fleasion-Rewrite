@@ -247,9 +247,24 @@ impl CertificateAuthority {
         fs::create_dir_all(&dir).map_err(|error| CaError::io(&dir, error))?;
 
         if let Some(ca) = Self::load_existing(&dir)? {
+            fleasion_core::flog!(
+                info,
+                Cert,
+                "Loaded CA from {} (SHA-256 {})",
+                ca.certificate_path().display(),
+                ca.fingerprint_sha256()
+            );
             return Ok(ca);
         }
-        Self::generate(&dir)
+        let ca = Self::generate(&dir)?;
+        fleasion_core::flog!(
+            info,
+            Cert,
+            "Generated a new CA at {} (SHA-256 {})",
+            ca.certificate_path().display(),
+            ca.fingerprint_sha256()
+        );
+        Ok(ca)
     }
 
     /// Load or create the CA in the application data folder
@@ -325,6 +340,12 @@ impl CertificateAuthority {
             Some(cached) => cached,
             None => self.sign_leaf(&host, &cert_path, &key_path)?,
         };
+        fleasion_core::flog!(
+            debug,
+            Cert,
+            "Leaf certificate ready for {host}: {}",
+            certificate.certificate_path().display()
+        );
         let certificate = Arc::new(certificate);
         leaves.insert(host, Arc::clone(&certificate));
         Ok(certificate)

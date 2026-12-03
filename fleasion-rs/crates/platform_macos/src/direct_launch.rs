@@ -18,9 +18,14 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use fleasion_core::flog;
+
 use crate::discovery;
-use crate::env_proxy::{default_env_proxy_url, proxy_environment, wait_for_local_proxy};
+use crate::env_proxy::{
+    default_env_proxy_url, proxy_environment, proxy_socket, wait_for_local_proxy,
+};
 use crate::links::RobloxLaunchUri;
+use crate::{commands, roblox_status};
 
 /// The Player executable used by the direct launch path.
 pub const ROBLOX_PLAYER_BINARY: &str = "/Applications/Roblox.app/Contents/MacOS/RobloxPlayer";
@@ -228,10 +233,44 @@ impl RobloxLaunchRequest {
             }
         }
 
+        flog!(
+            info,
+            Launch,
+            "Direct launch: {}",
+            commands::format_command_line(
+                &self.binary.display().to_string(),
+                &self.redacted_arguments()
+            )
+        );
+        for (name, value) in &self.environment {
+            flog!(info, Launch, "Proxy environment {name}={value}");
+        }
+        if let Some(proxy_url) = &self.proxy_url {
+            flog!(info, Launch, "Proxy URL: {proxy_url}");
+        } else {
+            flog!(
+                info,
+                Launch,
+                "System proxy mode: no proxy environment is set"
+            );
+        }
+
         let cleanup = terminate_roblox_processes();
         if !cleanup.remaining.is_empty() {
+            let names = cleanup
+                .remaining
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            flog!(
+                error,
+                Launch,
+                "Roblox processes survived SIGTERM and SIGKILL: {names}"
+            );
             return Err(LaunchError::ProcessesRemain(cleanup.remaining.clone()));
         }
+        log_cleanup(&cleanup);
 
         let mut command = Command::new(&self.binary);
         command
@@ -243,12 +282,36 @@ impl RobloxLaunchRequest {
         if let Some(directory) = self.binary.parent() {
             command.current_dir(directory);
         }
-        let child = command.spawn().map_err(LaunchError::Spawn)?;
+        let child = commands::spawn(command).map_err(LaunchError::Spawn)?;
+        let pid = child.id();
+        flog!(info, Launch, "Roblox Player started with PID {pid}");
 
-        Ok(RobloxLaunchReport {
-            pid: child.id(),
-            cleanup,
-        })
+        if let Some(port) = self
+            .proxy_url
+            .as_deref()
+            .and_then(proxy_socket)
+            .map(|(_, port)| port)
+        {
+            match roblox_status::process_has_proxy(pid, port) {
+                Some(true) => flog!(
+                    info,
+                    Launch,
+                    "PID {pid} has the proxy environment for port {port}"
+                ),
+                Some(false) => flog!(
+                    warn,
+                    Launch,
+                    "PID {pid} is MISSING the proxy environment for port {port}"
+                ),
+                None => flog!(
+                    warn,
+                    Launch,
+                    "PID {pid}: ps could not read the launch environment"
+                ),
+            }
+        }
+
+        Ok(RobloxLaunchReport { pid, cleanup })
     }
 }
 
@@ -337,24 +400,42 @@ fn wait_for_exit(processes: &[RobloxProcess], timeout: Duration) -> Vec<RobloxPr
 }
 
 fn process_is_running(pid: u32) -> bool {
-    Command::new("kill")
+    let mut command = Command::new("kill");
+    command
         .arg("-0")
         .arg(pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .stderr(Stdio::null());
+    commands::poll(&mut command).is_ok_and(|output| output.status.success())
 }
 
 fn signal(pid: u32, signal: &str) {
-    let _ = Command::new("kill")
+    let mut command = Command::new("kill");
+    command
         .arg(signal)
         .arg(pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    let _ = commands::status(&mut command);
+}
+
+/// Log what the pre-launch cleanup did.
+fn log_cleanup(cleanup: &ProcessCleanup) {
+    flog!(
+        info,
+        Launch,
+        "Cleared Roblox processes: {} asked to quit, {} forced",
+        cleanup.graceful.len(),
+        cleanup.forced.len()
+    );
+    for process in &cleanup.graceful {
+        flog!(debug, Launch, "SIGTERM sent to {process}");
+    }
+    for process in &cleanup.forced {
+        flog!(debug, Launch, "SIGKILL sent to {process}");
+    }
 }
 
 fn push_unique(target: &mut Vec<RobloxProcess>, candidates: &mut Vec<RobloxProcess>) {

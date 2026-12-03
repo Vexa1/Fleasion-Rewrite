@@ -20,6 +20,7 @@ pub mod cache;
 pub mod config_watch;
 pub mod configs;
 pub mod fflags;
+pub mod logging;
 pub mod modifications;
 pub mod paths;
 pub mod replacement;
@@ -38,6 +39,7 @@ pub use asset_types::{asset_type_id, asset_type_name, ASSET_TYPES};
 pub use cache::{CacheManager, CacheStats, NameResolver};
 pub use config_watch::{ConfigWatchEvent, ConfigWatcher, ImportFailure};
 pub use configs::{ConfigFileStatus, ConfigManager};
+pub use logging::{Component, Level, Logger, Record};
 pub use modifications::{ModificationError, ModificationManager};
 pub use replacement::{
     FilteredRoute, ReplacementFilter, ReplacementKey, ReplacementMaps, ReplacementMode,

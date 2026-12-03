@@ -126,13 +126,13 @@ pub fn open_roblox_uri(uri: &str) -> io::Result<()> {
             "not a roblox launch URI",
         ));
     }
-    Command::new("open")
+    let mut command = Command::new("open");
+    command
         .arg(uri)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
+        .stderr(Stdio::null());
+    crate::commands::spawn(command).map(|_| ())
 }
 
 /// Walk a path's ancestors for the `.app` bundle that contains it.

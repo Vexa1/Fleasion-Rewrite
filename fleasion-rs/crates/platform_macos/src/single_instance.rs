@@ -413,9 +413,9 @@ fn shlex_split(command: &str) -> Option<Vec<String>> {
 /// Other Fleasion GUI processes, excluding this process and its parent.
 #[must_use]
 pub fn other_fleasion_pids() -> Vec<u32> {
-    let output = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,command="])
-        .output();
+    let mut command = Command::new("ps");
+    command.args(["-axo", "pid=,ppid=,command="]);
+    let output = crate::commands::poll(&mut command);
     let Ok(output) = output else {
         return Vec::new();
     };

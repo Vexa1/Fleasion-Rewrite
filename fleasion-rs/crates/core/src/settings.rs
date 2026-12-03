@@ -45,6 +45,7 @@ pub fn default_settings() -> JsonObject {
     map.insert("auto_delete_cache_on_exit".into(), Value::Bool(true));
     map.insert("clear_cache_on_launch".into(), Value::Bool(true));
     map.insert("proxy_features_enabled".into(), Value::Bool(true));
+    map.insert("verbose_logging".into(), Value::Bool(true));
     map.insert("proxy_mode".into(), json!("env"));
     map.insert("linux_client".into(), json!("auto"));
     map.insert("rosemary_app_path".into(), json!(""));
@@ -982,6 +983,12 @@ macro_rules! bool_accessors {
 }
 
 bool_accessors!(
+    (
+        verbose_logging,
+        set_verbose_logging,
+        "verbose_logging",
+        true
+    ),
     (always_on_top, set_always_on_top, "always_on_top", false),
     (
         open_dashboard_on_launch,
@@ -1374,7 +1381,7 @@ mod tests {
     #[test]
     fn defaults_are_a_flat_json_object_matching_python_keys() {
         let defaults = default_settings();
-        assert_eq!(defaults.len(), 71, "same key count as DEFAULT_SETTINGS");
+        assert_eq!(defaults.len(), 72, "same key count as DEFAULT_SETTINGS");
         assert_eq!(
             defaults.get("proxy_mode").and_then(|v| v.as_str()),
             Some("env")

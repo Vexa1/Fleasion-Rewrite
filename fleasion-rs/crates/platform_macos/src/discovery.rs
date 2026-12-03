@@ -16,6 +16,7 @@ use std::process::Command;
 use fleasion_core::stores::RobloxDirStore;
 use fleasion_core::user_home;
 
+use crate::commands;
 use crate::{ROBLOX_PROCESS, ROBLOX_STUDIO_PROCESS};
 
 /// Roblox Player bundles in the usual two application folders.
@@ -404,7 +405,9 @@ pub fn is_roblox_studio_running() -> bool {
 }
 
 pub(crate) fn process_ids(name: &str) -> Vec<u32> {
-    let Ok(output) = Command::new("pgrep").arg("-x").arg(name).output() else {
+    let mut command = Command::new("pgrep");
+    command.arg("-x").arg(name);
+    let Ok(output) = commands::poll(&mut command) else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -417,10 +420,9 @@ pub(crate) fn process_ids(name: &str) -> Vec<u32> {
 }
 
 pub(crate) fn process_command(pid: u32) -> Option<PathBuf> {
-    let output = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .ok()?;
+    let mut command = Command::new("ps");
+    command.args(["-p", &pid.to_string(), "-o", "comm="]);
+    let output = commands::poll(&mut command).ok()?;
     let value = String::from_utf8_lossy(&output.stdout);
     let value = value.trim();
     (!value.is_empty()).then(|| PathBuf::from(value))

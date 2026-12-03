@@ -14,7 +14,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use fleasion_core::flog;
+
 use crate::cert_bundle::{is_fleasion_ca_block, normalize_pem_block, pem_fingerprint};
+use crate::commands;
 
 /// `/usr/bin/security`, the only tool used for keychain trust.
 const SECURITY: &str = "/usr/bin/security";
@@ -104,10 +107,11 @@ pub fn parse_find_certificate_output(output: &str) -> Vec<StoredCertificate> {
 /// Every Fleasion CA currently stored in `keychain`.
 #[must_use]
 pub fn stored_certificates(keychain: &Path) -> Vec<StoredCertificate> {
-    let output = Command::new(SECURITY)
+    let mut command = Command::new(SECURITY);
+    command
         .args(["find-certificate", "-a", "-p", "-Z", "-c", CA_COMMON_NAME])
-        .arg(keychain)
-        .output();
+        .arg(keychain);
+    let output = commands::output(&mut command);
     match output {
         Ok(output) if output.status.success() => {
             parse_find_certificate_output(&String::from_utf8_lossy(&output.stdout))
@@ -118,11 +122,11 @@ pub fn stored_certificates(keychain: &Path) -> Vec<StoredCertificate> {
 
 /// Delete one certificate by its SHA-1 hash.
 fn delete_certificate(keychain: &Path, thumbprint: &str) -> bool {
-    Command::new(SECURITY)
+    let mut command = Command::new(SECURITY);
+    command
         .args(["delete-certificate", "-Z", thumbprint])
-        .arg(keychain)
-        .status()
-        .is_ok_and(|status| status.success())
+        .arg(keychain);
+    commands::status(&mut command).is_ok_and(|status| status.success())
 }
 
 /// Ask `security` to evaluate the CA for the SSL policy.
@@ -130,12 +134,13 @@ fn delete_certificate(keychain: &Path, thumbprint: &str) -> bool {
 /// This is the check macOS itself uses when a client validates against the
 /// system store, so it catches a trust setting that was stored but ignored.
 fn verify_trust(ca_cert: &Path, keychain: &Path) -> Result<(), String> {
-    let output = Command::new(SECURITY)
+    let mut command = Command::new(SECURITY);
+    command
         .args(["verify-cert", "-c"])
         .arg(ca_cert)
         .args(["-p", "ssl", "-k"])
-        .arg(keychain)
-        .output()
+        .arg(keychain);
+    let output = commands::output(&mut command)
         .map_err(|error| format!("could not run security verify-cert: {error}"))?;
     if output.status.success() {
         return Ok(());
@@ -154,6 +159,12 @@ fn verify_trust(ca_cert: &Path, keychain: &Path) -> Result<(), String> {
 /// exact `security` error; Python aborts proxy startup in the same situation.
 #[must_use]
 pub fn install_trust(ca_cert: &Path, ca_pem: &str) -> TrustReport {
+    let report = install_trust_inner(ca_cert, ca_pem);
+    log_report("install", &report);
+    report
+}
+
+fn install_trust_inner(ca_cert: &Path, ca_pem: &str) -> TrustReport {
     let Some(keychain) = login_keychain() else {
         return TrustReport {
             trusted: false,
@@ -198,12 +209,12 @@ pub fn install_trust(ca_cert: &Path, ca_pem: &str) -> TrustReport {
         };
     }
 
-    let result = Command::new(SECURITY)
+    let mut command = Command::new(SECURITY);
+    command
         .args(["add-trusted-cert", "-r", "trustRoot", "-k"])
         .arg(&keychain)
-        .arg(ca_cert)
-        .output();
-    match result {
+        .arg(ca_cert);
+    match commands::output(&mut command) {
         Ok(output) if output.status.success() => {
             let (verified, verify_error) = match verify_trust(ca_cert, &keychain) {
                 Ok(()) => (true, None),
@@ -256,6 +267,12 @@ pub fn install_trust(ca_cert: &Path, ca_pem: &str) -> TrustReport {
 /// user-requested "Restore everything" action.
 #[must_use]
 pub fn strip_trust() -> TrustReport {
+    let report = strip_trust_inner();
+    log_report("strip", &report);
+    report
+}
+
+fn strip_trust_inner() -> TrustReport {
     let Some(keychain) = login_keychain() else {
         return TrustReport {
             trusted: false,
@@ -284,6 +301,35 @@ pub fn strip_trust() -> TrustReport {
         verified: false,
         verify_error: None,
         error: None,
+    }
+}
+
+/// Put one trust pass into the log, including every failure reason.
+fn log_report(action: &str, report: &TrustReport) {
+    flog!(
+        info,
+        Keychain,
+        "security {action}: trusted={} changed={} removed_stale={} keychain={} fingerprint={} verified={}",
+        report.trusted,
+        report.changed,
+        report.removed_stale,
+        if report.keychain.as_os_str().is_empty() {
+            "missing".to_owned()
+        } else {
+            report.keychain.display().to_string()
+        },
+        report.fingerprint.as_deref().unwrap_or("unreadable"),
+        report.verified
+    );
+    if let Some(error) = &report.error {
+        flog!(warn, Keychain, "security {action} failed: {error}");
+    }
+    if let Some(error) = &report.verify_error {
+        flog!(
+            warn,
+            Keychain,
+            "security verify-cert did not accept the CA: {error}"
+        );
     }
 }
 

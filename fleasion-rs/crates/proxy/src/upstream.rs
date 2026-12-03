@@ -285,13 +285,19 @@ pub async fn connect_http_proxy(
     let code = status_code(&header)
         .ok_or_else(|| format!("proxy CONNECT failed: {}", String::from_utf8_lossy(&header)))?;
     if code != 200 {
-        return Err(format!(
-            "proxy CONNECT failed: {}",
-            String::from_utf8_lossy(&header)
-                .lines()
-                .next()
-                .unwrap_or_default()
-        ));
+        let line = String::from_utf8_lossy(&header)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        fleasion_core::flog!(
+            warn,
+            Tls,
+            "Upstream HTTP proxy {}:{} refused CONNECT {target_host}:{target_port}: {line}",
+            proxy.host,
+            proxy.port
+        );
+        return Err(format!("proxy CONNECT failed: {line}"));
     }
     Ok(stream)
 }
@@ -560,6 +566,31 @@ impl AutoConnector {
 
     /// Connect using the auto strategy.
     pub async fn connect(
+        &self,
+        host: &str,
+        endpoints: &[UpstreamEndpoint],
+        connect_timeout: Duration,
+    ) -> UpstreamConnectResult {
+        let result = self.connect_inner(host, endpoints, connect_timeout).await;
+        match &result.error {
+            None => fleasion_core::flog!(
+                debug,
+                Tls,
+                "Upstream transport {} connected for {host} via {}",
+                result.method,
+                result.endpoint
+            ),
+            Some(error) => fleasion_core::flog!(
+                warn,
+                Tls,
+                "All upstream transports failed for {host}: {error}"
+            ),
+        }
+        result
+    }
+
+    /// The transport ladder itself, without the outcome log.
+    async fn connect_inner(
         &self,
         host: &str,
         endpoints: &[UpstreamEndpoint],

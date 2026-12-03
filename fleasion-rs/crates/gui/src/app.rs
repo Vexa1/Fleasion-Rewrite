@@ -7,13 +7,14 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, RichText};
 use fleasion_core::paths::{proxy_ca_dir, settings_file};
@@ -23,10 +24,12 @@ use fleasion_platform_macos::{ApplyOutcome, RobloxPatcher, SystemProxySession, W
 #[cfg(target_os = "macos")]
 use fleasion_proxy::ca::CertificateAuthority;
 
+use crate::clipboard;
 use crate::events::AppEvent;
 use crate::gate::ProxyGate;
 use crate::hotkeys::{self, HotkeyBinding, HotkeyController, HotkeyTarget};
 use crate::integration::{self, UpdateNotice};
+use crate::logs;
 use crate::proxy_worker::{ProxyEvent, ProxyWorker};
 use crate::replacer::ReplacerState;
 use crate::scraper::ScraperState;
@@ -132,50 +135,133 @@ pub struct ProxyFailure {
     pub detail: String,
 }
 
-/// Severity used for log colouring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogLevel {
-    /// Normal lifecycle messages.
-    Info,
-    /// Import/settings warnings.
-    Warn,
-    /// Proxy or settings errors.
-    Error,
-}
+/// Severity used for log colouring
+pub use fleasion_core::logging::Level as LogLevel;
 
-/// One row in the log panel.
+/// Component tag shown in every log line
+pub use fleasion_core::logging::Component;
+
+/// One row in the log panel
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
-    /// `HH:MM:SS` in UTC.
+    /// `HH:MM:SS.mmm` in UTC.
     pub clock: String,
     /// Row severity.
     pub level: LogLevel,
-    /// Message text.
+    /// Which part of the app produced it.
+    pub component: Component,
+    /// Redacted message text.
     pub message: String,
 }
 
 impl LogEntry {
     fn new(level: LogLevel, message: impl Into<String>) -> Self {
+        Self::tagged(Component::App, level, message)
+    }
+
+    fn tagged(component: Component, level: LogLevel, message: impl Into<String>) -> Self {
+        let record = fleasion_core::logging::Record::new(level, component, message);
         Self {
-            clock: clock_now(),
-            level,
-            message: message.into(),
+            clock: record.timestamp_ms(),
+            level: record.level,
+            component: record.component,
+            message: record.message,
         }
+    }
+
+    fn from_record(record: &fleasion_core::logging::Record) -> Self {
+        Self {
+            clock: record.timestamp_ms(),
+            level: record.level,
+            component: record.component,
+            message: record.message.clone(),
+        }
+    }
+
+    /// Panel rendering: `HH:MM:SS.mmm LEVEL [component] message`
+    #[cfg(test)]
+    fn line(&self) -> String {
+        format!(
+            "{} {:<5} [{}] {}",
+            self.clock,
+            self.level.label(),
+            self.component.label(),
+            self.message
+        )
     }
 }
 
-fn clock_now() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0);
-    let seconds_of_day = seconds % 86_400;
-    format!(
-        "{:02}:{:02}:{:02}",
-        seconds_of_day / 3_600,
-        (seconds_of_day % 3_600) / 60,
-        seconds_of_day % 60
-    )
+/// Run the macOS CA and keychain audit
+///
+/// The platform layer logs every line itself, so this only makes sure the pass
+/// happens at start-up and whenever the listener comes up
+#[cfg(target_os = "macos")]
+fn log_ca_audit() {
+    let lines = fleasion_platform_macos::diagnostics::ca_audit();
+    fleasion_core::flog!(debug, Cert, "CA audit returned {} line(s)", lines.len());
+}
+
+#[cfg(not(target_os = "macos"))]
+fn log_ca_audit() {
+    fleasion_core::flog!(debug, Cert, "CA audit is macOS-only");
+}
+
+/// System facts for the diagnostic report
+#[cfg(target_os = "macos")]
+fn system_report_lines() -> Vec<String> {
+    fleasion_platform_macos::diagnostics::system_report()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_report_lines() -> Vec<String> {
+    vec![format!(
+        "OS: {} {} (the full system report is only available in the macOS build)",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )]
+}
+
+/// One block a person can read without anything else attached
+fn diagnostic_report(
+    system_lines: &[String],
+    proxy_line: &str,
+    routing: &str,
+    settings_json: &str,
+    log_text: &str,
+) -> String {
+    let generated = fleasion_core::logging::utc_parts(std::time::SystemTime::now()).format_ms();
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let mut report = String::new();
+    report.push_str("Fleasion diagnostic report\n");
+    report.push_str("==========================\n");
+    report.push_str(&format!("Generated: {generated} UTC\n"));
+    report.push_str("\nFleasion\n");
+    report.push_str(&format!("  Version: {}\n", fleasion_core::APP_VERSION));
+    report.push_str(&format!(
+        "  Build: {profile} ({} {})\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    report.push_str(&format!("  Package: {}\n", env!("CARGO_PKG_NAME")));
+    report.push_str("\nSystem\n");
+    for line in system_lines {
+        report.push_str(&format!("  {line}\n"));
+    }
+    report.push_str("\nProxy\n");
+    report.push_str(&format!("  Listen address: {proxy_line}\n"));
+    report.push_str(&format!("  Routing mode: {routing}\n"));
+    report.push_str("\nSettings (redacted)\n");
+    report.push_str(settings_json);
+    if !settings_json.ends_with('\n') {
+        report.push('\n');
+    }
+    report.push_str("\nRecent log (last 300 lines)\n");
+    report.push_str(&logs::last_lines(log_text, 300));
+    report
 }
 
 /// Live patch watcher started with the proxy.
@@ -310,6 +396,14 @@ pub struct FleasionApp {
     settings: Settings,
     last_tab: DashboardTab,
     logs: VecDeque<LogEntry>,
+    /// Records the background log thread queued, drained every frame.
+    log_buffer: Arc<Mutex<VecDeque<LogEntry>>>,
+    /// Session log file the background thread appends to.
+    log_path: Option<PathBuf>,
+    /// Why the session log file could not be opened.
+    log_error: Option<String>,
+    /// Short "Copied" / "Saved to …" confirmation under the Log header.
+    log_notice: Option<(std::time::Instant, String)>,
     tray: Option<TrayUi>,
     tray_error: Option<String>,
     startup_done: bool,
@@ -334,6 +428,39 @@ impl FleasionApp {
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
         let mut logs = VecDeque::new();
+        let log_sink = logs::LogSink::open(&fleasion_core::paths::session_logs_dir());
+        let log_path = log_sink.path().map(std::path::Path::to_path_buf);
+        let log_error = log_sink.error().map(str::to_owned);
+        if let Some(error) = &log_error {
+            logs.push_back(LogEntry::tagged(
+                Component::App,
+                LogLevel::Warn,
+                error.clone(),
+            ));
+        }
+        // Install the process-wide logger before anything else can log, and
+        // hand the file writer to its background thread so neither the proxy
+        // nor the UI ever waits on a disk write
+        let log_buffer: Arc<Mutex<VecDeque<LogEntry>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let logger = {
+            let buffer = Arc::clone(&log_buffer);
+            let repaint = cc.egui_ctx.clone();
+            let mut sink = log_sink;
+            fleasion_core::logging::spawn_consumer(true, move |record| {
+                sink.write_record(&record);
+                let mut buffer = match buffer.lock() {
+                    Ok(buffer) => buffer,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                buffer.push_back(LogEntry::from_record(&record));
+                while buffer.len() > LOG_LIMIT {
+                    buffer.pop_front();
+                }
+                drop(buffer);
+                repaint.request_repaint();
+            })
+        };
+        fleasion_core::logging::install(logger);
         let (events_tx, events_rx) = std::sync::mpsc::channel();
         tray::install_handlers(events_tx.clone(), cc.egui_ctx.clone());
         hotkeys::install_handler(events_tx.clone(), cc.egui_ctx.clone());
@@ -348,6 +475,7 @@ impl FleasionApp {
             }
         };
         let proxy_features_enabled = settings.proxy_features_enabled();
+        fleasion_core::logging::set_verbose(settings.verbose_logging());
         #[cfg(target_os = "macos")]
         match fleasion_platform_macos::recover_pending() {
             Ok(Some(report)) => {
@@ -421,6 +549,24 @@ impl FleasionApp {
             }
         };
 
+        // The panel starts empty: start-up lines are replayed into the logger
+        // so the file and the panel receive them in order, with timestamps,
+        // levels and component tags
+        for entry in &logs {
+            fleasion_core::logging::logger().record(
+                entry.level,
+                entry.component,
+                entry.message.clone(),
+            );
+        }
+        logs.clear();
+        if let Some(path) = &log_path {
+            fleasion_core::logging::logger().info(
+                Component::App,
+                format!("Session log file: {}.", path.display()),
+            );
+        }
+
         Self {
             tab: DashboardTab::Proxy,
             worker: ProxyWorker::spawn(),
@@ -452,6 +598,10 @@ impl FleasionApp {
             settings,
             last_tab: DashboardTab::Proxy,
             logs,
+            log_buffer,
+            log_path,
+            log_error,
+            log_notice: None,
             tray: None,
             tray_error: None,
             startup_done: false,
@@ -473,10 +623,162 @@ impl FleasionApp {
     }
 
     fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
-        self.logs.push_back(LogEntry::new(level, message));
+        fleasion_core::logging::logger().record(level, Component::App, message);
+    }
+
+    /// Log a line with an explicit component tag
+    fn push_log_tagged(
+        &mut self,
+        component: Component,
+        level: LogLevel,
+        message: impl Into<String>,
+    ) {
+        fleasion_core::logging::logger().record(level, component, message);
+    }
+
+    /// Move records queued by the background log thread into the panel
+    fn drain_logs(&mut self) {
+        let drained: Vec<LogEntry> = {
+            let mut buffer = match self.log_buffer.lock() {
+                Ok(buffer) => buffer,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            buffer.drain(..).collect()
+        };
+        for entry in drained {
+            self.logs.push_back(entry);
+        }
         while self.logs.len() > LOG_LIMIT {
             self.logs.pop_front();
         }
+    }
+
+    /// Whole session text: the log file when it can be read, else the panel
+    fn full_log_text(&self) -> String {
+        if let Some(path) = &self.log_path {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return text;
+            }
+        }
+        logs::collect_text(self.logs.iter())
+    }
+
+    fn copy_logs(&mut self, all: bool) {
+        let text = self.full_log_text();
+        let text = if all {
+            text
+        } else {
+            logs::last_lines(&text, 200)
+        };
+        let lines = text.lines().count();
+        match clipboard::copy(&text) {
+            Ok(method) => {
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Copied {lines} log line(s) to the clipboard ({})",
+                        method.label()
+                    ),
+                );
+                self.log_notice =
+                    Some((std::time::Instant::now(), format!("Copied {lines} line(s)")));
+            }
+            Err(error) => {
+                self.push_log(LogLevel::Error, format!("Could not copy the log: {error}"));
+                self.log_notice = Some((std::time::Instant::now(), "Copy failed".to_owned()));
+            }
+        }
+    }
+
+    fn save_logs(&mut self) {
+        let dir = fleasion_core::paths::session_logs_dir();
+        let text = self.full_log_text();
+        let lines = text.lines().count();
+        match logs::save_text(&dir, &text) {
+            Ok(path) => {
+                self.push_log(
+                    LogLevel::Info,
+                    format!("Saved {lines} log line(s) to {}.", path.display()),
+                );
+                self.log_notice = Some((
+                    std::time::Instant::now(),
+                    format!("Saved to {}", path.display()),
+                ));
+            }
+            Err(error) => {
+                self.push_log(
+                    LogLevel::Error,
+                    format!("Could not save the log to {}: {error}", dir.display()),
+                );
+                self.log_notice = Some((std::time::Instant::now(), "Save failed".to_owned()));
+            }
+        }
+    }
+
+    /// Copy one self-contained block someone else can diagnose from
+    fn copy_diagnostic_report(&mut self) {
+        let proxy_line = match self.status {
+            ProxyStatus::Running { addr } => format!("running on {addr}"),
+            status => status.label(),
+        };
+        let routing = format!(
+            "{} ({})",
+            proxy_mode_label(self.settings.proxy_mode()),
+            self.settings.proxy_mode()
+        );
+        let settings_json = match serde_json::to_string_pretty(&serde_json::Value::Object(
+            self.settings.values().clone(),
+        )) {
+            Ok(text) => fleasion_core::logging::redact(&text),
+            Err(error) => format!("Could not serialise the settings: {error}"),
+        };
+        let system_lines = system_report_lines();
+        let report = diagnostic_report(
+            &system_lines,
+            &proxy_line,
+            &routing,
+            &settings_json,
+            &self.full_log_text(),
+        );
+        let lines = report.lines().count();
+        match clipboard::copy(&report) {
+            Ok(method) => {
+                self.push_log_tagged(
+                    Component::App,
+                    LogLevel::Info,
+                    format!(
+                        "Copied a diagnostic report ({lines} lines) with {}.",
+                        method.label()
+                    ),
+                );
+                self.log_notice = Some((
+                    std::time::Instant::now(),
+                    format!("Copied diagnostic report ({lines} lines)"),
+                ));
+            }
+            Err(error) => {
+                self.push_log_tagged(
+                    Component::App,
+                    LogLevel::Error,
+                    format!("Could not copy the diagnostic report: {error}"),
+                );
+                self.log_notice = Some((std::time::Instant::now(), "Copy failed".to_owned()));
+            }
+        }
+    }
+
+    /// Show the last copy/save confirmation for a few seconds.
+    fn log_notice_ui(&mut self, ui: &mut egui::Ui) {
+        const NOTICE_TTL: Duration = Duration::from_secs(6);
+        let Some((shown_at, text)) = self.log_notice.clone() else {
+            return;
+        };
+        if shown_at.elapsed() >= NOTICE_TTL {
+            self.log_notice = None;
+            return;
+        }
+        ui.label(RichText::new(text).color(Color32::from_rgb(104, 199, 122)));
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 
     /// Response rewriter that merges custom FastFlags into ClientSettings.
@@ -636,6 +938,7 @@ impl FleasionApp {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[allow(dead_code)]
     fn ensure_proxy_ca_installed(&mut self) {}
 
     /// Startup self-test: trust only the CA read back from Roblox's bundle and
@@ -1378,7 +1681,12 @@ impl FleasionApp {
     /// terminates the old Player, claims the 45 s relaunch window, waits for
     /// the process and repairs an unhealthy `cacert.pem` up to twice.
     #[cfg(target_os = "macos")]
-    fn launch_roblox_via_env_proxy(&mut self, ctx: &egui::Context, link: Option<&str>) {
+    fn launch_roblox_via_env_proxy(
+        &mut self,
+        ctx: &egui::Context,
+        link: Option<&str>,
+        override_self_test: bool,
+    ) {
         if !self.proxy_features_enabled {
             self.report_integration_failure(
                 "Launch Roblox failed",
@@ -1393,7 +1701,19 @@ impl FleasionApp {
             );
             return;
         };
-        if !self.run_ca_self_test(addr) {
+        if override_self_test {
+            let reason = self
+                .ca_self_test_failure
+                .clone()
+                .unwrap_or_else(|| "the CA self-test did not pass".to_owned());
+            self.push_log(
+                LogLevel::Warn,
+                format!(
+                    "User overrode the failed Roblox CA self-test ({reason}); launching Roblox anyway."
+                ),
+            );
+            self.ca_self_test_failure = None;
+        } else if !self.run_ca_self_test(addr) {
             return;
         }
         let ca = match CertificateAuthority::ensure_default() {
@@ -1451,6 +1771,21 @@ impl FleasionApp {
     }
 
     fn launch_roblox(&mut self, ctx: &egui::Context, link: Option<&str>) {
+        self.launch_roblox_with(ctx, link, false);
+    }
+
+    /// Launch even though the CA self-test failed: the user's override
+    #[cfg(target_os = "macos")]
+    fn launch_roblox_anyway(&mut self, ctx: &egui::Context, link: Option<&str>) {
+        self.launch_roblox_with(ctx, link, true);
+    }
+
+    fn launch_roblox_with(
+        &mut self,
+        ctx: &egui::Context,
+        link: Option<&str>,
+        override_self_test: bool,
+    ) {
         if self.launching_roblox {
             self.push_log(LogLevel::Info, "A Roblox launch is already in progress.");
             return;
@@ -1468,7 +1803,7 @@ impl FleasionApp {
                 return;
             }
             if !system_proxy {
-                self.launch_roblox_via_env_proxy(ctx, link);
+                self.launch_roblox_via_env_proxy(ctx, link, override_self_test);
                 return;
             }
             // System Proxy needs no environment: macOS already points Roblox at
@@ -1561,7 +1896,7 @@ impl FleasionApp {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (ctx, link);
+            let _ = (ctx, link, override_self_test);
             self.push_log(
                 LogLevel::Warn,
                 "Direct Roblox launch is available in the macOS build.",
@@ -1570,6 +1905,7 @@ impl FleasionApp {
     }
 
     fn startup(&mut self, ctx: &egui::Context) {
+        log_ca_audit();
         let configs = self
             .replacer
             .as_mut()
@@ -2043,6 +2379,8 @@ impl FleasionApp {
                 self.status = ProxyStatus::Running { addr };
                 self.failure = None;
                 self.proxy_features_enabled = true;
+                fleasion_core::flog!(info, Proxy, "Listener is up on {addr}");
+                log_ca_audit();
                 self.start_roblox_ca_watcher();
                 self.ensure_login_keychain_trust();
                 if matches!(self.status, ProxyStatus::Running { .. }) {
@@ -2160,6 +2498,56 @@ impl FleasionApp {
             });
         ui.add_space(4.0);
     }
+
+    /// Failure card for a failed CA self-test, with the override button.
+    ///
+    /// A self-test that is wrong must never be able to stop Roblox from
+    /// starting, so the user can always launch past it; the override is logged.
+    #[cfg(target_os = "macos")]
+    fn ca_self_test_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(reason) = self.ca_self_test_failure.clone() else {
+            return;
+        };
+        let mut launch_anyway = false;
+        egui::Frame::new()
+            .fill(Color32::from_rgb(56, 46, 24))
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(170, 130, 60)))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .corner_radius(6)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Roblox CA self-test failed")
+                        .strong()
+                        .color(Color32::from_rgb(255, 224, 160)),
+                );
+                ui.label(
+                    RichText::new(&reason)
+                        .monospace()
+                        .color(Color32::from_rgb(240, 214, 170)),
+                );
+                ui.label(
+                    RichText::new(
+                        "Roblox may reject the proxy certificate, but you can start it anyway.",
+                    )
+                    .weak(),
+                );
+                if ui
+                    .button("Launch anyway")
+                    .on_hover_text("Launch Roblox without a passing self-test")
+                    .clicked()
+                {
+                    launch_anyway = true;
+                }
+            });
+        ui.add_space(4.0);
+        if launch_anyway {
+            let link = self.take_launch_link();
+            self.launch_roblox_anyway(ui.ctx(), link.as_deref());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ca_self_test_banner(&mut self, _ui: &mut egui::Ui) {}
 
     fn routing_mode_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Routing mode").strong());
@@ -2462,6 +2850,40 @@ impl FleasionApp {
                 format!("{title}: {detail}"),
             );
         }
+
+        ui.separator();
+        ui.label(RichText::new("Logging").strong());
+        let mut verbose = self.settings.verbose_logging();
+        if ui
+            .checkbox(&mut verbose, "Verbose logging (DEBUG details)")
+            .on_hover_text(
+                "Adds DEBUG lines from the proxy, TLS and macOS layers; copies and the log file always keep every level",
+            )
+            .changed()
+        {
+            match self.settings.set_verbose_logging(verbose) {
+                Ok(()) => {
+                    fleasion_core::logging::set_verbose(verbose);
+                    self.push_log_tagged(
+                        Component::App,
+                        LogLevel::Info,
+                        format!(
+                            "Verbose logging {}.",
+                            if verbose { "enabled" } else { "disabled" }
+                        ),
+                    );
+                }
+                Err(error) => {
+                    self.report_integration_failure("Settings not saved", error.to_string())
+                }
+            }
+        }
+        ui.label(
+            RichText::new(
+                "Every line carries a timestamp with milliseconds, a level and a component tag; cookies, tickets and tokens are redacted.",
+            )
+            .weak(),
+        );
 
         ui.separator();
         ui.label(RichText::new("Startup and integrations").strong());
@@ -2813,11 +3235,55 @@ impl FleasionApp {
         }
     }
 
-    fn log_panel(&self, ui: &mut egui::Ui) {
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        self.drain_logs();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Log").strong());
             ui.label(RichText::new(format!("{} entries", self.logs.len())).weak());
+            ui.separator();
+            if ui
+                .button("Copy all logs")
+                .on_hover_text("Copy the whole session log to the clipboard")
+                .clicked()
+            {
+                self.copy_logs(true);
+            }
+            if ui
+                .button("Copy last 200 lines")
+                .on_hover_text("Copy the newest 200 lines")
+                .clicked()
+            {
+                self.copy_logs(false);
+            }
+            if ui
+                .button("Save to file")
+                .on_hover_text("Write the session log into your Application Support logs folder")
+                .clicked()
+            {
+                self.save_logs();
+            }
+            if ui
+                .button("Copy diagnostic report")
+                .on_hover_text(
+                    "Copy versions, macOS and Roblox details, proxy state, settings and the last 300 lines",
+                )
+                .clicked()
+            {
+                self.copy_diagnostic_report();
+            }
+            self.log_notice_ui(ui);
         });
+        let origin = match &self.log_path {
+            Some(path) => format!(
+                "Writing every line to {} (newest 5 files kept)",
+                path.display()
+            ),
+            None => self
+                .log_error
+                .clone()
+                .unwrap_or_else(|| "No session log file is open".to_owned()),
+        };
+        ui.label(RichText::new(origin).weak());
         ui.separator();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -2825,12 +3291,18 @@ impl FleasionApp {
             .show(ui, |ui| {
                 for entry in &self.logs {
                     let color = match entry.level {
+                        LogLevel::Debug => Color32::from_rgb(150, 150, 160),
                         LogLevel::Info => Color32::from_rgb(210, 210, 216),
                         LogLevel::Warn => Color32::from_rgb(226, 178, 79),
                         LogLevel::Error => Color32::from_rgb(235, 120, 120),
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.monospace(RichText::new(&entry.clock).weak());
+                        ui.monospace(RichText::new(entry.level.label()).color(color).weak());
+                        ui.monospace(
+                            RichText::new(format!("[{}]", entry.component.label()))
+                                .color(Color32::from_rgb(140, 170, 220)),
+                        );
                         ui.monospace(RichText::new(&entry.message).color(color));
                     });
                 }
@@ -2862,6 +3334,7 @@ impl eframe::App for FleasionApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_logs();
         for event in self.worker.poll() {
             self.handle_event(event);
         }
@@ -2934,6 +3407,7 @@ impl eframe::App for FleasionApp {
             });
             ui.add_space(4.0);
             self.failure_banner(ui);
+            self.ca_self_test_banner(ui);
             ui.horizontal_wrapped(|ui| {
                 for tab in DashboardTab::all() {
                     if ui.selectable_label(self.tab == tab, tab.label()).clicked() {
@@ -3022,10 +3496,84 @@ mod tests {
     }
 
     #[test]
-    fn clock_is_hh_mm_ss() {
-        let clock = clock_now();
-        assert_eq!(clock.len(), 8);
-        assert_eq!(clock.as_bytes()[2], b':');
-        assert_eq!(clock.as_bytes()[5], b':');
+    fn log_entries_carry_timestamp_level_and_component() {
+        let entry = LogEntry::tagged(Component::Proxy, LogLevel::Warn, "careful");
+        assert_eq!(entry.clock.len(), 12, "HH:MM:SS.mmm");
+        assert_eq!(entry.clock.as_bytes()[8], b'.');
+        assert_eq!(entry.clock.as_bytes()[2], b':');
+        assert_eq!(
+            entry.line(),
+            format!("{} WARN  [proxy] careful", entry.clock)
+        );
+        let default = LogEntry::new(LogLevel::Debug, "plain");
+        assert_eq!(default.component, Component::App);
+        assert_eq!(default.level, LogLevel::Debug);
+    }
+
+    #[test]
+    fn diagnostic_report_has_every_section_in_order() {
+        let system = vec![
+            "macOS: 15.2 (24C101)".to_owned(),
+            "CPU: arm64".to_owned(),
+            "Roblox version: version-abc123".to_owned(),
+        ];
+        let log_text: String = (0..400).map(|index| format!("line {index}\n")).collect();
+        let report = diagnostic_report(
+            &system,
+            "running on 127.0.0.1:51234",
+            "Env Proxy (env)",
+            "{\n  \"proxy_mode\": \"env\"\n}",
+            &log_text,
+        );
+
+        let headers = [
+            "Fleasion diagnostic report",
+            "Fleasion\n",
+            "System\n",
+            "Proxy\n",
+            "Settings (redacted)",
+            "Recent log (last 300 lines)",
+        ];
+        let mut last = 0;
+        for header in headers {
+            let at = report
+                .find(header)
+                .unwrap_or_else(|| panic!("missing header {header:?}"));
+            assert!(at >= last, "header {header:?} is out of order");
+            last = at;
+        }
+        assert!(report.contains(fleasion_core::APP_VERSION));
+        assert!(report.contains("  macOS: 15.2 (24C101)"));
+        assert!(report.contains("  Roblox version: version-abc123"));
+        assert!(report.contains("  Listen address: running on 127.0.0.1:51234"));
+        assert!(report.contains("  Routing mode: Env Proxy (env)"));
+        assert!(report.contains("\"proxy_mode\": \"env\""));
+        assert!(report.contains("line 399"), "newest line is included");
+        assert!(
+            !report.contains("line 99\n"),
+            "only the last 300 lines are copied"
+        );
+        assert_eq!(
+            report
+                .lines()
+                .filter(|line| line.starts_with("line "))
+                .count(),
+            300
+        );
+    }
+
+    #[test]
+    fn verbose_logging_defaults_on_and_persists() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::defaults_at(path.clone());
+        assert!(settings.verbose_logging(), "verbose is on by default");
+        settings.set_verbose_logging(false).expect("save");
+        let reloaded = Settings::open(path).expect("reload").settings;
+        assert!(!reloaded.verbose_logging());
+        assert_eq!(
+            reloaded.get("verbose_logging"),
+            Some(&serde_json::json!(false))
+        );
     }
 }

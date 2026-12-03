@@ -393,10 +393,9 @@ pub fn disable_autostart() -> bool {
 /// Unload and remove an explicit LaunchAgent path.
 pub fn disable_autostart_at(plist_path: &Path) -> bool {
     if plist_path.exists() {
-        let _ = Command::new("launchctl")
-            .arg("unload")
-            .arg(plist_path)
-            .output();
+        let mut command = Command::new("launchctl");
+        command.arg("unload").arg(plist_path);
+        let _ = crate::commands::output(&mut command);
         let _ = fs::remove_file(plist_path);
     }
     !plist_path.exists()

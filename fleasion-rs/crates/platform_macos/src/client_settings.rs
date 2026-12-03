@@ -23,6 +23,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use fleasion_core::flog;
 use serde_json::Value;
 
 use crate::backup::BackupStore;
@@ -184,6 +185,33 @@ pub fn force_ca_flags(
             source: error,
         })?;
         changes.push(flag_change(path, true, !existing_exists));
+    }
+    for change in &changes {
+        flog!(
+            info,
+            Fflag,
+            "{} {} ({})",
+            if change.changed {
+                "Wrote startup flags to"
+            } else {
+                "Startup flags already current in"
+            },
+            change.path.display(),
+            if change.created {
+                "created"
+            } else {
+                "existing"
+            }
+        );
+        if let Some(value) = &change.value {
+            flog!(
+                info,
+                Fflag,
+                "{EMBEDDED_CA_FLAG} in {}: {value} (verified={})",
+                change.path.display(),
+                change.verified
+            );
+        }
     }
     Ok(changes)
 }

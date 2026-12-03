@@ -673,10 +673,9 @@ pub fn install_helper(
             "do shell script {} with administrator privileges",
             serde_json::to_string(&script).map_err(|error| error.to_string())?
         );
-        let output = std::process::Command::new("/usr/bin/osascript")
-            .arg("-e")
-            .arg(apple_script)
-            .output()
+        let mut script_command = std::process::Command::new("/usr/bin/osascript");
+        script_command.arg("-e").arg(apple_script);
+        let output = crate::commands::output(&mut script_command)
             .map_err(|error| format!("Could not run the helper installer: {error}"))?;
         let _ = fs::remove_dir_all(&staging_dir);
         if !output.status.success() {
@@ -731,10 +730,9 @@ exit 0
             "do shell script {} with administrator privileges",
             serde_json::to_string(&script).map_err(|error| error.to_string())?
         );
-        let output = std::process::Command::new("/usr/bin/osascript")
-            .arg("-e")
-            .arg(apple_script)
-            .output()
+        let mut script_command = std::process::Command::new("/usr/bin/osascript");
+        script_command.arg("-e").arg(apple_script);
+        let output = crate::commands::output(&mut script_command)
             .map_err(|error| format!("Could not run the helper uninstaller: {error}"))?;
         if output.status.success() {
             Ok(())
@@ -1304,9 +1302,9 @@ pub fn clean_hosts_leftovers() -> Result<usize, String> {
         "do shell script \"{}\" with administrator privileges",
         command.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    let output = Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .output();
+    let mut script_command = Command::new("/usr/bin/osascript");
+    script_command.args(["-e", &script]);
+    let output = crate::commands::output(&mut script_command);
     let _ = fs::remove_file(&temporary);
 
     match output {
@@ -1430,7 +1428,9 @@ fn flush_dns(log: &HelperLog) {
             ("/usr/bin/dscacheutil", vec!["-flushcache"]),
             ("/usr/bin/killall", vec!["-HUP", "mDNSResponder"]),
         ] {
-            match std::process::Command::new(command).args(arguments).output() {
+            let mut flush = std::process::Command::new(command);
+            flush.args(arguments);
+            match crate::commands::output(&mut flush) {
                 Ok(_) => {}
                 Err(error) => log.log("WARNING", &format!("DNS flush failed ({command}): {error}")),
             }
