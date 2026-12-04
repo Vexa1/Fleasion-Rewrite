@@ -18,6 +18,7 @@ pub mod logs;
 pub mod proxy_worker;
 pub mod replacer;
 pub mod scraper;
+pub mod theme;
 pub mod tray;
 pub mod viewer3d;
 

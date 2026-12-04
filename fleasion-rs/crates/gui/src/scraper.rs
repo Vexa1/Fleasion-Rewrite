@@ -10,12 +10,13 @@
 //! * JSON is pretty-printed and any other UTF-8 text is shown monospaced;
 //! * everything else is summarised with its byte count.
 
-use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
+use eframe::egui::{self, RichText, TextureHandle, TextureOptions};
 use fleasion_core::CacheManager;
 use serde_json::Value;
 
 #[cfg(target_os = "macos")]
 use crate::audio::AudioPreview;
+use crate::theme;
 use crate::viewer3d::{self, AnimationClip, ObjMesh, OrbitCamera, Playback};
 
 /// Largest payload previewed as text/JSON.
@@ -446,39 +447,39 @@ impl ScraperState {
     /// Draw the Scraper tab.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Scraper");
-        ui.label(format!(
-            "{} cached asset(s) in {}.",
-            self.assets.len(),
-            self.manager.cache_dir().display()
-        ));
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Refresh").clicked() {
-                self.refresh();
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Filter by ID, type, name or URL")
-                    .desired_width(280.0),
-            );
-            if ui.button("Clear filter").clicked() {
-                self.search.clear();
-            }
-        });
-        if let Some(notice) = &self.notice {
-            ui.colored_label(Color32::from_rgb(235, 120, 120), notice);
-        }
-        ui.separator();
-
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(340.0);
-                self.list_ui(ui);
+        ui.label(
+            RichText::new(format!(
+                "{} cached asset(s) in {}.",
+                self.assets.len(),
+                self.manager.cache_dir().display()
+            ))
+            .weak(),
+        );
+        theme::section(ui, "Captured assets", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Refresh")
+                    .on_hover_text("Re-read the asset cache from disk")
+                    .clicked()
+                {
+                    self.refresh();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("Filter by ID, type, name or URL")
+                        .desired_width(260.0),
+                );
+                if ui.button("Clear filter").clicked() {
+                    self.search.clear();
+                }
             });
-            ui.separator();
-            ui.vertical(|ui| {
-                self.preview_ui(ui);
-            });
+            if let Some(notice) = &self.notice {
+                ui.colored_label(theme::ERROR, notice);
+            }
+            ui.add_space(theme::SPACE);
+            self.list_ui(ui);
         });
+        theme::section(ui, "Preview", |ui| self.preview_ui(ui));
     }
 
     fn list_ui(&mut self, ui: &mut egui::Ui) {
@@ -491,36 +492,95 @@ impl ScraperState {
             .map(|(index, row)| (index, row.clone()))
             .collect();
         ui.label(RichText::new(format!("{} match(es)", rows.len())).weak());
-        if rows.is_empty() {
-            ui.label("No cached assets match. Scrape something first, then Refresh.");
+        if self.assets.is_empty() {
+            theme::empty_state(
+                ui,
+                "No assets captured yet. Start the proxy and launch Roblox.",
+            );
             return;
         }
-        let mut clicked = None;
-        egui::ScrollArea::vertical()
-            .id_salt("scraper_asset_list")
-            .auto_shrink([false, false])
+        if rows.is_empty() {
+            theme::empty_state(
+                ui,
+                "No cached assets match this filter. Clear the filter or press Refresh.",
+            );
+            return;
+        }
+        let selected = self.selected;
+        let clicked = egui::ScrollArea::horizontal()
+            .id_salt("scraper_table_scroll")
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                for (index, row) in &rows {
-                    let selected = self.selected == Some(*index);
-                    let label = format!(
-                        "{:<14} {:<12} {}",
-                        row.type_name,
-                        row.id,
-                        fleasion_proxy::traffic::format_size(row.size)
-                    );
-                    if ui
-                        .selectable_label(selected, RichText::new(label).monospace())
-                        .on_hover_text(if row.name.is_empty() {
-                            &row.url
-                        } else {
-                            &row.name
-                        })
-                        .clicked()
-                    {
-                        clicked = Some(*index);
-                    }
-                }
-            });
+                let widths = theme::table_header(
+                    ui,
+                    "scraper_assets",
+                    &["Type", "ID", "Size", "Name / URL"],
+                    &[110.0, 150.0, 100.0, 320.0],
+                );
+                let mut clicked = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("scraper_asset_list")
+                    .max_height(320.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (position, (index, row)) in rows.iter().enumerate() {
+                            let response = theme::table_row(
+                                ui,
+                                &widths,
+                                position % 2 == 1,
+                                selected == Some(*index),
+                                |ui, widths| {
+                                    theme::cell(ui, widths[0], |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&row.type_name).monospace(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    theme::cell(ui, widths[1], |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&row.id).monospace().weak(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    theme::cell(ui, widths[2], |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    fleasion_proxy::traffic::format_size(row.size),
+                                                )
+                                                .monospace()
+                                                .weak(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    let label = if row.name.is_empty() {
+                                        row.url.as_str()
+                                    } else {
+                                        row.name.as_str()
+                                    };
+                                    theme::cell(ui, widths[3], |ui| {
+                                        ui.add(egui::Label::new(RichText::new(label)).truncate());
+                                    });
+                                },
+                            );
+                            let response = response.on_hover_text(if row.url.is_empty() {
+                                "Click to preview this asset"
+                            } else {
+                                &row.url
+                            });
+                            if response.clicked() {
+                                clicked = Some(*index);
+                            }
+                        }
+                    });
+                clicked
+            })
+            .inner;
         if let Some(index) = clicked {
             self.select(index, ui.ctx());
         }
@@ -556,7 +616,7 @@ impl ScraperState {
                 ui.label("No preview.");
             }
             Preview::Message(message) => {
-                ui.colored_label(Color32::from_rgb(235, 120, 120), message);
+                ui.colored_label(theme::ERROR, message);
             }
             Preview::Image {
                 width,
@@ -678,7 +738,7 @@ impl ScraperState {
         }
         if audio_error_visible(self.audio_error.as_deref()) {
             if let Some(error) = &self.audio_error {
-                ui.colored_label(Color32::from_rgb(235, 120, 120), error);
+                ui.colored_label(theme::ERROR, error);
             }
         }
     }

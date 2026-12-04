@@ -34,6 +34,7 @@ use crate::logs;
 use crate::proxy_worker::{ProxyEvent, ProxyWorker};
 use crate::replacer::ReplacerState;
 use crate::scraper::ScraperState;
+use crate::theme;
 use crate::tray::{self, TrayAction, TrayUi};
 use crate::DashboardTab;
 
@@ -79,10 +80,10 @@ impl ProxyStatus {
     #[must_use]
     pub fn color(self) -> Color32 {
         match self {
-            Self::Stopped => Color32::from_rgb(150, 150, 158),
-            Self::Starting | Self::Stopping => Color32::from_rgb(226, 178, 79),
-            Self::Running { .. } => Color32::from_rgb(104, 199, 122),
-            Self::Failed => Color32::from_rgb(226, 100, 100),
+            Self::Stopped => theme::MUTED,
+            Self::Starting | Self::Stopping => theme::WARNING,
+            Self::Running { .. } => theme::SUCCESS,
+            Self::Failed => theme::ERROR,
         }
     }
 
@@ -202,6 +203,83 @@ impl LogEntry {
     }
 }
 
+/// Height of one virtualized log row.
+const LOG_ROW_HEIGHT: f32 = 16.0;
+
+/// Which severities the log view shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogLevelFilter {
+    /// Every level the view is allowed to show.
+    All,
+    /// INFO, WARN and ERROR.
+    InfoAndAbove,
+    /// WARN and ERROR only.
+    WarningsAndErrors,
+}
+
+impl LogLevelFilter {
+    fn all() -> [Self; 3] {
+        [Self::All, Self::InfoAndAbove, Self::WarningsAndErrors]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All levels",
+            Self::InfoAndAbove => "Info and above",
+            Self::WarningsAndErrors => "Warnings and errors",
+        }
+    }
+
+    /// Whether `level` passes this threshold. DEBUG is only ever shown when
+    /// [`FleasionApp::log_show_debug`] is on and the threshold is `All`.
+    fn allows(self, level: LogLevel, show_debug: bool) -> bool {
+        match level {
+            LogLevel::Debug => show_debug && self == Self::All,
+            LogLevel::Info => self != Self::WarningsAndErrors,
+            LogLevel::Warn | LogLevel::Error => true,
+        }
+    }
+}
+
+/// Colour of a level label in the log view.
+fn level_color(level: LogLevel) -> Color32 {
+    match level {
+        LogLevel::Debug => theme::DEBUG_TEXT,
+        LogLevel::Info => theme::MUTED,
+        LogLevel::Warn => theme::WARNING,
+        LogLevel::Error => theme::ERROR,
+    }
+}
+
+/// Index of a tag in [`Component::all`].
+fn component_index(component: Component) -> usize {
+    Component::all()
+        .iter()
+        .position(|candidate| *candidate == component)
+        .unwrap_or(0)
+}
+
+/// Whether a line comes from the periodic `pgrep`/`ps` Roblox polling.
+///
+/// Those lines stay in the session file and in every copy, but they are not
+/// shown in the panel, where they would bury everything else.
+fn is_polling_line(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("pgrep") || lower.contains("ps -o") || lower.contains("ps -ax")
+}
+
+/// ASCII-case-insensitive substring test without allocating.
+fn mentions(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Run the macOS CA and keychain audit
 ///
 /// The platform layer logs every line itself, so this only makes sure the pass
@@ -253,6 +331,58 @@ fn start_roblox_security_scan(
     service: &fleasion_core::modifications::security_scan::SecurityScanService,
 ) {
     service.mark_unavailable("the Roblox binary scan is only available in the macOS build");
+}
+
+/// Path of the small file that remembers the layout between runs.
+fn ui_state_path() -> PathBuf {
+    config_dir().join("ui_state.json")
+}
+
+fn load_ui_state() -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(ui_state_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Whether the log panel was collapsed when the app last exited.
+fn load_log_collapsed() -> bool {
+    load_ui_state()
+        .and_then(|state| {
+            state
+                .get("log_collapsed")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
+/// Last saved window geometry: outer x, outer y, inner width, inner height.
+fn load_window_rect() -> Option<[f32; 4]> {
+    let values = load_ui_state()?.get("window")?.as_array()?.clone();
+    if values.len() != 4 {
+        return None;
+    }
+    let mut rect = [0.0_f32; 4];
+    for (slot, value) in rect.iter_mut().zip(values) {
+        *slot = value.as_f64()? as f32;
+    }
+    Some(rect)
+}
+
+fn save_ui_state(log_collapsed: bool, window: Option<[f32; 4]>) {
+    let state = serde_json::json!({ "log_collapsed": log_collapsed, "window": window });
+    if let Err(error) = std::fs::create_dir_all(config_dir())
+        .and_then(|()| std::fs::write(ui_state_path(), state.to_string()))
+    {
+        fleasion_core::flog!(warn, App, "Could not save the window layout: {error}");
+    }
+}
+
+/// Outer position and inner size of the window, when the platform reports them.
+fn viewport_geometry(ctx: &egui::Context) -> Option<[f32; 4]> {
+    ctx.input(|input| {
+        let outer = input.viewport().outer_rect?;
+        let inner = input.viewport().inner_rect?;
+        Some([outer.min.x, outer.min.y, inner.width(), inner.height()])
+    })
 }
 
 /// System facts for the diagnostic report
@@ -484,6 +614,26 @@ pub struct FleasionApp {
     log_error: Option<String>,
     /// Short "Copied" / "Saved to …" confirmation under the Log header.
     log_notice: Option<(std::time::Instant, String)>,
+    /// Level threshold shown in the log view.
+    log_level_filter: LogLevelFilter,
+    /// Which component tags are shown; one flag per [`Component::all`].
+    log_tags: [bool; 9],
+    /// Case-insensitive search over the visible rows.
+    log_search: String,
+    /// Whether DEBUG lines are shown.
+    log_show_debug: bool,
+    /// Whether the view stops following the newest line.
+    log_pause_autoscroll: bool,
+    /// Indices into `logs` that pass the filters.
+    log_view: Vec<usize>,
+    /// Bumped whenever an entry is appended or the view is cleared.
+    log_revision: u64,
+    /// Revision `log_view` was built from.
+    log_view_revision: u64,
+    /// Whether the filters changed since `log_view` was built.
+    log_filter_dirty: bool,
+    /// Entry opened by clicking a row.
+    log_detail: Option<LogEntry>,
     tray: Option<TrayUi>,
     tray_error: Option<String>,
     startup_done: bool,
@@ -491,6 +641,12 @@ pub struct FleasionApp {
     security_scan: fleasion_core::modifications::security_scan::SecurityScanService,
     /// Whether that scan was started after the first frame.
     security_scan_started: bool,
+    /// Whether the certificate-check detail window is open.
+    ca_checks_open: bool,
+    /// Whether the log panel is collapsed to its header bar.
+    log_collapsed: bool,
+    /// Last window geometry (outer x, outer y, inner width, inner height).
+    window_rect: Option<[f32; 4]>,
     start_hidden: bool,
     window_visible: bool,
     quitting: bool,
@@ -511,6 +667,7 @@ impl FleasionApp {
     /// Build the dashboard, load settings and spawn the proxy worker.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+        theme::install(&cc.egui_ctx);
         let mut logs = VecDeque::new();
         let log_sink = logs::LogSink::open(&fleasion_core::paths::session_logs_dir());
         let log_path = log_sink.path().map(std::path::Path::to_path_buf);
@@ -698,11 +855,24 @@ impl FleasionApp {
             log_path,
             log_error,
             log_notice: None,
+            log_level_filter: LogLevelFilter::InfoAndAbove,
+            log_tags: [true; 9],
+            log_search: String::new(),
+            log_show_debug: false,
+            log_pause_autoscroll: false,
+            log_view: Vec::new(),
+            log_revision: 0,
+            log_view_revision: u64::MAX,
+            log_filter_dirty: true,
+            log_detail: None,
             tray: None,
             tray_error: None,
             startup_done: false,
             security_scan: fleasion_core::modifications::security_scan::SecurityScanService::new(),
             security_scan_started: false,
+            ca_checks_open: false,
+            log_collapsed: load_log_collapsed(),
+            window_rect: None,
             start_hidden,
             window_visible: true,
             quitting: false,
@@ -743,6 +913,9 @@ impl FleasionApp {
             };
             buffer.drain(..).collect()
         };
+        if !drained.is_empty() {
+            self.log_revision = self.log_revision.wrapping_add(1);
+        }
         for entry in drained {
             self.logs.push_back(entry);
         }
@@ -872,7 +1045,7 @@ impl FleasionApp {
 
     /// Show the last copy/save confirmation for a few seconds.
     fn log_notice_ui(&mut self, ui: &mut egui::Ui) {
-        const NOTICE_TTL: Duration = Duration::from_secs(6);
+        const NOTICE_TTL: Duration = Duration::from_secs(2);
         let Some((shown_at, text)) = self.log_notice.clone() else {
             return;
         };
@@ -880,7 +1053,7 @@ impl FleasionApp {
             self.log_notice = None;
             return;
         }
-        ui.label(RichText::new(text).color(Color32::from_rgb(104, 199, 122)));
+        ui.label(RichText::new(text).color(theme::SUCCESS));
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 
@@ -2722,46 +2895,201 @@ impl FleasionApp {
         }
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let color = self.status.color();
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-            ui.painter().circle_filled(rect.center(), 4.0, color);
-            ui.label(RichText::new(self.status.label()).strong().color(color));
-            if ui
-                .add_enabled(
-                    self.status.can_start(),
-                    egui::Button::new("Start").min_size(egui::vec2(64.0, 22.0)),
-                )
-                .clicked()
-            {
-                self.start_proxy();
-            }
-            if ui
-                .add_enabled(
-                    self.status.can_stop(),
-                    egui::Button::new("Stop").min_size(egui::vec2(64.0, 22.0)),
-                )
-                .clicked()
-            {
-                self.stop_proxy();
-            }
-            let launch_label = if self.launching_roblox {
-                "Launching…"
-            } else {
-                "Launch Roblox"
-            };
-            if ui
-                .add_enabled(
-                    !self.launching_roblox,
-                    egui::Button::new(launch_label).min_size(egui::vec2(110.0, 22.0)),
-                )
-                .clicked()
-            {
-                let link = self.take_launch_link();
-                self.launch_roblox(ui.ctx(), link.as_deref());
-            }
+    /// Fixed top bar: name on the left; status pill, Launch, Start/Stop and the
+    /// settings gear on the right.
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.label(
+                RichText::new(crate::window_title())
+                    .strong()
+                    .size(theme::TITLE_SIZE),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui
+                    .add(egui::Button::new(RichText::new("⚙").size(15.0)).frame(false))
+                    .on_hover_text("Open the Settings tab")
+                    .clicked()
+                {
+                    self.tab = DashboardTab::Settings;
+                }
+                let stopping = self.status.can_stop();
+                let (label, fill) = if stopping {
+                    ("Stop", theme::DANGER_FILL)
+                } else {
+                    ("Start", theme::START_FILL)
+                };
+                let toggle = egui::Button::new(RichText::new(label).color(Color32::WHITE))
+                    .fill(fill)
+                    .min_size(egui::vec2(78.0, 28.0))
+                    .corner_radius(6);
+                if ui
+                    .add_enabled(self.status.can_start() || stopping, toggle)
+                    .on_hover_text(if stopping {
+                        "Stop the proxy and restore the system settings"
+                    } else {
+                        "Start the local proxy"
+                    })
+                    .clicked()
+                {
+                    if stopping {
+                        self.stop_proxy();
+                    } else {
+                        self.start_proxy();
+                    }
+                }
+                let launch_label = if self.launching_roblox {
+                    "Launching…"
+                } else {
+                    "Launch Roblox"
+                };
+                let launch = theme::primary_button(launch_label).min_size(egui::vec2(126.0, 28.0));
+                if ui
+                    .add_enabled(!self.launching_roblox, launch)
+                    .on_hover_text("Launch Roblox through the Fleasion proxy")
+                    .clicked()
+                {
+                    let link = self.take_launch_link();
+                    self.launch_roblox(ui.ctx(), link.as_deref());
+                }
+                let (text, fill, text_color) = self.status_pill();
+                theme::pill(ui, fill, |ui| {
+                    ui.label(RichText::new(text).strong().color(text_color));
+                });
+            });
         });
+    }
+
+    /// Text and colours of the top-bar status pill.
+    fn status_pill(&self) -> (String, Color32, Color32) {
+        match self.status {
+            ProxyStatus::Stopped => ("Stopped".to_owned(), theme::MUTED_BG, theme::MUTED_TEXT),
+            ProxyStatus::Starting => (
+                "Starting".to_owned(),
+                theme::WARNING_BG,
+                theme::WARNING_TEXT,
+            ),
+            ProxyStatus::Stopping => (
+                "Stopping".to_owned(),
+                theme::WARNING_BG,
+                theme::WARNING_TEXT,
+            ),
+            ProxyStatus::Running { .. } => {
+                ("Running".to_owned(), theme::SUCCESS_BG, theme::SUCCESS_TEXT)
+            }
+            ProxyStatus::Failed => ("Error".to_owned(), theme::ERROR_BG, theme::ERROR_TEXT),
+        }
+    }
+
+    /// Tab strip with an equally padded button per tab and the compact
+    /// certificate-check summary on the right.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().button_padding = egui::vec2(12.0, 5.0);
+            for tab in DashboardTab::all() {
+                let selected = self.tab == tab;
+                let text = RichText::new(tab.label()).color(if selected {
+                    theme::TEXT
+                } else {
+                    theme::MUTED
+                });
+                let button = egui::Button::new(text)
+                    .fill(if selected {
+                        theme::ACCENT_DIM
+                    } else {
+                        theme::RAISED
+                    })
+                    .min_size(egui::vec2(0.0, 26.0))
+                    .corner_radius(5);
+                if ui.add(button).clicked() {
+                    self.tab = tab;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.certificate_checks(ui);
+            });
+        });
+    }
+
+    /// Compact certificate-check line: `8/8 hosts OK` or `2 failed`.
+    ///
+    /// Clicking it opens the full host table; nothing here runs a check.
+    fn certificate_checks(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = ui;
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Some(report) = self.ca_self_test.as_ref() else {
+                ui.label(RichText::new("Certificate checks: not run").weak());
+                return;
+            };
+            let total = report.hosts.len();
+            let failed = report.hosts.iter().filter(|check| check.failed()).count();
+            let (text, fill, text_color) = if report.error.is_some() {
+                (
+                    "Certificate checks: unavailable".to_owned(),
+                    theme::MUTED_BG,
+                    theme::MUTED_TEXT,
+                )
+            } else if failed == 0 {
+                (
+                    format!("Certificate checks: {total}/{total} hosts OK"),
+                    theme::SUCCESS_BG,
+                    theme::SUCCESS_TEXT,
+                )
+            } else {
+                (
+                    format!("Certificate checks: {failed} failed"),
+                    theme::ERROR_BG,
+                    theme::ERROR_TEXT,
+                )
+            };
+            let response = theme::pill(ui, fill, |ui| {
+                ui.label(RichText::new(text).color(text_color).strong());
+            })
+            .response
+            .interact(egui::Sense::click());
+            if response
+                .on_hover_text("Open the full per-host certificate table")
+                .clicked()
+            {
+                self.ca_checks_open = !self.ca_checks_open;
+            }
+        }
+    }
+
+    /// The full certificate table, in its own window while open.
+    fn ca_checks_window(&mut self, ctx: &egui::Context) {
+        if !self.ca_checks_open {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Some(report) = self.ca_self_test.clone() else {
+                self.ca_checks_open = false;
+                return;
+            };
+            let mut open = self.ca_checks_open;
+            egui::Window::new("Certificate checks")
+                .open(&mut open)
+                .default_size([660.0, 400.0])
+                .resizable(true)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| Self::ca_checks_table(ui, &report));
+                });
+            self.ca_checks_open = open;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = ctx;
+            self.ca_checks_open = false;
+        }
     }
 
     fn failure_banner(&mut self, ui: &mut egui::Ui) {
@@ -2769,8 +3097,8 @@ impl FleasionApp {
             return;
         };
         egui::Frame::new()
-            .fill(Color32::from_rgb(64, 28, 28))
-            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(160, 70, 70)))
+            .fill(theme::ERROR_BG)
+            .stroke(egui::Stroke::new(1.0_f32, theme::ERROR))
             .inner_margin(egui::Margin::symmetric(12, 8))
             .corner_radius(6)
             .show(ui, |ui| {
@@ -2778,13 +3106,13 @@ impl FleasionApp {
                     ui.label(
                         RichText::new(format!("Proxy error: {}", failure.summary))
                             .strong()
-                            .color(Color32::from_rgb(255, 210, 210)),
+                            .color(theme::ERROR_TEXT),
                     );
                 });
                 ui.label(
                     RichText::new(&failure.detail)
                         .monospace()
-                        .color(Color32::from_rgb(240, 190, 190)),
+                        .color(theme::ERROR_TEXT),
                 );
                 if ui.button("Retry").clicked() {
                     if self.status.can_stop() {
@@ -2797,117 +3125,113 @@ impl FleasionApp {
         ui.add_space(4.0);
     }
 
+    /// Full per-host certificate table for the detail window.
+    ///
+    /// Every host keeps its per-client verdict and the client's own error text.
+    #[cfg(target_os = "macos")]
+    fn ca_checks_table(ui: &mut egui::Ui, report: &fleasion_platform_macos::CaSelfTest) {
+        let pass_color = theme::SUCCESS;
+        let fail_color = theme::ERROR;
+        let skip_color = theme::MUTED;
+
+        ui.horizontal(|ui| {
+            let fingerprint = report
+                .ca_fingerprint
+                .as_deref()
+                .map(|value| format!("{}…", &value[..value.len().min(16)]))
+                .unwrap_or_else(|| "unreadable".to_owned());
+            ui.label(RichText::new("Proxy CA").strong());
+            ui.label(RichText::new(fingerprint).monospace().weak());
+        });
+        ui.label(
+            RichText::new(format!(
+                "{} of {} ssl/cacert.pem bundle(s) hold the proxy CA. Every intercepted host is \
+                 checked with rustls, /usr/bin/openssl and /usr/bin/curl through the proxy.",
+                report.matched,
+                report.matched + report.mismatched
+            ))
+            .weak(),
+        );
+        egui::ScrollArea::horizontal()
+            .id_salt("ca_self_test_scroll")
+            .show(ui, |ui| {
+                let widths = theme::table_header(
+                    ui,
+                    "ca_self_test_grid",
+                    &["Host", "rustls", "openssl", "curl"],
+                    &[220.0, 170.0, 170.0, 170.0],
+                );
+                for (position, check) in report.hosts.iter().enumerate() {
+                    theme::table_row(ui, &widths, position % 2 == 1, false, |ui, widths| {
+                        theme::cell(ui, widths[0], |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&check.host).monospace()).truncate(),
+                            );
+                        });
+                        for (index, result) in [&check.rustls, &check.openssl, &check.curl]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let color = if result.passed() {
+                                pass_color
+                            } else if result.failed() {
+                                fail_color
+                            } else {
+                                skip_color
+                            };
+                            // The client's own error text is shown under its
+                            // verdict, not only on hover: it is what says which
+                            // certificate was rejected and why.
+                            theme::cell_wrapped(ui, widths[index + 1], |ui| {
+                                ui.label(RichText::new(result.label()).monospace().color(color));
+                                if let Some(detail) = result.detail() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(detail).small().color(color),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        ui.label(
+            RichText::new(
+                "Every host is checked by all three clients. Only clientsettings.roblox.com \
+                 and clientsettingscdn.roblox.com block a launch; SKIP means the tool for that \
+                 check is unavailable.",
+            )
+            .weak(),
+        );
+    }
+
     /// Failure card for a failed CA self-test, with the override button.
     ///
     /// A self-test that is wrong must never be able to stop Roblox from
     /// starting, so the user can always launch past it; the override is logged.
     #[cfg(target_os = "macos")]
-    fn ca_self_test_banner(&mut self, ui: &mut egui::Ui) {
-        let pass_color = Color32::from_rgb(104, 199, 122);
-        let fail_color = Color32::from_rgb(226, 100, 100);
-        let skip_color = Color32::from_rgb(150, 150, 158);
-
-        if let Some(report) = self.ca_self_test.clone() {
-            egui::Frame::new()
-                .fill(Color32::from_rgb(26, 30, 38))
-                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(56, 64, 76)))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .corner_radius(6)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Roblox TLS verification").strong());
-                        let fingerprint = report
-                            .ca_fingerprint
-                            .as_deref()
-                            .map(|value| format!("{}…", &value[..value.len().min(16)]))
-                            .unwrap_or_else(|| "unreadable".to_owned());
-                        ui.label(
-                            RichText::new(format!("proxy CA {fingerprint}"))
-                                .monospace()
-                                .weak(),
-                        );
-                    });
-                    ui.label(
-                        RichText::new(format!(
-                            "{} of {} ssl/cacert.pem bundle(s) hold the proxy CA. Every intercepted host is \
-                             checked with rustls, /usr/bin/openssl and /usr/bin/curl through the proxy.",
-                            report.matched,
-                            report.matched + report.mismatched
-                        ))
-                        .weak(),
-                    );
-                    egui::Grid::new("ca_self_test_grid")
-                        .num_columns(4)
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for header in ["Host", "rustls", "openssl", "curl"] {
-                                ui.label(RichText::new(header).strong());
-                            }
-                            ui.end_row();
-                            for check in &report.hosts {
-                                ui.label(RichText::new(&check.host).monospace());
-                                for result in [&check.rustls, &check.openssl, &check.curl] {
-                                    let color = if result.passed() {
-                                        pass_color
-                                    } else if result.failed() {
-                                        fail_color
-                                    } else {
-                                        skip_color
-                                    };
-                                    // The client's own error text is shown under
-                                    // its verdict, not only on hover: it is what
-                                    // says which certificate was rejected and
-                                    // why.
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(result.label())
-                                                .monospace()
-                                                .color(color),
-                                        );
-                                        if let Some(detail) = result.detail() {
-                                            ui.scope(|ui| {
-                                                ui.set_max_width(300.0);
-                                                ui.label(
-                                                    RichText::new(detail).small().color(color),
-                                                );
-                                            });
-                                        }
-                                    });
-                                }
-                                ui.end_row();
-                            }
-                        });
-                    ui.label(
-                        RichText::new(
-                            "Every host is checked by all three clients. Only clientsettings.roblox.com \
-                             and clientsettingscdn.roblox.com block a launch; SKIP means the tool for that \
-                             check is unavailable.",
-                        )
-                        .weak(),
-                    );
-                });
-            ui.add_space(4.0);
-        }
-
+    fn ca_failure_banner(&mut self, ui: &mut egui::Ui) {
         let Some(reason) = self.ca_self_test_failure.clone() else {
             return;
         };
         let mut launch_anyway = false;
         egui::Frame::new()
-            .fill(Color32::from_rgb(56, 46, 24))
-            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(170, 130, 60)))
+            .fill(theme::WARNING_BG)
+            .stroke(egui::Stroke::new(1.0_f32, theme::WARNING))
             .inner_margin(egui::Margin::symmetric(12, 8))
             .corner_radius(6)
             .show(ui, |ui| {
                 ui.label(
                     RichText::new("Roblox CA self-test failed")
                         .strong()
-                        .color(Color32::from_rgb(255, 224, 160)),
+                        .color(theme::WARNING_TEXT),
                 );
                 ui.label(
                     RichText::new(&reason)
                         .monospace()
-                        .color(Color32::from_rgb(240, 214, 170)),
+                        .color(theme::WARNING_TEXT),
                 );
                 ui.label(
                     RichText::new(
@@ -2935,10 +3259,9 @@ impl FleasionApp {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn ca_self_test_banner(&mut self, _ui: &mut egui::Ui) {}
+    fn ca_failure_banner(&mut self, _ui: &mut egui::Ui) {}
 
     fn routing_mode_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Routing mode").strong());
         let running = self.status.is_active();
         #[cfg(target_os = "macos")]
         let running = running || self.system_proxy_session.is_some();
@@ -2946,8 +3269,21 @@ impl FleasionApp {
         let mut selected = current.to_owned();
         ui.add_enabled_ui(!running, |ui| {
             ui.radio_value(&mut selected, "env".to_owned(), "Env Proxy (default)");
+            ui.label(
+                RichText::new(
+                    "Changes no system network settings; only the Roblox launch gets the proxy variables.",
+                )
+                .weak(),
+            );
             #[cfg(target_os = "macos")]
             ui.radio_value(&mut selected, "system_proxy".to_owned(), "System Proxy");
+            #[cfg(target_os = "macos")]
+            ui.label(
+                RichText::new(
+                    "Points every macOS network service at the listener and restores the saved settings on stop.",
+                )
+                .weak(),
+            );
             #[cfg(not(target_os = "macos"))]
             ui.add_enabled(
                 false,
@@ -2982,19 +3318,25 @@ impl FleasionApp {
     }
 
     fn intercept_tls_version_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Intercept TLS version").strong());
         let running = self.status.is_active();
         #[cfg(target_os = "macos")]
         let running = running || self.system_proxy_session.is_some();
         let current = self.settings.intercept_tls_version();
         let mut selected = current.to_owned();
         ui.add_enabled_ui(!running, |ui| {
-            for policy in [
-                InterceptTlsVersion::Auto,
-                InterceptTlsVersion::Tls12Only,
-                InterceptTlsVersion::Tls13Only,
+            for (policy, hint) in [
+                (
+                    InterceptTlsVersion::Auto,
+                    "Follows the version the client offers (TLS 1.2 or 1.3).",
+                ),
+                (
+                    InterceptTlsVersion::Tls12Only,
+                    "Caps the local handshake at TLS 1.2, like the Python proxy.",
+                ),
+                (InterceptTlsVersion::Tls13Only, "Offers TLS 1.3 only."),
             ] {
                 ui.radio_value(&mut selected, policy.key().to_owned(), policy.label());
+                ui.label(RichText::new(hint).weak());
             }
         });
         if selected != current {
@@ -3021,11 +3363,11 @@ impl FleasionApp {
     }
 
     fn starts_and_stops(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
                     self.status.can_start(),
-                    egui::Button::new("Start Proxy").min_size(egui::vec2(120.0, 28.0)),
+                    theme::secondary_button("Start Proxy").min_size(egui::vec2(120.0, 28.0)),
                 )
                 .clicked()
             {
@@ -3034,53 +3376,139 @@ impl FleasionApp {
             if ui
                 .add_enabled(
                     self.status.can_stop(),
-                    egui::Button::new("Stop Proxy").min_size(egui::vec2(120.0, 28.0)),
+                    theme::secondary_button("Stop Proxy").min_size(egui::vec2(120.0, 28.0)),
                 )
                 .clicked()
             {
                 self.stop_proxy();
             }
-            let can_test =
-                matches!(self.status, ProxyStatus::Running { .. }) && !self.proxy_testing;
-            if ui
-                .add_enabled(
-                    can_test,
-                    egui::Button::new(if self.proxy_testing {
-                        "Testing…"
-                    } else {
-                        "Test proxy"
-                    })
-                    .min_size(egui::vec2(100.0, 28.0)),
-                )
-                .clicked()
-            {
-                self.test_proxy(ui.ctx());
-            }
-            if ui
-                .add_enabled(
-                    !self.restoring_everything,
-                    egui::Button::new(if self.restoring_everything {
-                        "Restoring…"
-                    } else {
-                        "Restore everything"
-                    })
-                    .min_size(egui::vec2(130.0, 28.0)),
-                )
-                .clicked()
-            {
-                self.confirm_restore_everything = true;
-            }
+            ui.label(
+                RichText::new(self.status.label())
+                    .color(self.status.color())
+                    .strong(),
+            );
+        });
+    }
+
+    fn proxy_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading(DashboardTab::Proxy.label());
+        theme::section(ui, "Routing", |ui| {
+            self.routing_mode_ui(ui);
+        });
+        theme::section(ui, "Intercept TLS version", |ui| {
+            self.intercept_tls_version_ui(ui);
+        });
+        theme::section(ui, "Certificates", |ui| {
+            self.certificates_ui(ui);
+        });
+        theme::section(ui, "Roblox", |ui| {
+            self.roblox_card_ui(ui);
+        });
+        egui::CollapsingHeader::new("Advanced")
+            .default_open(false)
+            .show(ui, |ui| {
+                theme::card(ui, |ui| {
+                    self.starts_and_stops(ui);
+                    ui.add_space(theme::SPACE);
+                    ui.horizontal(|ui| {
+                        ui.label("Roblox link");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.launch_link)
+                                .hint_text("roblox:… or roblox-player:… (optional)")
+                                .desired_width(460.0),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Launch Roblox uses this link when present; the field is cleared after a launch.",
+                        )
+                        .weak(),
+                    );
+                    if let Some(failure) = &self.failure {
+                        ui.add_space(theme::SPACE);
+                        egui::Frame::new()
+                            .fill(theme::ERROR_BG)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .corner_radius(theme::RADIUS)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&failure.summary)
+                                        .strong()
+                                        .color(theme::ERROR_TEXT),
+                                );
+                                ui.label(RichText::new(&failure.detail).monospace());
+                            });
+                    }
+                    ui.add_space(theme::SPACE);
+                    egui::Grid::new("proxy_status_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Status");
+                            ui.label(self.status.label());
+                            ui.end_row();
+
+                            ui.label("Listener");
+                            ui.label(match self.status {
+                                ProxyStatus::Running { addr } => addr.to_string(),
+                                _ => format!("127.0.0.1:{}", fleasion_proxy::ENV_PROXY_PORT),
+                            });
+                            ui.end_row();
+
+                            ui.label("Routing mode");
+                            ui.label(proxy_mode_label(self.settings.proxy_mode()));
+                            ui.end_row();
+
+                            let roblox_using = self.roblox_is_using_proxy();
+                            ui.label("Roblox is using the proxy:");
+                            ui.label(if roblox_using { "yes" } else { "no" });
+                            ui.end_row();
+
+                            ui.label("Asset traffic reached proxy:");
+                            ui.label(if self.asset_traffic_seen { "yes" } else { "no" });
+                            ui.end_row();
+
+                            ui.label("CA directory");
+                            ui.label(proxy_ca_dir().display().to_string());
+                            ui.end_row();
+
+                            ui.label("Proxy features");
+                            ui.label(if self.proxy_features_enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            });
+                            ui.end_row();
+                        });
+                    if self.roblox_status.running && !self.roblox_is_using_proxy() {
+                        ui.add_space(6.0);
+                        ui.colored_label(
+                            theme::WARNING,
+                            "Quit Roblox and use Launch Roblox in Fleasion.",
+                        );
+                    }
+                    ui.add_space(theme::SPACE);
+                    ui.label(RichText::new("Intercepted hosts").strong());
+                    for host in fleasion_proxy::INTERCEPTED_HOSTS {
+                        ui.monospace(host);
+                    }
+                });
+            });
+    }
+
+    /// Certificate actions and the short proxy/certificate status line.
+    fn certificates_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
             #[cfg(target_os = "macos")]
             {
                 if ui
                     .add_enabled(
                         !self.certificates_resetting,
-                        egui::Button::new(if self.certificates_resetting {
+                        theme::secondary_button(if self.certificates_resetting {
                             "Resetting certificates…"
                         } else {
                             "Reset certificates"
-                        })
-                        .min_size(egui::vec2(150.0, 28.0)),
+                        }),
                     )
                     .on_hover_text(
                         "Removes every Fleasion CA from the login keychain and every cacert.pem, \
@@ -3092,110 +3520,117 @@ impl FleasionApp {
                     self.reset_certificates();
                 }
             }
-            ui.label(
-                RichText::new(self.status.label())
-                    .color(self.status.color())
-                    .strong(),
-            );
+            if ui
+                .add_enabled(
+                    !self.restoring_everything,
+                    theme::danger_button(if self.restoring_everything {
+                        "Restoring…"
+                    } else {
+                        "Restore everything"
+                    }),
+                )
+                .on_hover_text(
+                    "Puts every Roblox file and setting Fleasion changed back the way it was.",
+                )
+                .clicked()
+            {
+                self.confirm_restore_everything = true;
+            }
+            let can_test =
+                matches!(self.status, ProxyStatus::Running { .. }) && !self.proxy_testing;
+            if ui
+                .add_enabled(
+                    can_test,
+                    theme::primary_button(if self.proxy_testing {
+                        "Testing…"
+                    } else {
+                        "Test proxy"
+                    }),
+                )
+                .on_hover_text(
+                    "Fetches the intercepted hosts through the local listener and reports each result.",
+                )
+                .clicked()
+            {
+                self.test_proxy(ui.ctx());
+            }
         });
+        ui.add_space(theme::SPACE);
+        ui.label(
+            RichText::new(self.status.label())
+                .color(self.status.color())
+                .strong(),
+        );
+        let certificate_state = self.certificate_state();
+        ui.label(RichText::new(certificate_state).weak());
     }
 
-    fn proxy_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Proxy");
-        ui.label(
-            "Both modes intercept the Roblox hosts on the same loopback listener. Env Proxy passes \
-             the listener to Roblox through environment variables; System Proxy points macOS network \
-             services at it and restores them when the proxy stops.",
-        );
-        ui.add_space(8.0);
-        self.routing_mode_ui(ui);
-        ui.add_space(8.0);
-        self.intercept_tls_version_ui(ui);
-        ui.add_space(8.0);
-        self.starts_and_stops(ui);
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Roblox link");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.launch_link)
-                    .hint_text("roblox:… or roblox-player:… (optional)")
-                    .desired_width(460.0),
-            );
-        });
-        ui.label(
-            RichText::new(
-                "Launch Roblox uses this link when present; the field is cleared after a launch.",
-            )
-            .weak(),
-        );
-        if let Some(failure) = &self.failure {
-            ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(Color32::from_rgb(52, 26, 26))
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .corner_radius(6)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(&failure.summary)
-                            .strong()
-                            .color(Color32::from_rgb(255, 205, 205)),
+    /// One line about the last certificate self-test.
+    fn certificate_state(&self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            match self.ca_self_test.as_ref() {
+                Some(report) if report.error.is_some() => "Certificate checks: unavailable",
+                Some(report) if report.any_failed() => {
+                    "Certificate checks: a host rejected the proxy certificate"
+                }
+                Some(_) => "Certificate checks: every intercepted host passed",
+                None => "Certificate checks: not run yet",
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            "Certificate checks are available in the macOS build."
+        }
+    }
+
+    /// Install path, version and the launch button.
+    fn roblox_card_ui(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "macos")]
+        {
+            match fleasion_platform_macos::diagnostics::roblox_player_executable() {
+                Some(path) => {
+                    ui.label(RichText::new("Install").strong());
+                    ui.label(RichText::new(path.display().to_string()).monospace());
+                    let version = path
+                        .ancestors()
+                        .nth(3)
+                        .and_then(fleasion_platform_macos::diagnostics::installed_app_version)
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    ui.label(RichText::new(format!("Version {version}")).weak());
+                }
+                None => {
+                    ui.colored_label(
+                        theme::WARNING,
+                        format!(
+                            "No Roblox Player was found at {}.",
+                            fleasion_platform_macos::ROBLOX_PLAYER_BINARY
+                        ),
                     );
-                    ui.label(RichText::new(&failure.detail).monospace());
-                });
+                }
+            }
         }
-        ui.add_space(10.0);
-        egui::Grid::new("proxy_status_grid")
-            .num_columns(2)
-            .spacing([16.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Status");
-                ui.label(self.status.label());
-                ui.end_row();
-
-                ui.label("Listener");
-                ui.label(match self.status {
-                    ProxyStatus::Running { addr } => addr.to_string(),
-                    _ => format!("127.0.0.1:{}", fleasion_proxy::ENV_PROXY_PORT),
-                });
-                ui.end_row();
-
-                ui.label("Routing mode");
-                ui.label(proxy_mode_label(self.settings.proxy_mode()));
-                ui.end_row();
-
-                let roblox_using = self.roblox_is_using_proxy();
-                ui.label("Roblox is using the proxy:");
-                ui.label(if roblox_using { "yes" } else { "no" });
-                ui.end_row();
-
-                ui.label("Asset traffic reached proxy:");
-                ui.label(if self.asset_traffic_seen { "yes" } else { "no" });
-                ui.end_row();
-
-                ui.label("CA directory");
-                ui.label(proxy_ca_dir().display().to_string());
-                ui.end_row();
-
-                ui.label("Proxy features");
-                ui.label(if self.proxy_features_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                });
-                ui.end_row();
-            });
-        if self.roblox_status.running && !self.roblox_is_using_proxy() {
-            ui.add_space(6.0);
-            ui.colored_label(
-                Color32::from_rgb(226, 178, 79),
-                "Quit Roblox and use Launch Roblox in Fleasion.",
-            );
+        #[cfg(not(target_os = "macos"))]
+        {
+            ui.label("Roblox install detection is available in the macOS build.");
         }
-        ui.add_space(10.0);
-        ui.label(RichText::new("Intercepted hosts").strong());
-        for host in fleasion_proxy::INTERCEPTED_HOSTS {
-            ui.monospace(host);
+        ui.add_space(theme::SPACE);
+        let launch_label = if self.launching_roblox {
+            "Launching…"
+        } else {
+            "Launch Roblox"
+        };
+        if ui
+            .add_enabled(
+                !self.launching_roblox,
+                theme::primary_button(launch_label).min_size(egui::vec2(126.0, 28.0)),
+            )
+            .clicked()
+        {
+            let link = self.take_launch_link();
+            self.launch_roblox(ui.ctx(), link.as_deref());
         }
+        ui.label(RichText::new("Uses the Roblox link from Advanced when one is set.").weak());
     }
 
     fn other_tab(&mut self, ui: &mut egui::Ui, tab: DashboardTab) {
@@ -3204,7 +3639,7 @@ impl FleasionApp {
                 if let Some(error) = &self.replacer_error {
                     ui.heading(tab.label());
                     ui.colored_label(
-                        Color32::from_rgb(235, 120, 120),
+                        theme::ERROR,
                         format!("Could not open the Replacer configs: {error}"),
                     );
                     return;
@@ -3222,7 +3657,7 @@ impl FleasionApp {
                 if let Some(error) = &self.scraper_error {
                     ui.heading(tab.label());
                     ui.colored_label(
-                        Color32::from_rgb(235, 120, 120),
+                        theme::ERROR,
                         format!("Could not open the asset cache: {error}"),
                     );
                     return;
@@ -3233,32 +3668,59 @@ impl FleasionApp {
             }
             DashboardTab::Modifications => {
                 ui.heading(tab.label());
-                ui.label(format!(
-                    "FastFlags and file modifications are configured in {}.",
-                    settings_file().display()
-                ));
-                ui.label("The modification editor arrives with the Modifications tab port.");
+                ui.label(
+                    RichText::new(format!(
+                        "FastFlags and file modifications are configured in {}.",
+                        settings_file().display()
+                    ))
+                    .weak(),
+                );
+                theme::section(ui, "FastFlags", |ui| {
+                    theme::empty_state(
+                        ui,
+                        "No FastFlags configured yet. Entries added to the custom flag list in \
+                         settings.json appear here.",
+                    );
+                });
+                theme::section(ui, "File modifications", |ui| {
+                    theme::empty_state(
+                        ui,
+                        "No file modifications configured yet. The modification editor arrives \
+                         with the Modifications tab port.",
+                    );
+                });
             }
             DashboardTab::Miscellaneous => {
                 ui.heading(tab.label());
                 let enabled = self.proxy_features_enabled;
                 self.misc_gate.show(ui, enabled, |ui| {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Rejoin").strong());
-                    ui.label("Reserved-server and last-server rejoin.");
-                    ui.separator();
-                    ui.label(RichText::new("Subplace blacklist").strong());
-                    ui.label("Block or stall subplace teleports.");
-                    ui.separator();
-                    ui.label(RichText::new("Username spoofer").strong());
-                    ui.label("Rewrite display names and creator fields on gamejoin traffic.");
+                    theme::section(ui, "Rejoin", |ui| {
+                        ui.label(RichText::new("Reserved-server and last-server rejoin.").weak());
+                    });
+                    theme::section(ui, "Subplace blacklist", |ui| {
+                        ui.label(RichText::new("Block or stall subplace teleports.").weak());
+                    });
+                    theme::section(ui, "Username spoofer", |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Rewrite display names and creator fields on gamejoin traffic.",
+                            )
+                            .weak(),
+                        );
+                    });
                 });
             }
             DashboardTab::SubplaceJoiner => {
                 ui.heading(tab.label());
                 let enabled = self.proxy_features_enabled;
                 self.subplace_gate.show(ui, enabled, |ui| {
-                    ui.label("Search places, list their subplaces and join one.");
+                    theme::section(ui, "Places", |ui| {
+                        theme::empty_state(
+                            ui,
+                            "No places loaded yet. Search places, list their subplaces and join one \
+                             once the Subplace Joiner port lands.",
+                        );
+                    });
                 });
             }
             DashboardTab::Settings => self.settings_ui(ui),
@@ -3268,44 +3730,56 @@ impl FleasionApp {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading(DashboardTab::Settings.label());
-        egui::Grid::new("settings_paths_grid")
-            .num_columns(2)
-            .spacing([16.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Settings file");
-                ui.label(settings_file().display().to_string());
-                ui.end_row();
-                ui.label("Config directory");
-                ui.label(config_dir().display().to_string());
-                ui.end_row();
-                ui.label("Cache directory");
-                ui.label(cache_dir(&config_dir()).display().to_string());
-                ui.end_row();
-                ui.label("Version");
-                ui.label(format!(
-                    "{} {}",
-                    fleasion_core::APP_NAME,
-                    fleasion_core::APP_VERSION
-                ));
-                ui.end_row();
-            });
-        if let Some(error) = &self.tray_error {
-            ui.colored_label(
-                Color32::from_rgb(235, 120, 120),
-                format!("Menu-bar icon: {error}"),
-            );
-        }
-        if let Some((title, detail)) = &self.integration_error {
-            ui.colored_label(
-                Color32::from_rgb(235, 120, 120),
-                format!("{title}: {detail}"),
-            );
-        }
 
-        ui.separator();
-        ui.label(RichText::new("Logging").strong());
-        let mut verbose = self.settings.verbose_logging();
-        if ui
+        theme::section(ui, "General", |ui| {
+            egui::Grid::new("settings_paths_grid")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Settings file");
+                    ui.label(settings_file().display().to_string());
+                    ui.end_row();
+                    ui.label("Config directory");
+                    ui.label(config_dir().display().to_string());
+                    ui.end_row();
+                    ui.label("Version");
+                    ui.label(format!(
+                        "{} {}",
+                        fleasion_core::APP_NAME,
+                        fleasion_core::APP_VERSION
+                    ));
+                    ui.end_row();
+                });
+            ui.label(
+                RichText::new(
+                    "Settings are stored as one JSON file; changes are written as soon as you make them.",
+                )
+                .weak(),
+            );
+            ui.add_space(theme::SPACE);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Open configs folder").clicked() {
+                    if let Err(error) =
+                        integration::open_folder(&fleasion_core::paths::configs_dir())
+                    {
+                        self.report_integration_failure("Could not open the configs folder", error);
+                    }
+                }
+                if ui.button("Check for updates").clicked() {
+                    self.start_update_check(ui.ctx());
+                }
+            });
+            if let Some(error) = &self.tray_error {
+                ui.colored_label(theme::ERROR, format!("Menu-bar icon: {error}"));
+            }
+            if let Some((title, detail)) = &self.integration_error {
+                ui.colored_label(theme::ERROR, format!("{title}: {detail}"));
+            }
+        });
+
+        theme::section(ui, "Logging", |ui| {
+            let mut verbose = self.settings.verbose_logging();
+            if ui
             .checkbox(&mut verbose, "Verbose logging (DEBUG details)")
             .on_hover_text(
                 "Adds DEBUG lines from the proxy, TLS and macOS layers; copies and the log file always keep every level",
@@ -3329,96 +3803,119 @@ impl FleasionApp {
                 }
             }
         }
-        ui.label(
+            ui.label(
             RichText::new(
                 "Every line carries a timestamp with milliseconds, a level and a component tag; cookies, tickets and tokens are redacted.",
             )
             .weak(),
         );
-
-        ui.separator();
-        ui.label(RichText::new("Startup and integrations").strong());
-        let mut run_on_boot = self.settings.run_on_boot();
-        if ui
-            .checkbox(&mut run_on_boot, "Run on boot (macOS LaunchAgent)")
-            .changed()
-        {
-            self.set_run_on_boot(run_on_boot);
-        }
-        ui.label(
-            RichText::new(
-                "The LaunchAgent starts Fleasion at login with no dashboard; the menu-bar icon opens it.",
-            )
-            .weak(),
-        );
-        let mut desktop = self.settings.desktop_integration();
-        if ui
-            .checkbox(
-                &mut desktop,
-                "Desktop integration (~/Applications/Fleasion.app)",
-            )
-            .changed()
-        {
-            self.set_desktop_integration(desktop);
-        }
-        let mut close_to_tray = self.settings.close_to_tray();
-        if ui
-            .checkbox(&mut close_to_tray, "Close button hides to the tray")
-            .changed()
-        {
-            match self.settings.set_close_to_tray(close_to_tray) {
-                Ok(()) => self.sync_tray_settings(),
-                Err(error) => {
-                    self.report_integration_failure("Settings not saved", error.to_string())
-                }
-            }
-        }
-        let mut always_on_top = self.settings.always_on_top();
-        if ui.checkbox(&mut always_on_top, "Always on top").changed() {
-            match self.settings.set_always_on_top(always_on_top) {
-                Ok(()) => {
-                    self.apply_always_on_top(ui.ctx());
-                    self.sync_tray_settings();
-                }
-                Err(error) => {
-                    self.report_integration_failure("Settings not saved", error.to_string())
-                }
-            }
-        }
-        let mut open_on_launch = self.settings.open_dashboard_on_launch();
-        if ui
-            .checkbox(&mut open_on_launch, "Open dashboard on launch")
-            .changed()
-        {
-            match self.settings.set_open_dashboard_on_launch(open_on_launch) {
-                Ok(()) => self.sync_tray_settings(),
-                Err(error) => {
-                    self.report_integration_failure("Settings not saved", error.to_string())
-                }
-            }
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Open configs folder").clicked() {
-                if let Err(error) = integration::open_folder(&fleasion_core::paths::configs_dir()) {
-                    self.report_integration_failure("Could not open the configs folder", error);
-                }
-            }
+            ui.add_space(theme::SPACE);
             if ui.button("Open log folder").clicked() {
                 if let Err(error) = integration::open_folder(&fleasion_core::paths::logs_dir()) {
                     self.report_integration_failure("Could not open the log folder", error);
                 }
             }
-            if ui.button("Check for updates").clicked() {
-                self.start_update_check(ui.ctx());
+        });
+
+        theme::section(ui, "Appearance", |ui| {
+            let mut close_to_tray = self.settings.close_to_tray();
+            if ui
+                .checkbox(&mut close_to_tray, "Close button hides to the tray")
+                .changed()
+            {
+                match self.settings.set_close_to_tray(close_to_tray) {
+                    Ok(()) => self.sync_tray_settings(),
+                    Err(error) => {
+                        self.report_integration_failure("Settings not saved", error.to_string())
+                    }
+                }
+            }
+            ui.label(
+                RichText::new("Closing the window keeps Fleasion running in the menu bar.").weak(),
+            );
+            let mut always_on_top = self.settings.always_on_top();
+            if ui.checkbox(&mut always_on_top, "Always on top").changed() {
+                match self.settings.set_always_on_top(always_on_top) {
+                    Ok(()) => {
+                        self.apply_always_on_top(ui.ctx());
+                        self.sync_tray_settings();
+                    }
+                    Err(error) => {
+                        self.report_integration_failure("Settings not saved", error.to_string())
+                    }
+                }
+            }
+            ui.label(RichText::new("Keeps the dashboard above other windows.").weak());
+            let mut open_on_launch = self.settings.open_dashboard_on_launch();
+            if ui
+                .checkbox(&mut open_on_launch, "Open dashboard on launch")
+                .changed()
+            {
+                match self.settings.set_open_dashboard_on_launch(open_on_launch) {
+                    Ok(()) => self.sync_tray_settings(),
+                    Err(error) => {
+                        self.report_integration_failure("Settings not saved", error.to_string())
+                    }
+                }
+            }
+            ui.label(
+                RichText::new("Shows the dashboard when Roblox is launched through Fleasion.")
+                    .weak(),
+            );
+            ui.add_space(theme::SPACE);
+            ui.label(RichText::new("Fleasion uses one dark theme; there is no light mode.").weak());
+        });
+
+        theme::section(ui, "Cache", |ui| {
+            ui.label("Cache directory");
+            ui.label(RichText::new(cache_dir(&config_dir()).display().to_string()).monospace());
+            ui.label(
+                RichText::new(
+                    "Assets, converted previews and the FastFlag catalog live here; clearing it only removes downloadable data.",
+                )
+                .weak(),
+            );
+            ui.add_space(theme::SPACE);
+            if ui.button("Clear cache…").clicked() {
+                self.confirm_clear_cache = true;
             }
         });
 
-        ui.separator();
+        theme::section(ui, "Startup", |ui| {
+            let mut run_on_boot = self.settings.run_on_boot();
+            if ui
+                .checkbox(&mut run_on_boot, "Run on boot (macOS LaunchAgent)")
+                .changed()
+            {
+                self.set_run_on_boot(run_on_boot);
+            }
+            ui.label(
+                RichText::new(
+                    "The LaunchAgent starts Fleasion at login with no dashboard; the menu-bar icon opens it.",
+                )
+                .weak(),
+            );
+            let mut desktop = self.settings.desktop_integration();
+            if ui
+                .checkbox(
+                    &mut desktop,
+                    "Desktop integration (~/Applications/Fleasion.app)",
+                )
+                .changed()
+            {
+                self.set_desktop_integration(desktop);
+            }
+            ui.label(
+                RichText::new("Adds Fleasion to Spotlight and the Dock as a normal macOS app.")
+                    .weak(),
+            );
+        });
+
         self.hotkeys_ui(ui);
     }
 
     fn hotkeys_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Global hotkeys").strong());
+        theme::heading(ui, "Global hotkeys");
         ui.label(
             RichText::new(
                 "macOS registers these with Carbon while Fleasion runs. They only work while custom FastFlags are enabled.",
@@ -3441,20 +3938,14 @@ impl FleasionApp {
             }
         }
         if let Some(error) = self.hotkeys.last_error() {
-            ui.colored_label(
-                Color32::from_rgb(235, 120, 120),
-                format!("Hotkeys: {error}"),
-            );
+            ui.colored_label(theme::ERROR, format!("Hotkeys: {error}"));
         }
         for conflict in self.hotkeys.conflicts() {
-            ui.colored_label(
-                Color32::from_rgb(226, 178, 79),
-                format!("Hotkey conflict: {conflict}."),
-            );
+            ui.colored_label(theme::WARNING, format!("Hotkey conflict: {conflict}."));
         }
         if let Some(target) = &self.capturing_hotkey {
             ui.colored_label(
-                Color32::from_rgb(226, 178, 79),
+                theme::WARNING,
                 format!(
                     "Press a key combination for {} {} (Esc cancels).",
                     target.kind(),
@@ -3686,12 +4177,85 @@ impl FleasionApp {
         }
     }
 
-    fn log_panel(&mut self, ui: &mut egui::Ui) {
+    /// Collapsible log header: chevron, title, live entry count and filters.
+    fn log_header(&mut self, ui: &mut egui::Ui) {
         self.drain_logs();
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
+            let arrow = if self.log_collapsed { "▸" } else { "▾" };
+            if ui
+                .add(egui::Button::new(arrow).frame(false))
+                .on_hover_text(if self.log_collapsed {
+                    "Expand the log"
+                } else {
+                    "Collapse the log"
+                })
+                .clicked()
+            {
+                self.log_collapsed = !self.log_collapsed;
+                save_ui_state(self.log_collapsed, self.window_rect);
+            }
             ui.label(RichText::new("Log").strong());
             ui.label(RichText::new(format!("{} entries", self.logs.len())).weak());
+            if self.log_collapsed {
+                return;
+            }
             ui.separator();
+            egui::ComboBox::from_id_salt("log_level_filter")
+                .selected_text(self.log_level_filter.label())
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for filter in LogLevelFilter::all() {
+                        if ui
+                            .selectable_value(&mut self.log_level_filter, filter, filter.label())
+                            .changed()
+                        {
+                            self.log_filter_dirty = true;
+                        }
+                    }
+                });
+            let selected = self.log_tags.iter().filter(|enabled| **enabled).count();
+            ui.menu_button(format!("Tags {selected}/{}", self.log_tags.len()), |ui| {
+                for (index, component) in Component::all().iter().enumerate() {
+                    if ui
+                        .checkbox(&mut self.log_tags[index], component.label())
+                        .changed()
+                    {
+                        self.log_filter_dirty = true;
+                    }
+                }
+                ui.separator();
+                if ui.button("Select all").clicked() {
+                    self.log_tags = [true; 9];
+                    self.log_filter_dirty = true;
+                }
+                if ui.button("Hide all").clicked() {
+                    self.log_tags = [false; 9];
+                    self.log_filter_dirty = true;
+                }
+            });
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.log_search)
+                        .hint_text("Search")
+                        .desired_width(150.0),
+                )
+                .changed()
+            {
+                self.log_filter_dirty = true;
+            }
+            if ui
+                .checkbox(&mut self.log_show_debug, "Show debug")
+                .changed()
+            {
+                self.log_filter_dirty = true;
+            }
+            ui.checkbox(&mut self.log_pause_autoscroll, "Pause auto-scroll");
+        });
+    }
+
+    /// Everything under the log header: buttons, provenance and the row view.
+    fn log_body(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Copy all logs")
                 .on_hover_text("Copy the whole session log to the clipboard")
@@ -3714,13 +4278,22 @@ impl FleasionApp {
                 self.save_logs();
             }
             if ui
-                .button("Copy diagnostic report")
+                .add(theme::primary_button("Copy diagnostic report"))
                 .on_hover_text(
                     "Copy versions, macOS and Roblox details, proxy state, settings and the last 300 lines",
                 )
                 .clicked()
             {
                 self.copy_diagnostic_report();
+            }
+            if ui
+                .button("Clear view")
+                .on_hover_text("Hide the entries shown here; the session log file keeps everything")
+                .clicked()
+            {
+                self.logs.clear();
+                self.log_revision = self.log_revision.wrapping_add(1);
+                self.log_filter_dirty = true;
             }
             self.log_notice_ui(ui);
         });
@@ -3745,33 +4318,160 @@ impl FleasionApp {
         };
         ui.label(RichText::new(origin).weak());
         ui.separator();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for entry in &self.logs {
-                    let color = match entry.level {
-                        LogLevel::Debug => Color32::from_rgb(150, 150, 160),
-                        LogLevel::Info => Color32::from_rgb(210, 210, 216),
-                        LogLevel::Warn => Color32::from_rgb(226, 178, 79),
-                        LogLevel::Error => Color32::from_rgb(235, 120, 120),
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.monospace(RichText::new(&entry.clock).weak());
-                        ui.monospace(RichText::new(entry.level.label()).color(color).weak());
-                        ui.monospace(
+        if self.log_filter_dirty || self.log_view_revision != self.log_revision {
+            self.rebuild_log_view();
+        }
+        let rows = self.log_view.len();
+        if rows == 0 {
+            ui.label(RichText::new("No entries match the filters.").weak());
+            self.log_detail_window(ui.ctx());
+            return;
+        }
+        let mut clicked = None;
+        {
+            let logs = &self.logs;
+            let view = &self.log_view;
+            egui::ScrollArea::vertical()
+                .id_salt("log_rows")
+                .auto_shrink([false, false])
+                .stick_to_bottom(!self.log_pause_autoscroll)
+                .show_rows(ui, LOG_ROW_HEIGHT, rows, |ui, range| {
+                    for row in range {
+                        let Some(index) = view.get(row).copied() else {
+                            continue;
+                        };
+                        let Some(entry) = logs.get(index) else {
+                            continue;
+                        };
+                        if Self::log_row(ui, entry) {
+                            clicked = Some(index);
+                        }
+                    }
+                });
+        }
+        if let Some(index) = clicked {
+            self.log_detail = self.logs.get(index).cloned();
+        }
+        self.log_detail_window(ui.ctx());
+    }
+
+    /// One virtualized row: muted timestamp, coloured level and tag, message.
+    fn log_row(ui: &mut egui::Ui, entry: &LogEntry) -> bool {
+        let response = ui
+            .allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), LOG_ROW_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&entry.clock).monospace().color(theme::MUTED),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{:<5}", entry.level.label()))
+                                .monospace()
+                                .color(level_color(entry.level)),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
                             RichText::new(format!("[{}]", entry.component.label()))
-                                .color(Color32::from_rgb(140, 170, 220)),
-                        );
-                        ui.monospace(RichText::new(&entry.message).color(color));
+                                .monospace()
+                                .color(theme::component_color(entry.component)),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&entry.message).monospace().color(theme::TEXT),
+                        )
+                        .truncate(),
+                    );
+                },
+            )
+            .response;
+        response
+            .interact(egui::Sense::click())
+            .on_hover_text("Click to open the full line")
+            .clicked()
+    }
+
+    /// Recompute the indices that pass the current filters.
+    fn rebuild_log_view(&mut self) {
+        let search = self.log_search.trim().to_ascii_lowercase();
+        let needle = search.as_str();
+        let tags = self.log_tags;
+        let filter = self.log_level_filter;
+        let show_debug = self.log_show_debug;
+        self.log_view.clear();
+        for (index, entry) in self.logs.iter().enumerate() {
+            if !filter.allows(entry.level, show_debug) || is_polling_line(&entry.message) {
+                continue;
+            }
+            if !tags[component_index(entry.component)] {
+                continue;
+            }
+            if !needle.is_empty()
+                && !mentions(&entry.message, needle)
+                && !mentions(entry.component.label(), needle)
+                && !mentions(entry.level.label(), needle)
+            {
+                continue;
+            }
+            self.log_view.push(index);
+        }
+        self.log_view_revision = self.log_revision;
+        self.log_filter_dirty = false;
+    }
+
+    /// Full text of the row clicked in the log view.
+    fn log_detail_window(&mut self, ctx: &egui::Context) {
+        let Some(entry) = self.log_detail.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Log entry")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&entry.clock).monospace().color(theme::MUTED));
+                    ui.label(
+                        RichText::new(entry.level.label())
+                            .monospace()
+                            .color(level_color(entry.level))
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!("[{}]", entry.component.label()))
+                            .monospace()
+                            .color(theme::component_color(entry.component)),
+                    );
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&entry.message).monospace()).wrap());
                     });
+                if ui.button("Copy line").clicked() {
+                    ctx.copy_text(logs::format_entry(&entry));
                 }
             });
+        if !open {
+            self.log_detail = None;
+        }
     }
 }
 
 impl Drop for FleasionApp {
     fn drop(&mut self) {
+        save_ui_state(self.log_collapsed, self.window_rect);
         // Restore before the proxy worker is dropped so the listener is still
         // alive while the system settings are put back.
         if let Err(error) = self.restore_system_proxy("application exit") {
@@ -3785,6 +4485,7 @@ impl Drop for FleasionApp {
 
 impl eframe::App for FleasionApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        save_ui_state(self.log_collapsed, self.window_rect);
         self.security_scan.cancel();
         if let Err(error) = self.restore_system_proxy("application exit") {
             self.push_log(
@@ -3865,34 +4566,47 @@ impl eframe::App for FleasionApp {
         // status strip and log feel live even when the UI is idle.
         ctx.request_repaint_after(Duration::from_millis(200));
 
-        egui::TopBottomPanel::top("dashboard_header").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.heading(crate::window_title());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.status_bar(ui);
-                });
+        // Remembered for the next start; only a real move or resize updates it.
+        if let Some(geometry) = viewport_geometry(ctx) {
+            let moved = self.window_rect.map_or(true, |old| {
+                (old[0] - geometry[0]).abs() > 0.5
+                    || (old[1] - geometry[1]).abs() > 0.5
+                    || (old[2] - geometry[2]).abs() > 0.5
+                    || (old[3] - geometry[3]).abs() > 0.5
             });
-            ui.add_space(4.0);
-            self.failure_banner(ui);
-            self.ca_self_test_banner(ui);
-            ui.horizontal_wrapped(|ui| {
-                for tab in DashboardTab::all() {
-                    if ui.selectable_label(self.tab == tab, tab.label()).clicked() {
-                        self.tab = tab;
-                    }
-                }
-            });
-            ui.add_space(4.0);
-        });
+            if moved {
+                self.window_rect = Some(geometry);
+            }
+        }
 
-        egui::TopBottomPanel::bottom("dashboard_log")
-            .resizable(true)
-            .default_height(190.0)
-            .min_height(90.0)
-            .show(ctx, |ui| self.log_panel(ui));
+        egui::TopBottomPanel::top("top_bar")
+            .exact_height(48.0)
+            .show(ctx, |ui| self.top_bar(ui));
+
+        egui::TopBottomPanel::top("tab_bar")
+            .exact_height(36.0)
+            .show(ctx, |ui| self.tab_bar(ui));
+
+        if self.log_collapsed {
+            egui::TopBottomPanel::bottom("dashboard_log")
+                .exact_height(32.0)
+                .show(ctx, |ui| self.log_header(ui));
+        } else {
+            // A quarter of the window at first; the divider sets the height after.
+            let default_height = (ctx.screen_rect().height() * 0.25).max(120.0);
+            egui::TopBottomPanel::bottom("dashboard_log")
+                .resizable(true)
+                .default_height(default_height)
+                .min_height(170.0)
+                .show(ctx, |ui| {
+                    self.log_header(ui);
+                    self.log_body(ui);
+                });
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            self.failure_banner(ui);
+            self.ca_failure_banner(ui);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -3901,6 +4615,7 @@ impl eframe::App for FleasionApp {
                     ui.add_space(12.0);
                 });
         });
+        self.ca_checks_window(ctx);
         self.modals(ctx);
     }
 }
@@ -3912,11 +4627,17 @@ pub fn run() -> eframe::Result<()> {
 
 /// Run the dashboard, optionally starting hidden in the menu bar.
 pub fn run_with_options(start_hidden: bool) -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(crate::window_title())
+        .with_inner_size([1100.0, 720.0])
+        .with_min_inner_size([860.0, 560.0]);
+    if let Some([x, y, width, height]) = load_window_rect() {
+        viewport = viewport
+            .with_inner_size([width.max(860.0), height.max(560.0)])
+            .with_position([x, y]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(crate::window_title())
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([760.0, 480.0]),
+        viewport,
         ..eframe::NativeOptions::default()
     };
     eframe::run_native(

@@ -5,7 +5,9 @@
 //! lasts for the session and re-enables the section even if the proxy is still
 //! off (`enabled or dismissed_for_session`).
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
+
+use crate::theme;
 
 /// Message shown by [`ProxyGate::show`] when the proxy is unavailable.
 pub const DISABLED_MESSAGE: &str =
@@ -55,17 +57,13 @@ impl ProxyGate {
         if !self.is_open(proxy_enabled) {
             let mut dismissed_now = false;
             egui::Frame::new()
-                .fill(Color32::from_rgb(38, 38, 44))
-                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(96, 96, 108)))
+                .fill(theme::RAISED)
+                .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
                 .inner_margin(egui::Margin::symmetric(16, 12))
                 .corner_radius(8)
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(DISABLED_MESSAGE)
-                                .strong()
-                                .color(Color32::from_rgb(238, 238, 242)),
-                        );
+                        ui.label(RichText::new(DISABLED_MESSAGE).strong().color(theme::TEXT));
                         ui.add_space(8.0);
                         if ui
                             .button(RichText::new(DISMISS_LABEL).strong())

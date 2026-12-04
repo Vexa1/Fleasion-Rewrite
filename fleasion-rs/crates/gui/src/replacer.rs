@@ -10,11 +10,13 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use fleasion_core::config_watch::{ConfigWatchEvent, ConfigWatcher, ImportFailure};
 use fleasion_core::configs::ConfigManager;
 use fleasion_core::{config_dir, APP_NAME};
 use serde_json::{json, Map, Value};
+
+use crate::theme;
 
 /// Where a replacement points, as detected from the replacement field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -860,68 +862,94 @@ impl ReplacerState {
     /// Draw the Replacer tab.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Replacer");
-        ui.label("Replacement profiles are JSON files under configs/. Enabled profiles apply together, later rules winning.");
-        ui.add_space(6.0);
-
+        ui.label(
+            RichText::new(
+                "Replacement profiles are JSON files under configs/. Enabled profiles apply \
+                 together, later rules winning.",
+            )
+            .weak(),
+        );
         self.notice_ui(ui);
-        self.configs_ui(ui);
-        ui.separator();
-        self.rules_ui(ui);
-        ui.separator();
-        self.editor_ui(ui);
-        ui.separator();
-        self.transfer_ui(ui);
+        theme::section(ui, "Profiles", |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("replacer_profiles_scroll")
+                .show(ui, |ui| self.configs_ui(ui));
+        });
+        theme::section(ui, "Rules", |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("replacer_rules_scroll")
+                .show(ui, |ui| self.rules_ui(ui));
+        });
+        theme::section(ui, "Add / edit rule", |ui| self.editor_ui(ui));
+        theme::section(ui, "Import / export", |ui| self.transfer_ui(ui));
     }
 
     fn notice_ui(&mut self, ui: &mut egui::Ui) {
         if let Some((error, message)) = &self.notice {
-            let color = if *error {
-                Color32::from_rgb(235, 120, 120)
-            } else {
-                Color32::from_rgb(120, 200, 130)
-            };
+            let color = if *error { theme::ERROR } else { theme::SUCCESS };
             ui.colored_label(color, message);
             ui.add_space(4.0);
         }
     }
 
     fn configs_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Configuration profiles").strong());
         let configs = self.configs.clone();
-        egui::ScrollArea::vertical()
-            .id_salt("replacer_configs")
-            .max_height(130.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for name in &configs {
-                    ui.horizontal(|ui| {
+        if configs.is_empty() {
+            theme::empty_state(
+                ui,
+                "No profiles yet. Create one below, import one, or press Reload.",
+            );
+        } else {
+            let widths =
+                theme::table_header(ui, "replacer_profiles", &["On", "Profile"], &[46.0, 340.0]);
+            let mut toggle = None;
+            let mut select = None;
+            egui::ScrollArea::vertical()
+                .id_salt("replacer_configs")
+                .max_height(120.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (position, name) in configs.iter().enumerate() {
                         let mut enabled = self.enabled.contains(name);
-                        if ui.checkbox(&mut enabled, "").changed() {
-                            if let Err(error) = self.manager.toggle_config_enabled(name) {
-                                self.set_notice(true, error.to_string());
-                            }
-                            self.enabled = self.manager.enabled_configs();
-                        }
-                        let label = format!(
-                            "{}{}",
-                            name,
-                            if self.selected_config == *name {
-                                "  (selected)"
-                            } else {
-                                ""
-                            }
+                        theme::table_row(
+                            ui,
+                            &widths,
+                            position % 2 == 1,
+                            self.selected_config == *name,
+                            |ui, widths| {
+                                theme::cell(ui, widths[0], |ui| {
+                                    if ui
+                                        .checkbox(&mut enabled, "")
+                                        .on_hover_text(
+                                            "Apply this profile together with the others",
+                                        )
+                                        .changed()
+                                    {
+                                        toggle = Some(name.clone());
+                                    }
+                                });
+                                theme::cell(ui, widths[1], |ui| {
+                                    if ui
+                                        .selectable_label(self.selected_config == *name, name)
+                                        .on_hover_text("Select this profile for the rule editor")
+                                        .clicked()
+                                    {
+                                        select = Some(name.clone());
+                                    }
+                                });
+                            },
                         );
-                        if ui
-                            .selectable_label(self.selected_config == *name, label)
-                            .clicked()
-                        {
-                            self.select_config(name);
-                        }
-                    });
+                    }
+                });
+            if let Some(name) = toggle {
+                if let Err(error) = self.manager.toggle_config_enabled(&name) {
+                    self.set_notice(true, error.to_string());
                 }
-            });
-        if self.selected_config.is_empty() {
-            ui.label("No profiles yet.");
+                self.enabled = self.manager.enabled_configs();
+            }
+            if let Some(name) = select {
+                self.select_config(&name);
+            }
         }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -967,72 +995,98 @@ impl ReplacerState {
     }
 
     fn rules_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Rules").strong());
-            ui.label(format!(
+        ui.label(
+            RichText::new(format!(
                 "{} profile(s), {} ID(s)",
                 count_profiles(&self.rules),
                 count_ids(&self.rules)
-            ));
-        });
+            ))
+            .weak(),
+        );
         if self.rules.is_empty() {
-            ui.label("This profile has no rules yet.");
+            theme::empty_state(
+                ui,
+                "This profile has no rules yet. Add one in the card below.",
+            );
             return;
         }
         let mut rows = Vec::new();
         flatten_rows(&self.rules, 0, &mut Vec::new(), &mut rows);
+        let widths = theme::table_header(
+            ui,
+            "replacer_rules",
+            &["On", "Name", "IDs", "Mode", "Replace with"],
+            &[46.0, 300.0, 80.0, 90.0, 240.0],
+        );
+        let mut toggled = Vec::new();
+        let mut selected = None;
         egui::ScrollArea::vertical()
             .id_salt("replacer_rules")
-            .max_height(220.0)
+            .max_height(240.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                egui::Grid::new("replacer_rule_grid")
-                    .num_columns(5)
-                    .spacing([10.0, 4.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("On").strong());
-                        ui.label(RichText::new("Name").strong());
-                        ui.label(RichText::new("IDs").strong());
-                        ui.label(RichText::new("Mode").strong());
-                        ui.label(RichText::new("Replace with").strong());
-                        ui.end_row();
-                    });
-                for row in rows {
-                    ui.horizontal(|ui| {
-                        if row.is_group {
-                            ui.label("");
+                for (position, row) in rows.iter().enumerate() {
+                    let is_selected = self.selected_rule.as_deref() == Some(row.path.as_slice());
+                    theme::table_row(ui, &widths, position % 2 == 1, is_selected, |ui, widths| {
+                        theme::cell(ui, widths[0], |ui| {
+                            if row.is_group {
+                                return;
+                            }
+                            let mut enabled = row.enabled;
+                            if ui
+                                .checkbox(&mut enabled, "")
+                                .on_hover_text("Enable or disable this rule")
+                                .changed()
+                            {
+                                toggled.push(row.path.clone());
+                            }
+                        });
+                        theme::cell(ui, widths[1], |ui| {
                             ui.add_space(row.depth as f32 * 14.0);
-                            ui.label(RichText::new(format!("📁 {}", row.name)).strong());
-                            ui.label(format!("{} IDs", row.id_count));
-                            ui.label(&row.mode);
-                            ui.label(&row.replacement);
-                            return;
-                        }
-                        let mut enabled = row.enabled;
-                        if ui
-                            .checkbox(&mut enabled, "")
-                            .on_hover_text("Enable or disable this rule")
-                            .changed()
-                        {
-                            self.toggle_rule(&row.path);
-                        }
-                        ui.add_space(row.depth as f32 * 14.0);
-                        let selected = self.selected_rule.as_deref() == Some(row.path.as_slice());
-                        let label = format!("{}  ({} IDs)", row.name, row.id_count);
-                        if ui.selectable_label(selected, label).clicked() {
-                            self.selected_rule = Some(row.path.clone());
-                            self.load_selected_into_form();
-                        }
-                        ui.label(&row.mode);
-                        ui.label(&row.replacement);
+                            let label = if row.is_group {
+                                format!("📁 {}", row.name)
+                            } else {
+                                format!("{}  ({} IDs)", row.name, row.id_count)
+                            };
+                            if row.is_group {
+                                ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
+                            } else if ui
+                                .selectable_label(is_selected, label)
+                                .on_hover_text("Load this rule into the editor")
+                                .clicked()
+                            {
+                                selected = Some(row.path.clone());
+                            }
+                        });
+                        theme::cell(ui, widths[2], |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(row.id_count.to_string()).monospace().weak(),
+                                )
+                                .truncate(),
+                            );
+                        });
+                        theme::cell(ui, widths[3], |ui| {
+                            ui.add(egui::Label::new(RichText::new(&row.mode)).truncate());
+                        });
+                        theme::cell(ui, widths[4], |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&row.replacement).weak()).truncate(),
+                            );
+                        });
                     });
                 }
             });
+        for path in toggled {
+            self.toggle_rule(&path);
+        }
+        if let Some(path) = selected {
+            self.selected_rule = Some(path);
+            self.load_selected_into_form();
+        }
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Add / edit profile").strong());
         egui::Grid::new("replacer_editor")
             .num_columns(2)
             .spacing([10.0, 6.0])
@@ -1094,7 +1148,7 @@ impl ReplacerState {
     }
 
     fn transfer_ui(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("Import / export", |ui| {
+        {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Import JSON");
                 ui.add(
@@ -1122,7 +1176,7 @@ impl ReplacerState {
                 APP_NAME,
                 self.manager.configs_dir().display()
             ));
-        });
+        }
     }
 }
 
