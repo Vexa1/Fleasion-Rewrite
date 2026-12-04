@@ -80,6 +80,7 @@ pub use root_helper::{
 pub use rosemary::{
     managed_launch_plan, managed_prefix_directory, rosemary_environment, PinnedBuild,
 };
+pub mod launch_diagnostics;
 pub mod launch_guard;
 
 pub use launch_guard::LaunchSettingsGuard;

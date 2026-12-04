@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::cert_bundle;
 use crate::env_proxy::{self, EnvProxyBackend};
+use crate::launch_diagnostics;
 use crate::links::{self, RobloxLaunchUri};
 use crate::patcher::RobloxPatcher;
 
@@ -279,6 +280,9 @@ impl EnvProxyLauncher {
         let resources =
             resources_for_app(&app).ok_or_else(|| EnvProxyError::NoResourceRoot(app.clone()))?;
         self.patch(&resources)?;
+        // Record what Roblox will see, after this pass wrote it and before the
+        // Player starts, so the log shows whether trust preceded the first fetch
+        launch_diagnostics::log(&self.patcher);
         // A launch URI is reason enough to override the single-relaunch window.
         if !self.claim_relaunch(target.is_some()) {
             return Ok(LaunchOutcome::AlreadyHandled);

@@ -2280,6 +2280,46 @@ impl FleasionApp {
         }
     }
 
+    /// Record the trust state Roblox will see, before it starts.
+    ///
+    /// Every startup settings file the patch pass wrote is re-read for
+    /// `DFFlagHttpUseEmbeddedCaCerts`, and every `ssl/cacert.pem` the Player
+    /// might read is checked for the proxy CA fingerprint, so the next launch
+    /// log shows whether trust was in place before the first settings fetch
+    #[cfg(target_os = "macos")]
+    fn log_launch_trust_record(&mut self) {
+        let patcher = match self.launch_trust_patcher() {
+            Ok(patcher) => patcher,
+            Err(error) => {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!("Pre-launch trust record unavailable, {error}"),
+                );
+                return;
+            }
+        };
+        let record = fleasion_platform_macos::launch_diagnostics::record(&patcher);
+        let level = if record.complete() {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        };
+        for line in record.lines() {
+            self.push_log(level, line);
+        }
+    }
+
+    /// Patcher for the pre-launch checks: the watcher's, or a fresh one
+    #[cfg(target_os = "macos")]
+    fn launch_trust_patcher(&self) -> Result<Arc<RobloxPatcher>, String> {
+        if let Some(state) = self.roblox_ca_watcher.as_ref() {
+            return Ok(Arc::clone(&state.patcher));
+        }
+        CertificateAuthority::ensure_default()
+            .map(|ca| Arc::new(RobloxPatcher::new(ca.certificate_pem().to_owned())))
+            .map_err(|error| format!("the proxy CA is unavailable: {error}"))
+    }
+
     /// Watch the startup settings while this launch starts.
     ///
     /// AppleBlox deletes and recreates `Contents/MacOS/ClientSettings` just
@@ -2288,18 +2328,15 @@ impl FleasionApp {
     /// polls for 25 ms changes during the launch window; this is that guard.
     #[cfg(target_os = "macos")]
     fn start_launch_settings_guard(&mut self) {
-        let patcher = match self.roblox_ca_watcher.as_ref() {
-            Some(state) => Arc::clone(&state.patcher),
-            None => match CertificateAuthority::ensure_default() {
-                Ok(ca) => Arc::new(RobloxPatcher::new(ca.certificate_pem().to_owned())),
-                Err(error) => {
-                    self.push_log(
-                        LogLevel::Warn,
-                        format!("The launch settings guard could not load the proxy CA: {error}"),
-                    );
-                    return;
-                }
-            },
+        let patcher = match self.launch_trust_patcher() {
+            Ok(patcher) => patcher,
+            Err(error) => {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!("The launch settings guard could not load the proxy CA, {error}"),
+                );
+                return;
+            }
         };
         self.launch_settings_guard =
             Some(fleasion_platform_macos::LaunchSettingsGuard::start(patcher));
@@ -2427,6 +2464,7 @@ impl FleasionApp {
 
         #[cfg(target_os = "macos")]
         {
+            self.log_launch_trust_record();
             let system_proxy = self.settings.proxy_mode() == "system_proxy";
             if system_proxy && self.system_proxy_session.is_none() {
                 self.report_integration_failure(
