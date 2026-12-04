@@ -269,6 +269,7 @@ pub struct RunningProxy {
     local_addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     accept: Option<JoinHandle<Result<(), ProxyError>>>,
+    signer: Arc<std::sync::RwLock<Arc<CertificateAuthority>>>,
 }
 
 impl RunningProxy {
@@ -283,6 +284,23 @@ impl RunningProxy {
     #[must_use]
     pub fn port(&self) -> u16 {
         self.local_addr.port()
+    }
+
+    /// Swap the CA the listener signs leaves with.
+    ///
+    /// The listener loads its CA once at start; a CA regenerated afterwards
+    /// (Reset certificates, or a CA replaced on disk) would otherwise keep
+    /// signing with the old key while every bundle trusts the new certificate,
+    /// which a client reports as `BadSignature`. The new CA brings its own empty
+    /// leaf cache, so nothing signed by the old key can be served again.
+    pub fn reload_ca(&self, ca: Arc<CertificateAuthority>) {
+        let mut slot = self
+            .signer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Arc::clone(&ca);
+        drop(slot);
+        ca.log_signer("Proxy signer reloaded");
     }
 
     /// Stop accepting, close the listener and wait for in-flight connections.
@@ -331,11 +349,15 @@ pub async fn start(
         config.connect_timeout.as_millis(),
         config.tls_handshake_timeout.as_millis()
     );
+    // The signer can be replaced while the listener runs, so the CA lives
+    // behind a lock shared with `RunningProxy::reload_ca`.
+    ca.log_signer("Proxy start");
+    let signer = Arc::new(std::sync::RwLock::new(ca));
     let (shutdown, mut shutdown_rx) = watch::channel(false);
     let grace = config.shutdown_grace;
     let tasks: Arc<Mutex<JoinSet<()>>> = Arc::new(Mutex::new(JoinSet::new()));
     let context = Context {
-        ca,
+        ca: Arc::clone(&signer),
         // The configured version is fixed for this run; per-host switches live
         // in the shared state and outlive individual connections.
         tls_state: Arc::new(InterceptTlsState::new(config.intercept_tls_version)),
@@ -389,12 +411,13 @@ pub async fn start(
         local_addr,
         shutdown,
         accept: Some(accept),
+        signer,
     })
 }
 
 #[derive(Clone)]
 struct Context {
-    ca: Arc<CertificateAuthority>,
+    ca: Arc<std::sync::RwLock<Arc<CertificateAuthority>>>,
     config: Arc<ProxyConfig>,
     client_config: Arc<rustls::ClientConfig>,
     tls_state: Arc<InterceptTlsState>,
@@ -609,7 +632,14 @@ impl Context {
         // A host that rejected the certificate twice is pinned to the other
         // version, so this lookup decides what this connection offers.
         let policy = self.tls_state.version_for(&host);
-        let server_config = match tls::server_config_with_version(&self.ca, &host, policy) {
+        // Read the current signer: a reload between connections must apply to
+        // the very next handshake.
+        let ca = self
+            .ca
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let server_config = match tls::server_config_with_version(&ca, &host, policy) {
             Ok(config) => config,
             Err(error) => {
                 fleasion_core::flog!(
@@ -642,10 +672,14 @@ impl Context {
                 let cipher = diag::cipher_name(connection.negotiated_cipher_suite());
                 negotiated = connection.protocol_version();
                 let policy_label = policy.label();
+                let leaf_issuer = ca.cached_leaf_for_host(&host).map_or_else(
+                    || ca.fingerprint_sha256(),
+                    |leaf| leaf.ca_fingerprint().to_owned(),
+                );
                 fleasion_core::flog!(
                     info,
                     Tls,
-                    "TLS handshake OK for {host}:{port} from {peer}; SNI {sni}; ALPN {alpn}; {version}; cipher {cipher}; intercept TLS {policy_label}; {elapsed} ms"
+                    "TLS handshake OK for {host}:{port} from {peer}; SNI {sni}; ALPN {alpn}; {version}; cipher {cipher}; intercept TLS {policy_label}; leaf issuer {leaf_issuer}; {elapsed} ms"
                 );
                 session
             }

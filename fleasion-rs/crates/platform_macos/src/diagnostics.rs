@@ -327,6 +327,82 @@ fn audit_install(
     }
 }
 
+/// Log the CA the proxy signs with and every copy trust depends on.
+///
+/// Printed at proxy start and after a reset: the signer fingerprint, the
+/// certificate and signing-key public-key fingerprints, the CA in every managed
+/// `ssl/cacert.pem` and the CA in the login keychain, each marked `match` or
+/// `MISMATCH` against the signer.
+pub fn log_trust_chain(ca: &CertificateAuthority) {
+    ca.log_signer("Trust chain");
+    let expected = ca.fingerprint_sha256();
+    let patcher = crate::patcher::RobloxPatcher::new(ca.certificate_pem().to_owned());
+    let bundles = patcher.cacert_paths();
+    if bundles.is_empty() {
+        fleasion_core::flog!(
+            warn,
+            Cert,
+            "Trust chain: no ssl/cacert.pem was found to check"
+        );
+    }
+    for path in bundles {
+        let found = std::fs::read_to_string(&path)
+            .map(|bundle| cert_bundle::fleasion_ca_fingerprints(&bundle))
+            .unwrap_or_default();
+        if found.is_empty() {
+            fleasion_core::flog!(
+                warn,
+                Cert,
+                "Trust chain: no Fleasion CA in {}",
+                path.display()
+            );
+            continue;
+        }
+        for fingerprint in found {
+            fleasion_core::flog!(
+                info,
+                Cert,
+                "Trust chain: {} holds CA {fingerprint} ({})",
+                path.display(),
+                if fingerprint == expected {
+                    "match"
+                } else {
+                    "MISMATCH"
+                }
+            );
+        }
+    }
+    match keychain::login_keychain() {
+        Some(keychain) => {
+            let stored = keychain::stored_certificates(&keychain);
+            if stored.is_empty() {
+                fleasion_core::flog!(
+                    warn,
+                    Cert,
+                    "Trust chain: no Fleasion CA in {}",
+                    keychain.display()
+                );
+            }
+            for entry in stored {
+                let fingerprint = cert_bundle::pem_fingerprint(&entry.pem)
+                    .unwrap_or_else(|| "unreadable".to_owned());
+                fleasion_core::flog!(
+                    info,
+                    Cert,
+                    "Trust chain: {} holds CA {fingerprint} ({})",
+                    keychain.display(),
+                    if fingerprint == expected {
+                        "match"
+                    } else {
+                        "MISMATCH"
+                    }
+                );
+            }
+        }
+        None => fleasion_core::flog!(warn, Cert, "Trust chain: the login keychain was not found"),
+    }
+}
+
 fn audit_keychain(audit: &mut Audit, expected: Option<&str>) {
     let Some(keychain_path) = keychain::login_keychain() else {
         audit.keychain_warn("Login keychain: not found");

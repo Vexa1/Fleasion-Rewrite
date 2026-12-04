@@ -12,11 +12,12 @@
 //!   through the local proxy and completes a handshake trusting **only** the CA
 //!   read back from Roblox's bundle;
 //! * `/usr/bin/openssl` (LibreSSL on macOS 10.15) runs
-//!   `verify -purpose sslserver -verify_hostname <host>` against the same bundle
-//!   and the leaf file the proxy serves;
-//! * `/usr/bin/curl` fetches `https://<host>/` through the proxy with `--cacert`
-//!   pointing at the patched bundle and no other trust anchor, which is the
-//!   whole path Roblox takes.
+//!   `verify -CAfile <bundle> -purpose sslserver -untrusted <ca.crt> <leaf.crt>`
+//!   and checks the hostname separately from the leaf's SAN in
+//!   `openssl x509 -text -noout`, because LibreSSL has no `-verify_hostname`;
+//! * `/usr/bin/curl` fetches `https://<host>/` through the proxy for every host
+//!   with `--cacert` pointing at the patched bundle and no other trust anchor,
+//!   which is the whole path Roblox takes.
 //!
 //! The full output of every tool is logged: a LibreSSL error text is what
 //! identifies a certificate it dislikes, and rustls accepting a certificate
@@ -190,6 +191,16 @@ impl CaSelfTest {
     #[must_use]
     pub fn all_hosts_passed(&self) -> bool {
         !self.hosts.is_empty() && self.hosts.iter().all(HostCheck::all_passed)
+    }
+
+    /// Whether any client rejected the certificate on any host.
+    ///
+    /// A skip does not count: a missing tool says nothing about the
+    /// certificate, and resetting for it would only churn the CA. This is the
+    /// condition the automatic reset runs on.
+    #[must_use]
+    pub fn any_failed(&self) -> bool {
+        self.hosts.iter().any(HostCheck::failed)
     }
 
     /// One-line summary for the dashboard log.
@@ -416,7 +427,13 @@ fn run_ca_self_test_inner(
 
         check.openssl = match (leaves, &bundle) {
             (Some(ca), Some(bundle)) => match ca.leaf_for_host(host) {
-                Ok(leaf) => openssl_verify(host, bundle, leaf.certificate_path(), &mut lines),
+                Ok(leaf) => openssl_verify(
+                    host,
+                    bundle,
+                    &ca.certificate_path(),
+                    leaf.certificate_path(),
+                    &mut lines,
+                ),
                 Err(error) => {
                     CheckResult::Skipped(format!("the leaf could not be prepared: {error}"))
                 }
@@ -427,15 +444,12 @@ fn run_ca_self_test_inner(
             (_, None) => CheckResult::Skipped("no patched cacert.pem was found".to_owned()),
         };
 
-        check.curl = if LAUNCH_CRITICAL_HOSTS.contains(&host) {
-            match &bundle {
-                Some(bundle) => curl_through_proxy(host, proxy_addr, bundle, &mut lines),
-                None => CheckResult::Skipped("no patched cacert.pem was found".to_owned()),
-            }
-        } else {
-            // Two requests are enough to prove curl (and its LibreSSL) accepts
-            // the chain; the other hosts are covered by rustls and openssl
-            CheckResult::Skipped("curl runs for the launch-critical hosts only".to_owned())
+        // Every intercepted host goes through curl: it is the only check that
+        // exercises the whole path Roblox takes (CONNECT, TLS, HTTP), and a host
+        // that fails here cannot be explained by a missing tool.
+        check.curl = match &bundle {
+            Some(bundle) => curl_through_proxy(host, proxy_addr, bundle, &mut lines),
+            None => CheckResult::Skipped("no patched cacert.pem was found".to_owned()),
         };
 
         report.hosts.push(check);
@@ -473,25 +487,37 @@ fn dump_certificate(lines: &mut Vec<String>, label: &str, path: &Path) {
     }
 }
 
-/// `openssl verify -purpose sslserver -verify_hostname <host>` against the
-/// patched bundle, the check LibreSSL performs for a TLS server certificate.
-fn openssl_verify(host: &str, bundle: &Path, leaf: &Path, lines: &mut Vec<String>) -> CheckResult {
-    let bundle = bundle.to_string_lossy().into_owned();
-    let leaf = leaf.to_string_lossy().into_owned();
+/// Verify the served leaf with LibreSSL, then check its SAN by hand.
+///
+/// `-verify_hostname` is deliberately absent: the `/usr/bin/openssl` on macOS
+/// 10.15 is LibreSSL, which does not know the option and answers with its
+/// `usage:` text, so every host failed before verifying anything. The hostname
+/// is read from `openssl x509 -text -noout` instead, which both LibreSSL and
+/// OpenSSL print in the same shape.
+fn openssl_verify(
+    host: &str,
+    bundle: &Path,
+    ca_cert: &Path,
+    leaf: &Path,
+    lines: &mut Vec<String>,
+) -> CheckResult {
+    let bundle_text = bundle.to_string_lossy().into_owned();
+    let ca_text = ca_cert.to_string_lossy().into_owned();
+    let leaf_text = leaf.to_string_lossy().into_owned();
     lines.push(format!(
-        "openssl verify for {host}: -CAfile {bundle} -purpose sslserver -verify_hostname {host} {leaf}"
+        "openssl verify for {host}: -CAfile {bundle_text} -purpose sslserver -untrusted {ca_text} {leaf_text}"
     ));
-    let output = match commands::run(
+    let verify = match commands::run(
         OPENSSL,
         &[
             "verify",
             "-CAfile",
-            &bundle,
+            &bundle_text,
             "-purpose",
             "sslserver",
-            "-verify_hostname",
-            host,
-            &leaf,
+            "-untrusted",
+            &ca_text,
+            &leaf_text,
         ],
     ) {
         Ok(output) => output,
@@ -501,19 +527,76 @@ fn openssl_verify(host: &str, bundle: &Path, leaf: &Path, lines: &mut Vec<String
             return CheckResult::Skipped(reason);
         }
     };
+    let output = tool_output(&verify);
+    for line in &output {
+        lines.push(format!("  {line}"));
+    }
+    let chain = if verify.status.success() {
+        Ok(())
+    } else {
+        Err(first_error(&output, verify.status))
+    };
+
+    let san = openssl_san_check(host, &leaf_text, lines);
+    match (chain, san) {
+        (Ok(()), Ok(())) => CheckResult::Passed,
+        (Err(chain), Ok(())) => CheckResult::Failed(format!("openssl verify: {chain}")),
+        (Ok(()), Err(san)) => CheckResult::Failed(format!("the leaf does not cover {host}: {san}")),
+        (Err(chain), Err(san)) => {
+            CheckResult::Failed(format!("openssl verify: {chain}; SAN: {san}"))
+        }
+    }
+}
+
+/// The first non-empty line of a tool's output, or its exit status.
+fn first_error(output: &[String], status: std::process::ExitStatus) -> String {
+    output
+        .iter()
+        .find(|line| !line.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| commands::describe_status(&status))
+}
+
+/// Read the leaf's SAN list from `openssl x509 -text -noout` and match `host`.
+fn openssl_san_check(host: &str, leaf: &str, lines: &mut Vec<String>) -> Result<(), String> {
+    lines.push(format!(
+        "openssl x509 -text -noout (SAN check for {host}): {leaf}"
+    ));
+    let output = commands::run(OPENSSL, &["x509", "-text", "-noout", "-in", leaf])
+        .map_err(|error| format!("openssl could not run: {error}"))?;
     let text = tool_output(&output);
     for line in &text {
         lines.push(format!("  {line}"));
     }
-    if output.status.success() {
-        return CheckResult::Passed;
+    if !output.status.success() {
+        return Err(first_error(&text, output.status));
     }
-    let reason = text
-        .iter()
-        .find(|line| !line.trim().is_empty())
-        .cloned()
-        .unwrap_or_else(|| commands::describe_status(&output.status));
-    CheckResult::Failed(reason)
+    let names = san_names(&text);
+    if names.is_empty() {
+        return Err("the leaf has no SAN entry".to_owned());
+    }
+    if names.iter().any(|name| name.eq_ignore_ascii_case(host)) {
+        return Ok(());
+    }
+    Err(format!("its SAN is {}", names.join(", ")))
+}
+
+/// Every distinct `DNS:` name in `openssl x509` text output.
+fn san_names(lines: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in lines {
+        for part in line.split("DNS:").skip(1) {
+            let name = part
+                .split([',', ' ', ')'])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if !name.is_empty() && !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
 }
 
 /// One `curl` request through the proxy trusting only the patched bundle.
@@ -654,7 +737,7 @@ mod tests {
                 "clientsettings.roblox.com",
                 CheckResult::Passed,
                 CheckResult::Passed,
-                CheckResult::Skipped("curl runs for the launch-critical hosts only".to_owned()),
+                CheckResult::Skipped("no patched cacert.pem was found".to_owned()),
             ),
             result(
                 "clientsettingscdn.roblox.com",
@@ -695,11 +778,11 @@ mod tests {
             "apis.roblox.com",
             CheckResult::Passed,
             CheckResult::Failed("leaf: C = US".to_owned()),
-            CheckResult::Skipped("curl runs for the launch-critical hosts only".to_owned()),
+            CheckResult::Skipped("no patched cacert.pem was found".to_owned()),
         );
         assert_eq!(
             check.line(),
-            "apis.roblox.com: rustls PASS, openssl FAIL (leaf: C = US), curl SKIP (curl runs for the launch-critical hosts only)"
+            "apis.roblox.com: rustls PASS, openssl FAIL (leaf: C = US), curl SKIP (no patched cacert.pem was found)"
         );
         assert!(check.failed());
         assert!(!result(
@@ -718,6 +801,39 @@ mod tests {
         assert_eq!(CheckResult::Skipped("x".to_owned()).label(), "SKIP");
         assert_eq!(CheckResult::Passed.detail(), None);
         assert_eq!(CheckResult::Failed("x".to_owned()).detail(), Some("x"));
+    }
+
+    #[test]
+    fn san_names_reads_every_dns_entry() {
+        let text = vec![
+            "            X509v3 Subject Alternative Name:".to_owned(),
+            "                DNS:clientsettings.roblox.com, DNS:clientsettingscdn.roblox.com"
+                .to_owned(),
+            "    Signature Algorithm: sha256WithRSAEncryption".to_owned(),
+        ];
+        assert_eq!(
+            san_names(&text),
+            vec![
+                "clientsettings.roblox.com".to_owned(),
+                "clientsettingscdn.roblox.com".to_owned()
+            ]
+        );
+        let empty: Vec<String> = Vec::new();
+        assert!(san_names(&empty).is_empty());
+    }
+
+    #[test]
+    fn skips_do_not_trigger_a_reset() {
+        let mut skipped = report(vec![result(
+            "apis.roblox.com",
+            CheckResult::Passed,
+            CheckResult::Skipped("openssl is not installed".to_owned()),
+            CheckResult::Skipped("openssl is not installed".to_owned()),
+        )]);
+        assert!(!skipped.any_failed(), "a skip is not a failure");
+
+        skipped.hosts[0].openssl = CheckResult::Failed("leaf: C = US".to_owned());
+        assert!(skipped.any_failed(), "a real failure must reset");
     }
 
     #[test]

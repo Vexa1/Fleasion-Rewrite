@@ -185,6 +185,8 @@ pub struct HostCertificate {
     key_der: Vec<u8>,
     cert_path: PathBuf,
     key_path: PathBuf,
+    /// SHA-256 of the CA certificate that issued this leaf.
+    ca_fingerprint: String,
 }
 
 impl HostCertificate {
@@ -229,6 +231,16 @@ impl HostCertificate {
     pub fn private_key_path(&self) -> &Path {
         &self.key_path
     }
+
+    /// SHA-256 of the CA certificate that issued this leaf.
+    ///
+    /// Served in the handshake log and compared with the loaded CA before a
+    /// cached leaf is reused, so a leaf from an older CA can never be served
+    /// under a newer one.
+    #[must_use]
+    pub fn ca_fingerprint(&self) -> &str {
+        &self.ca_fingerprint
+    }
 }
 
 /// The local root CA, plus the leaf certificates it has issued.
@@ -245,6 +257,12 @@ pub struct CertificateAuthority {
     issuer: Certificate,
     key_pair: KeyPair,
     generated: bool,
+    /// SHA-256 of the CA certificate (the value in every trust store).
+    fingerprint: String,
+    /// SHA-256 of the certificate's SubjectPublicKeyInfo.
+    ca_public_key_fingerprint: String,
+    /// SHA-256 of the private key's public half, encoded the same way.
+    signing_key_fingerprint: String,
     leaves: Mutex<HashMap<String, Arc<HostCertificate>>>,
 }
 
@@ -279,6 +297,7 @@ impl CertificateAuthority {
             // A leaf cached next to a CA that was replaced in place cannot be
             // served: its authority key identifier points at the old CA
             ca.purge_stale_leaves();
+            ca.log_signer("CA loaded");
             return Ok(ca);
         }
         let ca = Self::generate(&dir)?;
@@ -289,8 +308,15 @@ impl CertificateAuthority {
             ca.certificate_path().display(),
             ca.fingerprint_sha256()
         );
-        // Every leaf in the folder was signed by the CA this one replaced
-        ca.purge_stale_leaves();
+        // Every leaf in the folder was signed by the CA this one replaced, so
+        // drop the in-memory cache and the files before anything can serve one
+        let removed = ca.reset_leaf_cache();
+        fleasion_core::flog!(
+            info,
+            Cert,
+            "A new CA was generated; cleared its leaf cache and deleted {removed} cached leaf file(s)"
+        );
+        ca.log_signer("CA generated");
         Ok(ca)
     }
 
@@ -322,7 +348,50 @@ impl CertificateAuthority {
     /// logged whenever the CA is installed into a Roblox bundle or keychain.
     #[must_use]
     pub fn fingerprint_sha256(&self) -> String {
-        fingerprint_sha256_der(&self.cert_der)
+        self.fingerprint.clone()
+    }
+
+    /// SHA-256 of the certificate's SubjectPublicKeyInfo.
+    #[must_use]
+    pub fn ca_public_key_fingerprint(&self) -> &str {
+        &self.ca_public_key_fingerprint
+    }
+
+    /// SHA-256 of the private key's public half, encoded as SubjectPublicKeyInfo.
+    #[must_use]
+    pub fn signing_key_fingerprint(&self) -> &str {
+        &self.signing_key_fingerprint
+    }
+
+    /// Whether the certificate and the private key carry the same public key.
+    #[must_use]
+    pub fn key_pair_matches(&self) -> bool {
+        self.ca_public_key_fingerprint == self.signing_key_fingerprint
+    }
+
+    /// Log the signer identity, so a mismatch between what is served and what
+    /// the bundles trust is visible on one line.
+    pub fn log_signer(&self, context: &str) {
+        fleasion_core::flog!(
+            info,
+            Cert,
+            "{context}: CA certificate SHA-256 {}; cert public-key SHA-256 {}; signing-key SHA-256 {}; pair match {}; {} cached leaf(s); {}",
+            self.fingerprint,
+            self.ca_public_key_fingerprint,
+            self.signing_key_fingerprint,
+            self.key_pair_matches(),
+            self.cached_leaf_count(),
+            self.certificate_path().display()
+        );
+    }
+
+    /// Number of leaves held in the in-memory cache.
+    #[must_use]
+    pub fn cached_leaf_count(&self) -> usize {
+        self.leaves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Whether this CA was minted by [`Self::ensure`] instead of loaded from
@@ -447,7 +516,8 @@ impl CertificateAuthority {
                 Some(_) => "its authority key identifier is not this CA's".to_owned(),
                 None => "it could not be read as a certificate".to_owned(),
             };
-            for target in [&path, &key_path] {
+            let issuer_path = issuer_sidecar_path(&path);
+            for target in [&path, &key_path, &issuer_path] {
                 match fs::remove_file(target) {
                     Ok(()) => removed.push(target.clone()),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -484,6 +554,53 @@ impl CertificateAuthority {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         leaves.clear();
+    }
+
+    /// Forget every cached leaf and delete the leaf files on disk.
+    ///
+    /// A regenerated CA must never serve a leaf that another CA signed, and the
+    /// files are the only thing a restarted process would reuse, so both are
+    /// dropped together. The CA certificate and key are kept.
+    ///
+    /// Returns how many files were deleted.
+    pub fn reset_leaf_cache(&self) -> usize {
+        self.clear_leaf_cache();
+        let ca_cert = self.certificate_path();
+        let ca_key = self.private_key_path();
+        let mut removed = 0;
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return removed;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path == ca_cert || path == ca_key {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if !(name.ends_with(".crt") || name.ends_with(".key") || name.ends_with(".crt.issuer"))
+            {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(error) => fleasion_core::flog!(
+                    error,
+                    Cert,
+                    "Could not delete the cached leaf file {}: {error}",
+                    path.display()
+                ),
+            }
+        }
+        fleasion_core::flog!(
+            info,
+            Cert,
+            "Cleared the in-memory leaf cache and deleted {removed} cached leaf file(s) in {}",
+            self.dir.display()
+        );
+        removed
     }
 
     fn leaf_paths(&self, host: &str) -> (PathBuf, PathBuf) {
@@ -549,7 +666,22 @@ impl CertificateAuthority {
         // the certificate, have enough validity left and carry a key id. A CA
         // left over from the old ECDSA build fails the RSA parse above, so it
         // is replaced rather than kept next to an RSA leaf.
-        if parsed.spki_der != private_spki(&private) {
+        let key_spki = private_spki(&private);
+        if parsed.spki_der != key_spki {
+            // The two files are only ever written together; a pair that does not
+            // match means one of them is from another generation (an interrupted
+            // write or a leftover from an older build). Log it, then let
+            // `ensure` regenerate both instead of signing with a key that no
+            // bundle trusts.
+            fleasion_core::flog!(
+                warn,
+                Cert,
+                "CA certificate {} does not match the private key {}: certificate public-key SHA-256 {} vs key public-key SHA-256 {}; regenerating both",
+                cert_path.display(),
+                key_path.display(),
+                fingerprint_sha256_der(&parsed.spki_der),
+                fingerprint_sha256_der(&key_spki)
+            );
             return Ok(None);
         }
         if parsed.key_id.is_empty() {
@@ -561,6 +693,7 @@ impl CertificateAuthority {
 
         let key_pair = key_pair_from_private(&private)?;
         let issuer = issuer_from_der(&cert_der, &key_pair, &parsed.key_id)?;
+        let ca_fingerprint_value = fingerprint_sha256_der(&cert_der);
 
         Ok(Some(Self {
             dir: dir.to_path_buf(),
@@ -572,6 +705,9 @@ impl CertificateAuthority {
             issuer,
             key_pair,
             generated: false,
+            fingerprint: ca_fingerprint_value,
+            ca_public_key_fingerprint: fingerprint_sha256_der(&parsed.spki_der),
+            signing_key_fingerprint: fingerprint_sha256_der(&key_spki),
             leaves: Mutex::new(HashMap::new()),
         }))
     }
@@ -624,6 +760,7 @@ impl CertificateAuthority {
 
         let key_path = dir.join(CA_KEY_FILE);
         let cert_path = dir.join(CA_CERT_FILE);
+        let ca_fingerprint_value = fingerprint_sha256_der(&cert_der);
         write_private_key(&key_path, key_pem.as_bytes())?;
         fs::write(&cert_path, cert_pem.as_bytes())
             .map_err(|error| CaError::io(&cert_path, error))?;
@@ -638,6 +775,9 @@ impl CertificateAuthority {
             issuer: certificate,
             key_pair,
             generated: true,
+            fingerprint: ca_fingerprint_value,
+            ca_public_key_fingerprint: fingerprint_sha256_der(&parsed.spki_der),
+            signing_key_fingerprint: fingerprint_sha256_der(&private_spki(&private)),
             leaves: Mutex::new(HashMap::new()),
         })
     }
@@ -669,6 +809,13 @@ impl CertificateAuthority {
 
         let covers_host = parsed.covers_host(host);
         let matching_key = parsed.spki_der == private_spki(&private);
+        // The issuer fingerprint written next to the pair is what makes a cache
+        // hit safe: a leaf signed by another CA is rejected here even before the
+        // signature check below
+        let stored_issuer = fs::read_to_string(issuer_sidecar_path(cert_path))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default();
+        let issuer_matches = stored_issuer.eq_ignore_ascii_case(&self.fingerprint);
         let fresh = has_enough_validity(parsed.not_after, LEAF_MIN_REMAINING_DAYS);
         let currently_valid = parsed.not_before <= current_unix_timestamp();
         let signed_by_us = parsed.issuer == self.subject
@@ -684,8 +831,22 @@ impl CertificateAuthority {
             && fresh
             && currently_valid
             && signed_by_us
+            && issuer_matches
             && parsed.covers_common_name(host))
         {
+            if !issuer_matches {
+                let stored = if stored_issuer.is_empty() {
+                    "missing".to_owned()
+                } else {
+                    stored_issuer.clone()
+                };
+                fleasion_core::flog!(
+                    warn,
+                    Cert,
+                    "Cached leaf for {host} was issued by {stored}, not by the loaded CA {}; regenerating it",
+                    self.fingerprint
+                );
+            }
             return Ok(None);
         }
 
@@ -710,6 +871,7 @@ impl CertificateAuthority {
                 .to_vec(),
             cert_path: cert_path.to_path_buf(),
             key_path: key_path.to_path_buf(),
+            ca_fingerprint: self.fingerprint.clone(),
         }))
     }
 
@@ -759,6 +921,22 @@ impl CertificateAuthority {
             .map_err(|error| CaError::Certificate(error.to_string()))?;
         let cert_der = certificate.der().to_vec();
         let cert_pem = certificate.pem();
+        let parsed =
+            parse_certificate(&cert_der).map_err(|reason| CaError::CorruptCertificate {
+                path: cert_path.to_path_buf(),
+                reason,
+            })?;
+        // Never serve a leaf this CA did not sign: a stale signer is exactly
+        // what a client reports as BadSignature
+        let authority_matches = parsed.authority_key_id == self.key_id;
+        if !authority_matches || !self.verify_signature(&parsed.tbs, &parsed.signature) {
+            return Err(CaError::Certificate(format!(
+                "the new leaf for {host} does not verify against CA {} (authority key identifier {}, signature {})",
+                self.fingerprint,
+                if authority_matches { "ok" } else { "mismatch" },
+                if authority_matches { "invalid" } else { "unchecked" }
+            )));
+        }
 
         fleasion_core::flog!(info, Cert, "New leaf certificate for {host}:");
         for line in describe_certificate(&cert_der) {
@@ -767,6 +945,15 @@ impl CertificateAuthority {
 
         write_private_key(key_path, key_pem.as_bytes())?;
         fs::write(cert_path, cert_pem.as_bytes()).map_err(|error| CaError::io(cert_path, error))?;
+        let issuer_path = issuer_sidecar_path(cert_path);
+        fs::write(&issuer_path, format!("{}\n", self.fingerprint))
+            .map_err(|error| CaError::io(&issuer_path, error))?;
+        fleasion_core::flog!(
+            info,
+            Cert,
+            "Leaf for {host} verified against CA {} (issuer fingerprint recorded)",
+            self.fingerprint
+        );
 
         Ok(HostCertificate {
             host: host.to_owned(),
@@ -780,6 +967,7 @@ impl CertificateAuthority {
                 .to_vec(),
             cert_path: cert_path.to_path_buf(),
             key_path: key_path.to_path_buf(),
+            ca_fingerprint: self.fingerprint.clone(),
         })
     }
 
@@ -792,6 +980,13 @@ impl CertificateAuthority {
             .verify(message, &signature)
             .is_ok()
     }
+}
+
+/// File holding the SHA-256 of the CA that signed a cached leaf.
+fn issuer_sidecar_path(cert_path: &Path) -> PathBuf {
+    let mut path = cert_path.as_os_str().to_owned();
+    path.push(".issuer");
+    PathBuf::from(path)
 }
 
 /// Signing key handed to `rcgen`; keeps every RSA private key inside `rsa`.

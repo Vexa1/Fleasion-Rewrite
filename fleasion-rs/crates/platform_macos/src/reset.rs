@@ -186,6 +186,9 @@ fn reset_inner() -> CertificateReset {
                 "the new CA could not be trusted in the login keychain".to_owned()
             }));
     }
+
+    // Item 5: every copy trust depends on, logged with the fresh CA.
+    crate::diagnostics::log_trust_chain(&fresh);
     report
 }
 

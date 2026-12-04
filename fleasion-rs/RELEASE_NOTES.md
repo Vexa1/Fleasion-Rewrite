@@ -1,4 +1,40 @@
-# Fleasion Rust v0.1.4
+# Fleasion Rust v0.1.5
+
+## What's new in 0.1.5
+
+This release fixes the two failure modes behind a `TlsVerificationFail` that
+survived a certificate reset: leaves signed by a CA the bundles no longer held,
+and self-tests that could not run on macOS's own tools.
+
+- **The proxy reloads its CA after a reset.** The listener used to keep the CA
+  it loaded at start, so "Reset certificates" replaced the CA on disk and in
+  every `cacert.pem` while the proxy kept signing with the old key — rustls then
+  reported `BadSignature` and curl `self signed certificate in certificate
+  chain`. The signer now lives behind a lock and is swapped immediately after a
+  reset or regeneration, with a fresh leaf cache; regenerating a CA also deletes
+  the cached leaf files.
+- **CA certificate and key are always a matched pair.** At load time the
+  certificate's public key is compared with the private key's; a mismatch is
+  logged with both fingerprints and both are regenerated.
+- **Leaves are tied to their issuer.** Each cached leaf records the fingerprint
+  of the CA that signed it (in memory and in a `.crt.issuer` sidecar) and is
+  rejected if it was issued by another CA; every new leaf's authority key
+  identifier and signature are verified against the CA before it is served.
+- **Fingerprints at start and on every reset.** The log now shows the CA
+  certificate, certificate public key, signing key, the CA in each
+  `ssl/cacert.pem` and the CA in the login keychain, each marked match or
+  mismatch, plus the issuer fingerprint of every leaf served.
+- **The self-tests now actually run on macOS.** `openssl verify` no longer uses
+  `-verify_hostname` (LibreSSL on 10.15 answers with its `usage:` text), the
+  hostname is checked from the leaf's SAN, full tool output is logged, and
+  `curl` checks all eight intercepted hosts trusting only the patched
+  `cacert.pem`.
+- **Real error text in the dashboard.** Every host/client cell shows the
+  client's own error, not just PASS/FAIL/SKIP, and "Launch anyway" is labelled
+  as likely to fail with `TlsVerificationFail`.
+- **Automatic repair and re-check.** A single failing check resets the
+  certificates once per run (skipped checks do not count), reloads the signer
+  and re-runs the whole sweep, logging both results.
 
 ## What's new in 0.1.4
 

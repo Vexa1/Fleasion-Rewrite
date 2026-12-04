@@ -892,6 +892,7 @@ impl FleasionApp {
         );
         if report.trusted {
             self.log_trust_report(&report);
+            fleasion_platform_macos::log_trust_chain(&ca);
             return;
         }
         let detail = report
@@ -1127,7 +1128,7 @@ impl FleasionApp {
         self.report_integration_failure(
             "Roblox CA self-test failed",
             format!(
-                "{reason}. This is the check Roblox's own TLS client makes against its ssl/cacert.pem, so launching now would fail with TlsVerificationFail. Fix the failure above or use Launch anyway."
+                "{reason}. This is the check Roblox's own TLS client makes against its ssl/cacert.pem, so launching now would fail with TlsVerificationFail. Fix the failure above, or use Launch anyway (likely TlsVerificationFail)."
             ),
         );
         false
@@ -1192,16 +1193,18 @@ impl FleasionApp {
     ) {
         match result {
             Ok(report) => {
-                let failed = !report.all_hosts_passed();
+                // Only a real rejection counts: a skipped check (a missing
+                // tool) says nothing about the certificate.
+                let failed = report.any_failed();
                 self.apply_ca_self_test(*report);
-                // Item 2: a self-test that fails once right after the listener
-                // comes up resets the certificates automatically, exactly once
-                // per session, and the reset finishes by re-running the checks.
+                // A self-test that fails once right after the listener comes up
+                // resets the certificates automatically, exactly once per
+                // session, and the reset finishes by re-running every check.
                 if failed && !self.certificates_reset_this_run {
                     self.certificates_reset_this_run = true;
                     self.push_log(
                         LogLevel::Warn,
-                        "A Roblox CA self-test failed; resetting the certificates automatically (once per run) and re-running the checks."
+                        "A Roblox CA self-test failed; resetting the certificates automatically (once per run) and re-running all checks."
                             .to_owned(),
                     );
                     self.reset_certificates();
@@ -1268,7 +1271,14 @@ impl FleasionApp {
                         report.new_fingerprint.as_deref().unwrap_or("unreadable")
                     ),
                 );
+                // The listener loaded its CA at start: without this the old key
+                // keeps signing while every bundle trusts the new certificate.
+                self.worker.reload_ca();
                 if let ProxyStatus::Running { addr } = self.status {
+                    self.push_log(
+                        LogLevel::Info,
+                        "Re-running every self-test check against the new CA.".to_owned(),
+                    );
                     self.start_ca_self_test(addr);
                 }
             }
@@ -2803,20 +2813,34 @@ impl FleasionApp {
                                     } else {
                                         skip_color
                                     };
-                                    let label = ui.label(
-                                        RichText::new(result.label()).monospace().color(color),
-                                    );
-                                    if let Some(detail) = result.detail() {
-                                        label.on_hover_text(detail);
-                                    }
+                                    // The client's own error text is shown under
+                                    // its verdict, not only on hover: it is what
+                                    // says which certificate was rejected and
+                                    // why.
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(result.label())
+                                                .monospace()
+                                                .color(color),
+                                        );
+                                        if let Some(detail) = result.detail() {
+                                            ui.scope(|ui| {
+                                                ui.set_max_width(300.0);
+                                                ui.label(
+                                                    RichText::new(detail).small().color(color),
+                                                );
+                                            });
+                                        }
+                                    });
                                 }
                                 ui.end_row();
                             }
                         });
                     ui.label(
                         RichText::new(
-                            "Only clientsettings.roblox.com and clientsettingscdn.roblox.com block a launch; \
-                             SKIP means that check does not run for the host.",
+                            "Every host is checked by all three clients. Only clientsettings.roblox.com \
+                             and clientsettingscdn.roblox.com block a launch; SKIP means the tool for that \
+                             check is unavailable.",
                         )
                         .weak(),
                     );
@@ -2852,8 +2876,11 @@ impl FleasionApp {
                     .weak(),
                 );
                 if ui
-                    .button("Launch anyway")
-                    .on_hover_text("Launch Roblox even though a settings host failed verification")
+                    .button("Launch anyway (likely TlsVerificationFail)")
+                    .on_hover_text(
+                        "Launch Roblox even though a settings host failed verification; Roblox is \
+                         very likely to fail with TlsVerificationFail",
+                    )
                     .clicked()
                 {
                     launch_anyway = true;

@@ -33,6 +33,8 @@ pub enum ProxyCommand {
         /// Client-facing TLS version policy for intercepted connections.
         intercept_tls_version: InterceptTlsVersion,
     },
+    /// Reload the CA the listener signs with, after a reset or regeneration.
+    ReloadCa,
     /// Stop accepting and drain in-flight connections.
     Stop,
     /// Stop and end the worker thread.
@@ -54,6 +56,7 @@ impl std::fmt::Debug for ProxyCommand {
                 .field("has_interceptor", &interceptor.is_some())
                 .field("intercept_tls_version", intercept_tls_version)
                 .finish(),
+            Self::ReloadCa => formatter.write_str("ReloadCa"),
             Self::Stop => formatter.write_str("Stop"),
             Self::Shutdown => formatter.write_str("Shutdown"),
         }
@@ -238,6 +241,45 @@ impl ProxyWorker {
                                     }
                                 }
                             }
+                            ProxyCommand::ReloadCa => {
+                                match CertificateAuthority::ensure_default() {
+                                    Ok(ca) => {
+                                        let ca = Arc::new(ca);
+                                        ca.log_signer("Reload requested");
+                                        let pairs = ca.key_pair_matches();
+                                        match running.as_ref() {
+                                            Some(proxy) => {
+                                                proxy.reload_ca(Arc::clone(&ca));
+                                                let _ = event_tx.send(ProxyEvent::Traffic {
+                                                    message: format!(
+                                                        "Proxy certificate reloaded: CA {}; certificate and signing key {}.",
+                                                        ca.fingerprint_sha256(),
+                                                        if pairs { "match" } else { "MISMATCH" }
+                                                    ),
+                                                    error: !pairs,
+                                                });
+                                            }
+                                            None => {
+                                                let _ = event_tx.send(ProxyEvent::Traffic {
+                                                    message: format!(
+                                                        "Loaded the proxy CA {} for the next start.",
+                                                        ca.fingerprint_sha256()
+                                                    ),
+                                                    error: false,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let _ = event_tx.send(ProxyEvent::Traffic {
+                                            message: format!(
+                                                "The proxy CA could not be reloaded: {error}"
+                                            ),
+                                            error: true,
+                                        });
+                                    }
+                                }
+                            }
                             ProxyCommand::Stop => {
                                 let _ = event_tx.send(ProxyEvent::Stopping);
                                 if let Some(proxy) = running.take() {
@@ -287,6 +329,11 @@ impl ProxyWorker {
             interceptor,
             intercept_tls_version,
         })
+    }
+
+    /// Reload the CA the running listener signs with.
+    pub fn reload_ca(&self) -> bool {
+        self.send(ProxyCommand::ReloadCa)
     }
 
     /// Stop the listener.

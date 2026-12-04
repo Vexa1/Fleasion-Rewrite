@@ -43,6 +43,7 @@ pub use backup::BackupStore;
 pub use cache_clean::delete_cache;
 pub use cert_bundle::{BundleHealth, BundleState, CaPatch};
 pub use client_settings::{forced_flags, EMBEDDED_CA_FLAG};
+pub use diagnostics::log_trust_chain;
 pub use diagnostics::{
     app_version_from_plist, ca_audit, certificate_facts, roblox_log_lines, system_report,
 };
