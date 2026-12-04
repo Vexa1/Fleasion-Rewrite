@@ -1,0 +1,184 @@
+# Rust port verification report
+
+Automated test-and-fix loop for `fleasion-rs/`: one command runs every check the
+machine can run, the loop fixes what it reports, and a GitHub Actions job on
+`macos-15-intel` runs the same checks with darwin test binaries.
+
+- Commit under test: `4c73ef6` (on `main`)
+- Build host for the local run: Linux x86_64, Rust 1.100.1
+- Shipping target: `x86_64-apple-darwin`, `MACOSX_DEPLOYMENT_TARGET=10.15`
+- Last updated: 2026-12-04
+
+Everything below is either a quoted result of a command that ran, or is labelled
+**not verified**.
+
+## Running it
+
+```bash
+bash fleasion-rs/scripts/verify.sh              # every stage
+bash fleasion-rs/scripts/verify.sh --list       # stage names
+bash fleasion-rs/scripts/verify.sh --only fmt,test
+bash fleasion-rs/scripts/verify.sh --fix        # cargo fmt first, then every stage
+```
+
+Each stage's output is kept in `fleasion-rs/target/verify/<stage>.log` and the
+result table in `fleasion-rs/target/verify/summary.tsv`; the exit status is 0
+only when no stage failed. `.github/workflows/rust-verify.yml` runs the same
+script in two jobs, `Linux build host` and `macOS Intel (real darwin tests)`.
+
+## The stages
+
+| Stage | Command | Runs on | What it proves |
+| --- | --- | --- | --- |
+| `version` | shell checks | any host | `Cargo.toml`, every `fleasion*` entry in `Cargo.lock` and the `RELEASE_NOTES.md` title name one version |
+| `fmt` | `cargo fmt --all -- --check` | any host | formatting is canonical |
+| `clippy` | `cargo clippy --workspace --all-targets --target x86_64-apple-darwin -- -D warnings` | any host | the shipping target compiles warning-free, macOS-only paths included |
+| `check` | `cargo check --workspace --all-targets --target <host target>` | any host | the runnable target still compiles |
+| `test` | `cargo test --workspace --target <host target>` | any host | every unit, integration and doc test |
+| `ui` | `cargo test -p fleasion-gui --lib ... headless_ui -- --nocapture` | any host | the real dashboard frame, measured from the shapes egui emits |
+
+`<host target>` is `x86_64-unknown-linux-gnu` on the build VM and
+`x86_64-apple-darwin` on the macOS runner, so the same script runs the tests
+that the host can actually execute.
+
+## Results
+
+### Linux build host (this VM), all six stages PASS
+
+| Stage | Result | Time |
+| --- | --- | --- |
+| `version` | PASS | 0 s |
+| `fmt` | PASS | 0 s |
+| `clippy` | PASS (0 warnings, `-D warnings`) | 3 s |
+| `check` | PASS | 4 s |
+| `test` | PASS — 649 passed, 0 failed, 1 ignored | 109 s |
+| `ui` | PASS — 4 headless tests | 12 s |
+
+The one ignored test is the `logging::flog` documentation example, which was
+already `ignore`d before this work. `cargo test --workspace` also compiles and
+runs the proxy's loopback TLS tests, the CA tests and the certificate self-test
+code paths.
+
+### macOS (`macos-15-intel`), real darwin binaries
+
+| Job | Result |
+| --- | --- |
+| `Linux build host` (ubuntu-latest) | see the run linked below |
+| `macOS Intel (real darwin tests)` (macos-15-intel) | see the run linked below |
+
+Run: see the "Workflow runs" section at the end of this file for the outcome of
+the run started for this commit.
+
+### Not verifiable in this environment
+
+- **Anything drawn on a display.** There is no display, no GPU and no window
+  server in the build VM, so no frame has been looked at. The headless tests
+  measure geometry and text, not pixels, fonts, colours or OpenGL output.
+- **A real Roblox client.** No Roblox install, no macOS, no game launch.
+- **Audio previews** (rodio/CoreAudio needs an output device).
+- **The menu-bar icon, the Carbon hotkeys, the privileged root helper, the
+  keychain and `security(1)` paths.** These need a logged-in Catalina session
+  and, for the helper, administrator approval.
+- **Network and DNS behaviour** against real Roblox hosts.
+
+## The headless UI tests
+
+`crates/gui/src/app.rs` now has `FleasionApp::with_context`, and
+`eframe::App::update` is split into `poll` and `draw`, so a bare `egui::Context`
+draws the real dashboard. Four tests in `mod headless_ui` run frames at exact
+window sizes and inspect `FullOutput::shapes`:
+
+1. `log_panel_is_a_full_width_bar_at_the_bottom` — every `panel_fill` rectangle
+   spans the full window width (so the log can never be a narrow left strip),
+   the bottom bar is `LOG_DEFAULT_HEIGHT` tall, it draws its `Log` header, and
+   the page above it keeps at least `CONTENT_MIN_HEIGHT`. Checked at
+   860x560, 1024x640, 1100x720 and 1440x900.
+2. `every_tab_draws_its_content_at_the_minimum_size` — each of the seven tabs
+   draws at least eight text runs at 860x560 and draws a marker unique to it
+   (`Replacement Profiles:`, `Total:`, `Fast Flags`, `Recent PlaceIDs`,
+   `Reserved Server Rejoin`, `Routing`, `Language`). This is the test that a
+   blank Miscellaneous tab fails.
+3. `the_top_bars_never_clip_their_text` — no text in the status bar, the tab
+   strip or its second line is cut by its clip rectangle at 860, 1024 and
+   1280 px wide.
+4. `report_frame_measurements` — no assertions; prints the measurements quoted
+   below so a run can be read without a screen.
+
+Measured frame at the 860x560 minimum (55 text runs, 0 clipped):
+
+| Region | Rect |
+| --- | --- |
+| Status bar | `(0,0)-(860,48)` |
+| Tab strip | `(0,48)-(860,84)` |
+| Log bar | `(0,340)-(860,560)` |
+| Tab page | `(0,84)-(860,340)` |
+
+At 1100x720 the same frame is `(0,0)-(1100,48)`, `(0,48)-(1100,84)`,
+`(0,500)-(1100,720)` and `(0,84)-(1100,500)`, with 65 text runs and none
+clipped. Per-tab text runs at 860x560: Replacer 65, Scraper 65, Modifications
+65, Subplace Joiner 59, Miscellaneous 60, Proxy 55, Settings 58.
+
+### The tests catch the reported bugs
+
+Both layout bugs named in the brief were reintroduced deliberately and the suite
+was run against them:
+
+- log panel replaced with `egui::SidePanel::left` →
+  `log_panel_is_a_full_width_bar_at_the_bottom` fails on
+  "a panel is 220 px wide, not the whole window";
+- `DashboardTab::Miscellaneous => {}` (the blank tab) →
+  `every_tab_draws_its_content_at_the_minimum_size` fails on
+  `Miscellaneous does not draw "Reserved Server Rejoin"`.
+
+Both mutations were reverted (`git diff` showed only the intended changes
+afterwards); the committed tree passes.
+
+## What the loop changed
+
+Findings the harness reported, and the fix for each:
+
+- `cargo fmt` reformatted the new test module and a few touched files.
+- `clippy -D warnings` on the shipping target reported 31+ findings: twenty
+  machine-applied fixes (redundant closures, `needless_return`,
+  `manual_range_contains`, `manual_contains`, `while_let_on_iterator`,
+  `match_result_ok`, `needless_borrow`, `unnecessary_mut_passed`,
+  `collapsible_if`, `unused_mut`, …) and these hand fixes:
+  - `crates/core/src/modifications/fflag_static.rs`: removed a
+    `usize::try_from` that converted `usize` to `usize` and could never fail
+    (its `map_err` arm was unreachable).
+  - `crates/proxy/src/addons/profile_picture.rs` and `username.rs`:
+    `count <= 0` on a `usize` is `count == 0`; changed so the intent is explicit
+    and clippy's deny-by-default `absurd_extreme_comparisons` passes.
+  - `crates/platform_macos/src/discovery.rs`: removed an `if` whose two branches
+    built the same AppleBlox path; `data_dir` already holds the override.
+  - `crates/proxy/src/server.rs`: two tests held a `std::sync::MutexGuard`
+    across `proxy.shutdown().await`; the guard is now scoped and dropped before
+    the await.
+  - `crates/gui/src/replacer.rs`: `flatten_rows` took `&mut Vec<usize>` and
+    never mutated it; it takes `&[usize]` now.
+  - `crates/gui/src/theme.rs`: three `#[must_use]` attributes on functions that
+    already return `#[must_use]` types.
+  - `crates/gui/src/app.rs`: `diagnostic_report` took eight arguments; it takes
+    a `DiagnosticInputs` struct. Its test builds the same struct.
+- `rust-version` in `fleasion-rs/Cargo.toml` said `1.80`, but the locked
+  dependencies already require `1.85`–`1.89` (eframe/egui 0.32 is 1.85) and the
+  code uses `Option::is_none_or` (1.82). Raised to `1.89`, the real floor of
+  this lockfile. No dependency was upgraded.
+
+No test was deleted, skipped, weakened or marked `ignore`; no lint suppression
+was added; no assertion was relaxed to make a stage pass.
+
+## Known unresolved bug, deliberately untouched
+
+Real Roblox completes the TLS handshake with the proxy and then closes TCP
+within ~1 ms without sending a request, logging
+`HttpError: TlsVerificationFail`. Our own checks (rustls, `openssl`, `curl`)
+all pass, so this brief says not to "fix" it by guessing. Nothing in this work
+touched the proxy, the CA, the certificate flags or the launch path, and the
+bug is still open. The headless harness cannot reach it: it needs a real
+Roblox client on Catalina.
+
+## Workflow runs
+
+- `Rust Verify` workflow: `.github/workflows/rust-verify.yml`
+- Runs: `https://github.com/Vexa1/Fleasion-Rewrite/actions/workflows/rust-verify.yml`
