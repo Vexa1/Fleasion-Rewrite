@@ -658,6 +658,32 @@ mod tests {
     }
 
     #[test]
+    fn a_rendered_snapshot_replaces_only_the_one_it_was_built_from() {
+        let cache = LocalCache::default();
+        let empty = HeaderMap::new();
+        let key = CacheKey::new("h", "/p", &Method::GET, &empty, b"").unwrap();
+        cache.store(key.clone(), snapshot("\"a\"", HeaderMap::new()));
+
+        let mut replacement = snapshot("\"b\"", HeaderMap::new());
+        replacement.delivered_body = b"{\"applicationSettings\":{\"F\":\"2\"}}".to_vec();
+        cache.update_render(&key, "\"a\"", replacement);
+        assert_eq!(cache.snapshot(&key, 1).expect("stored").etag, "\"b\"");
+
+        // A render built from the replaced representation must not win over the
+        // newer one that is already stored.
+        let mut stale = snapshot("\"c\"", HeaderMap::new());
+        stale.delivered_body = b"{\"applicationSettings\":{\"F\":\"3\"}}".to_vec();
+        cache.update_render(&key, "\"a\"", stale);
+        let stored = cache.snapshot(&key, 1).expect("stored");
+        assert_eq!(stored.etag, "\"b\"");
+        assert_eq!(stored.delivered_body, replacement_body());
+    }
+
+    fn replacement_body() -> Vec<u8> {
+        b"{\"applicationSettings\":{\"F\":\"2\"}}".to_vec()
+    }
+
+    #[test]
     fn a_new_generation_misses_the_cache() {
         let cache = LocalCache::default();
         let empty = HeaderMap::new();

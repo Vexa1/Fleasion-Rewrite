@@ -949,8 +949,7 @@ impl Context {
         // Roblox's request validates the cached representation or carries no
         // validator at all; only a stale validator, a first fetch, a changed
         // override or the end of a hold reaches the upstream.
-        let mut settings_target =
-            self.client_settings_target(host, &method, &path, &headers, &body);
+        let settings_target = self.client_settings_target(host, &method, &path, &headers, &body);
         let mut force_refresh = false;
         if let Some((modifier, key)) = settings_target.clone() {
             let generation = modifier.delivery_generation();
@@ -966,8 +965,16 @@ impl Context {
                 let desired = fleasion_core::fflags::flag_signature(&modifier.runtime_flags());
                 let mut changed = false;
                 if desired != snapshot.signature {
+                    let previous_etag = snapshot.etag.clone();
                     match Self::render_snapshot(&modifier, &key, &snapshot, &desired) {
                         Some(updated) => {
+                            // Keep the rendered document so later polls settle on
+                            // it instead of re-rendering on every request.
+                            self.client_settings_cache.update_render(
+                                &key,
+                                &previous_etag,
+                                updated.clone(),
+                            );
                             snapshot = updated;
                             changed = true;
                         }
@@ -1017,10 +1024,6 @@ impl Context {
                 self.client_settings_cache.note_fetch_attempt(key);
             }
         }
-        if force_refresh {
-            settings_target = None;
-        }
-
         let mut upstream_request = Request::new(Full::new(Bytes::from(body)));
         *upstream_request.method_mut() = method.clone();
         *upstream_request.uri_mut() = uri;
@@ -1974,6 +1977,221 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(stale_body, body);
         assert_eq!(seen.lock().expect("lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_flag_edit_wakes_the_hold_and_the_refetch_is_cached() {
+        use crate::addons::custom_fflags::{CustomFflagConfig, CustomFflagModifier};
+
+        let (_dir, ca) = test_ca();
+        let settings_dir = tempfile::tempdir().expect("temp");
+        let settings_path = settings_dir.path().join("settings.json");
+        let write_settings = |value: &str| {
+            std::fs::write(
+                &settings_path,
+                format!(
+                    "{{\"custom_fflags_enabled\":true,\"custom_fflags\":{{\"FFlagCustom\":\"{value}\"}}}}"
+                ),
+            )
+            .expect("settings");
+        };
+        write_settings("First");
+
+        // A mutable upstream: the refetch after the edit must see new bytes, so
+        // a snapshot that is not written back cannot pass by re-rendering.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let upstream = listener.local_addr().expect("addr");
+        let current = Arc::new(std::sync::Mutex::new(
+            br#"{"applicationSettings":{"FFlagUpstream":"True"}}"#.to_vec(),
+        ));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let current = Arc::clone(&current);
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let body = current.lock().expect("lock").clone();
+                    let log = Arc::clone(&seen);
+                    tokio::spawn(async move {
+                        let service = service_fn(move |request: Request<ClientIncoming>| {
+                            let log = Arc::clone(&log);
+                            let body = body.clone();
+                            async move {
+                                log.lock().expect("lock").push(format!(
+                                    "{} {}",
+                                    request.method(),
+                                    request.uri()
+                                ));
+                                let mut response = Response::new(Full::new(Bytes::from(body)));
+                                response.headers_mut().insert(
+                                    header::CONTENT_TYPE,
+                                    http::HeaderValue::from_static("application/json"),
+                                );
+                                response.headers_mut().insert(
+                                    header::CACHE_CONTROL,
+                                    http::HeaderValue::from_static("public"),
+                                );
+                                Ok::<_, Infallible>(response)
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+        }
+
+        let modifier = Arc::new(CustomFflagModifier::with_settings_path(
+            CustomFflagConfig {
+                enabled: true,
+                ..CustomFflagConfig::default()
+            },
+            settings_path.clone(),
+        ));
+        let merge = Arc::clone(&modifier);
+        let interceptor: Arc<dyn ResponseInterceptor> =
+            Arc::new(move |context: &ResponseContext<'_>, body: Vec<u8>| {
+                if !CustomFflagModifier::handles_path(context.path) {
+                    return None;
+                }
+                let merged = merge.merge_response(context.path, body.clone());
+                merged.modified(&body).then_some(merged.body)
+            });
+
+        let mut config = test_config();
+        config.upstream_override = Some(UpstreamOverride {
+            addr: upstream,
+            plaintext: true,
+        });
+        config.interceptor = Some(interceptor);
+        config.custom_fflags = Some(Arc::clone(&modifier));
+        config.client_settings_hold = Duration::from_millis(150);
+        let proxy = start(Arc::clone(&ca), config).await.expect("start");
+        let client = trusting_config(&ca);
+        let host = "clientsettingscdn.roblox.com";
+        let path = "/v2/settings/application/PCDesktopClient";
+
+        // First fetch, then one held poll, which carries the local validator.
+        let (status, _, first) =
+            tls_get(proxy.local_addr(), Arc::clone(&client), host, path, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&first).contains("\"FFlagCustom\":\"First\""));
+        let (_, held_headers, _) =
+            tls_get(proxy.local_addr(), Arc::clone(&client), host, path, &[]).await;
+        let first_etag = held_headers.get(header::ETAG).expect("local etag").clone();
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+
+        // Editing the stored flags wakes a held conditional poll early, and the
+        // fresh upstream representation is delivered.
+        *current.lock().expect("lock") =
+            br#"{"applicationSettings":{"FFlagUpstream":"Changed"}}"#.to_vec();
+        let edit_path = settings_path.clone();
+        let edit = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            std::fs::write(
+                &edit_path,
+                "{\"custom_fflags_enabled\":true,\"custom_fflags\":{\"FFlagCustom\":\"Second\"}}",
+            )
+            .expect("edit");
+        });
+        let started = Instant::now();
+        let (status, _, changed) = tls_get(
+            proxy.local_addr(),
+            Arc::clone(&client),
+            host,
+            path,
+            &[("if-none-match", first_etag.to_str().expect("etag"))],
+        )
+        .await;
+        edit.await.expect("edit task");
+        let elapsed = started.elapsed();
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&changed);
+        assert!(text.contains("\"FFlagCustom\":\"Second\""), "body: {text}");
+        assert!(
+            text.contains("\"FFlagUpstream\":\"Changed\""),
+            "the refetch did not deliver the new upstream body: {text}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(30),
+            "the reply did not wait for the edit: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "the hold expired instead of waking on the edit: {elapsed:?}"
+        );
+        assert_eq!(
+            seen.lock().expect("lock").len(),
+            2,
+            "a changed flag set must be refetched from upstream"
+        );
+
+        // The refetch was stored: the next poll is answered from the snapshot
+        // that carries the new upstream bytes and flag set, and the validator it
+        // hands out settles to 304 instead of re-rendering a 200 every time.
+        let (_, settled_headers, settled) =
+            tls_get(proxy.local_addr(), Arc::clone(&client), host, path, &[]).await;
+        let settled_text = String::from_utf8_lossy(&settled);
+        assert!(settled_text.contains("\"FFlagCustom\":\"Second\""));
+        assert!(
+            settled_text.contains("\"FFlagUpstream\":\"Changed\""),
+            "the refetch was not stored; a later poll re-rendered the old document: {settled_text}"
+        );
+        let second_etag = settled_headers
+            .get(header::ETAG)
+            .expect("local etag")
+            .clone();
+        assert_eq!(seen.lock().expect("lock").len(), 2);
+
+        let (status, _, body) = tls_get(
+            proxy.local_addr(),
+            Arc::clone(&client),
+            host,
+            path,
+            &[("if-none-match", second_etag.to_str().expect("etag"))],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert_eq!(seen.lock().expect("lock").len(), 2);
+
+        // An edit made while no poll is in flight is re-rendered from the
+        // cached document, written back, and its validator settles too.
+        write_settings("Third");
+        let (status, rendered_headers, rendered) = tls_get(
+            proxy.local_addr(),
+            Arc::clone(&client),
+            host,
+            path,
+            &[("if-none-match", second_etag.to_str().expect("etag"))],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&rendered).contains("\"FFlagCustom\":\"Third\""));
+        assert_eq!(
+            seen.lock().expect("lock").len(),
+            2,
+            "a re-render must not hit upstream"
+        );
+        let third_etag = rendered_headers
+            .get(header::ETAG)
+            .expect("local etag")
+            .clone();
+        let (status, _, body) = tls_get(
+            proxy.local_addr(),
+            Arc::clone(&client),
+            host,
+            path,
+            &[("if-none-match", third_etag.to_str().expect("etag"))],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert_eq!(seen.lock().expect("lock").len(), 2);
     }
 
     #[tokio::test]

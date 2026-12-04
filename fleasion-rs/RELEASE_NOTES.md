@@ -1,4 +1,17 @@
-# Fleasion Rust v0.1.11
+# Fleasion Rust v0.1.12
+
+## What's new in 0.1.12
+
+- **The ClientSettings cache now settles after a FastFlag edit.** A snapshot
+  re-rendered for a changed flag set is written back to the cache, and a fresh
+  representation fetched after a held poll wakes is stored too. Before this,
+  every later poll re-rendered the old snapshot and answered `200`, so a client
+  that already had the new flags never received a `304` again; the re-render
+  write-back uses `update_render`, which only replaces the snapshot it was built
+  from, so a concurrent newer upstream response is never overwritten. Covered by
+  a new loopback test: a held conditional poll wakes when `settings.json`
+  changes, the refetch is served and cached, the next poll hands out the new
+  validator, and that validator settles to `304` without another upstream hit.
 
 ## What changed from the new upstream commits
 
