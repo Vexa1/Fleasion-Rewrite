@@ -4,7 +4,7 @@ Automated test-and-fix loop for `fleasion-rs/`: one command runs every check the
 machine can run, the loop fixes what it reports, and a GitHub Actions job on
 `macos-15-intel` runs the same checks with darwin test binaries.
 
-- Commit under test: `36d17ee` (on `main`)
+- Commit under test: `1be9807` (on `main`)
 - Build host for the local run: Linux x86_64, Rust 1.100.1
 - Shipping target: `x86_64-apple-darwin`, `MACOSX_DEPLOYMENT_TARGET=10.15`
 - Last updated: 2026-12-04
@@ -43,7 +43,7 @@ that the host can actually execute.
 
 ## Results
 
-Run on `36d17ee`: <https://github.com/Vexa1/Fleasion-Rewrite/actions/runs/47337881343>
+Run on `1be9807`: <https://github.com/Vexa1/Fleasion-Rewrite/actions/runs/47345892447>
 — both jobs, `Linux build host` and `macOS Intel (real darwin tests)`, are green.
 
 ### Linux build host (this VM), all six stages PASS
@@ -102,19 +102,18 @@ deep path (`.../a-deep-install-location-with-a-long-name`), which is now the
 permanent test fixture, and the per-tab test asserts that no page is ever
 painted wider than the window.
 
-The fixes then ran on the runner (`36d17ee`), and every stage passes there:
+The fixes then ran on the runner (`1be9807`), and every stage passes there:
 
 | Stage | Result | Time |
 | --- | --- | --- |
 | `version` | PASS | 0 s |
-| `fmt` | PASS | 2 s |
-| `clippy` | PASS (0 warnings, `-D warnings`, darwin target) | 209 s |
-| `check` | PASS (darwin target) | 20 s |
-| `test` | PASS — 650 passed, 0 failed, 1 ignored, darwin binaries | 764 s |
-| `ui` | PASS — 5 headless tests, darwin binaries | 148 s |
+| `fmt` | PASS | 3 s |
+| `clippy` | PASS (0 warnings, `-D warnings`, darwin target) | 259 s |
+| `check` | PASS (darwin target) | 17 s |
+| `test` | PASS — 652 passed, 0 failed, 1 ignored, darwin binaries | 904 s |
+| `ui` | PASS — 5 headless tests, darwin binaries | 181 s |
 
-That is the same 650/0/1 the Linux VM reported at the time, on real macOS test
-binaries: the
+That is the same 652/0/1 the Linux VM reports, on real macOS test binaries: the
 platform-specific code (`platform_macos`, the keychain, `security(1)` argument
 building, the AppleBlox discovery paths, the certificate reset's command lines)
 is compiled and its tests executed. The one ignored test is the same
