@@ -286,13 +286,13 @@ const CONTENT_MIN_HEIGHT: f32 = 140.0;
 /// Tooltip for a control the Python UI has and this build does not.
 const NOT_AVAILABLE: &str = "Not available in this build";
 
-/// Tallest the log panel may become in a window `window_height` tall.
+/// Tallest the log panel may become, given the height the top bars left.
 ///
 /// The log never takes the room the tab page needs, even when the divider was
 /// dragged up in a taller window and the window was then made shorter; the
 /// page therefore keeps [`CONTENT_MIN_HEIGHT`] at 860x560 and above.
-fn log_max_height(window_height: f32) -> f32 {
-    (window_height - TOP_BAR_HEIGHT - TAB_BAR_HEIGHT - CONTENT_MIN_HEIGHT).max(LOG_MIN_HEIGHT)
+fn log_max_height(available_height: f32) -> f32 {
+    (available_height - CONTENT_MIN_HEIGHT).max(LOG_MIN_HEIGHT)
 }
 
 /// Which severities the log view shows.
@@ -3148,52 +3148,23 @@ impl FleasionApp {
     /// The summary drops to its own line when the strip plus the summary would not
     /// fit the window, so nothing is cut off at the 860pt minimum width; the panel
     /// sizes itself to whichever of the two layouts it drew.
-    fn tab_bar(&mut self, ui: &mut egui::Ui, stacked: bool) {
-        ui.horizontal_centered(|ui| {
+    /// The strip row: the tabs, then the certificate summary.
+    ///
+    /// It wraps rather than measures ahead of time: at the 860 px minimum the
+    /// summary moves onto a second line and the panel grows to hold it, instead
+    /// of the summary being placed past the right edge and clipped. Measuring
+    /// the labels before the panel existed got that wrong at 1024 px, where the
+    /// estimate said one line fitted but the drawn row did not.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.set_min_height(TAB_BUTTON_HEIGHT);
             self.tab_buttons(ui);
-            if !stacked {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.certificate_checks(ui);
-                });
+            #[cfg(target_os = "macos")]
+            {
+                ui.add_space(16.0);
+                self.certificate_checks(ui);
             }
         });
-        if stacked {
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.certificate_checks(ui);
-                });
-            });
-        }
-    }
-
-    /// Whether the certificate summary has to move to a second line at this width.
-    ///
-    /// Measured on the context because the tab bar's height depends on the answer,
-    /// and the height has to be known before the panel is built.
-    fn tab_bar_stacked(&self, ctx: &egui::Context) -> bool {
-        let measure = |text: &str| {
-            ctx.fonts(|fonts| {
-                fonts
-                    .layout_no_wrap(
-                        text.to_owned(),
-                        egui::FontId::proportional(theme::BODY_SIZE),
-                        theme::TEXT,
-                    )
-                    .size()
-                    .x
-            })
-        };
-        if !cfg!(target_os = "macos") {
-            return false;
-        }
-        let summary_width = measure("Certificate checks: 000/000 hosts OK") + 26.0;
-        let tabs = DashboardTab::all();
-        let tabs_width: f32 = tabs
-            .iter()
-            .map(|tab| measure(tab.label()) + 2.0 * TAB_BUTTON_PADDING_X)
-            .sum::<f32>()
-            + 6.0 * tabs.len().saturating_sub(1) as f32;
-        tabs_width + 16.0 + summary_width > ctx.screen_rect().width() - TAB_BAR_SIDE_MARGIN
     }
 
     /// The tab buttons themselves: Fusion's flat plates, with the accent marking
@@ -3663,7 +3634,7 @@ impl FleasionApp {
                     ui.end_row();
 
                     ui.label("CA directory");
-                    ui.label(proxy_ca_dir().display().to_string());
+                    theme::path_label(ui, &proxy_ca_dir().display().to_string());
                     ui.end_row();
 
                     ui.label("Proxy features");
@@ -4647,15 +4618,13 @@ impl FleasionApp {
                 .spacing([16.0, 6.0])
                 .show(ui, |ui| {
                     ui.label("Settings file");
-                    ui.label(settings_file().display().to_string());
+                    theme::path_label(ui, &settings_file().display().to_string());
                     ui.end_row();
                     ui.label("Config directory");
-                    ui.label(config_dir().display().to_string());
+                    theme::path_label(ui, &config_dir().display().to_string());
                     ui.end_row();
                     ui.label("Cache directory");
-                    ui.label(
-                        RichText::new(cache_dir(&config_dir()).display().to_string()).monospace(),
-                    );
+                    theme::path_label(ui, &cache_dir(&config_dir()).display().to_string());
                     ui.end_row();
                 });
             ui.horizontal_wrapped(|ui| {
@@ -5430,22 +5399,19 @@ impl FleasionApp {
             .exact_height(TOP_BAR_HEIGHT)
             .show(ctx, |ui| self.top_bar(ui));
 
-        let tab_bar_stacked = self.tab_bar_stacked(ctx);
         egui::TopBottomPanel::top("tab_bar")
-            .exact_height(if tab_bar_stacked {
-                TAB_BAR_HEIGHT + TAB_BUTTON_HEIGHT + 6.0
-            } else {
-                TAB_BAR_HEIGHT
-            })
+            .min_height(TAB_BAR_HEIGHT)
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
                     .inner_margin(egui::Margin::symmetric(TAB_BAR_SIDE_MARGIN as i8, 4)),
             )
-            .show(ctx, |ui| self.tab_bar(ui, tab_bar_stacked));
+            .show(ctx, |ui| self.tab_bar(ui));
 
         // The log may be dragged taller, but never so tall that the page has no
         // room left; at the minimum window height it keeps CONTENT_MIN_HEIGHT.
-        let log_max = log_max_height(ctx.screen_rect().height());
+        // Measured from what the two top bars actually left, because the tab
+        // strip grows a row when its labels and the summary do not fit one.
+        let log_max = log_max_height(ctx.available_rect().height());
         if self.log_collapsed {
             egui::TopBottomPanel::bottom("dashboard_log")
                 .exact_height(LOG_COLLAPSED_HEIGHT)
@@ -5532,13 +5498,21 @@ mod tests {
     #[test]
     fn panels_keep_a_usable_size_at_every_window_height() {
         for window in [560.0_f32, 720.0, 800.0, 1280.0] {
-            let log = log_max_height(window);
-            assert!(log >= LOG_MIN_HEIGHT, "{window}: log {log}");
-            let page = window - TOP_BAR_HEIGHT - TAB_BAR_HEIGHT - log;
-            assert!(
-                page >= CONTENT_MIN_HEIGHT,
-                "{window}: the page keeps only {page} px"
-            );
+            // The strip is one row of tabs, or two when the certificate summary
+            // wraps below them; both have to leave the page its room.
+            for strip in [
+                TAB_BAR_HEIGHT,
+                TAB_BAR_HEIGHT + TAB_BUTTON_HEIGHT + 6.0 + 16.0,
+            ] {
+                let available = window - TOP_BAR_HEIGHT - strip;
+                let log = log_max_height(available);
+                assert!(log >= LOG_MIN_HEIGHT, "{window}/{strip}: log {log}");
+                let page = available - log;
+                assert!(
+                    page >= CONTENT_MIN_HEIGHT - 0.5,
+                    "{window}/{strip}: the page keeps only {page} px"
+                );
+            }
             // The defaults fit at every size as well: the 220 px panel and the
             // 32 px collapsed header both leave the page its room.
             let default_page = window - TOP_BAR_HEIGHT - TAB_BAR_HEIGHT - LOG_DEFAULT_HEIGHT;
@@ -5549,7 +5523,10 @@ mod tests {
             let collapsed_page = window - TOP_BAR_HEIGHT - TAB_BAR_HEIGHT - LOG_COLLAPSED_HEIGHT;
             assert!(collapsed_page >= CONTENT_MIN_HEIGHT);
         }
-        assert_eq!(log_max_height(560.0), 336.0);
+        assert_eq!(
+            log_max_height(560.0 - TOP_BAR_HEIGHT - TAB_BAR_HEIGHT),
+            336.0
+        );
     }
 
     #[test]
@@ -5708,7 +5685,7 @@ mod headless_ui {
         /// throw-away home directory, so a test run never touches a profile.
         fn new(name: &str) -> Self {
             let home = std::env::temp_dir().join(format!(
-                "fleasion-headless-ui-{}-{name}",
+                "fleasion-headless-ui-{}-{name}/a-deep-install-location-with-a-long-name",
                 std::process::id()
             ));
             std::fs::create_dir_all(&home).expect("headless home");
@@ -5895,6 +5872,17 @@ mod headless_ui {
                     .map(|run| &run.text)
                     .collect::<Vec<_>>()
             );
+            // No tab may widen the page past the window: a long path or a row
+            // that cannot wrap has to truncate or wrap instead of pushing the
+            // right of the page out of sight at the 860 px minimum.
+            for rect in filled_rects(&output, theme::BACKGROUND) {
+                assert!(
+                    rect.width() <= 861.0,
+                    "{} widens the page to {} px in an 860 px window",
+                    tab.label(),
+                    rect.width()
+                );
+            }
         }
     }
 
@@ -5904,7 +5892,14 @@ mod headless_ui {
         let mut headless = Headless::new("bars");
         for width in [860.0_f32, 1024.0, 1280.0] {
             let output = headless.frame(width, 560.0);
-            let bar_bottom = TOP_BAR_HEIGHT + TAB_BAR_HEIGHT + TAB_BUTTON_HEIGHT + 6.0;
+            // The two top bars, in the order they were painted; the strip may be
+            // one row or two, so its bottom comes from the frame itself.
+            let mut bars: Vec<egui::Rect> = filled_rects(&output, theme::BACKGROUND)
+                .into_iter()
+                .filter(|rect| rect.top() < 200.0)
+                .collect();
+            bars.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            let bar_bottom = bars.get(1).map_or(120.0, |rect| rect.bottom());
             let mut checked = 0;
             for run in text_runs(&output) {
                 if run.rect.top() < 0.5 || run.rect.bottom() > bar_bottom + 0.5 {

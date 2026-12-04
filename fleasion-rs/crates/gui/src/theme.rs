@@ -265,6 +265,17 @@ pub fn empty_state(ui: &mut egui::Ui, message: &str) {
         });
 }
 
+/// A file-system path on one line.
+///
+/// Paths are as long as the user's install is deep, so a path label truncates
+/// at the width it is given and shows itself in full on hover. Without this a
+/// single long directory widened the page past the window at the 860 px
+/// minimum and the right of the page was clipped away.
+pub fn path_label(ui: &mut egui::Ui, path: &str) {
+    ui.add(egui::Label::new(path).truncate())
+        .on_hover_text(path);
+}
+
 /// Draw a table header row and return the column widths it uses.
 ///
 /// Widths are remembered per `id_salt`, so dragging a separator between two
