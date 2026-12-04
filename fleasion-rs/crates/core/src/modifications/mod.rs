@@ -11,6 +11,7 @@
 //! catalog lives in [`builtins`].
 
 pub mod builtins;
+pub mod experiments;
 pub mod fflag_static;
 pub mod font_utils;
 pub mod global_settings;

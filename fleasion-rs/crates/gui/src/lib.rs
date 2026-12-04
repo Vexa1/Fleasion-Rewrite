@@ -11,6 +11,7 @@ pub mod app;
 pub mod audio;
 pub mod clipboard;
 pub mod events;
+pub mod experiments;
 pub mod gate;
 pub mod hotkeys;
 pub mod integration;

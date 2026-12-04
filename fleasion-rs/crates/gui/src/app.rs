@@ -27,6 +27,7 @@ use fleasion_proxy::InterceptTlsVersion;
 
 use crate::clipboard;
 use crate::events::AppEvent;
+use crate::experiments::{self, Experiments};
 use crate::gate::ProxyGate;
 use crate::hotkeys::{self, HotkeyBinding, HotkeyController, HotkeyTarget};
 use crate::integration::{self, UpdateNotice};
@@ -405,6 +406,7 @@ fn diagnostic_report(
     system_lines: &[String],
     roblox_lines: &[String],
     security_lines: &[String],
+    experiment_lines: &[String],
     proxy_line: &str,
     routing: &str,
     settings_json: &str,
@@ -444,6 +446,10 @@ fn diagnostic_report(
     }
     report.push_str("\nRoblox certificate flags\n");
     for line in security_lines {
+        report.push_str(&format!("  {line}\n"));
+    }
+    report.push_str("\nTLS experiments\n");
+    for line in experiment_lines {
         report.push_str(&format!("  {line}\n"));
     }
     report.push_str("\nSettings (redacted)\n");
@@ -641,6 +647,12 @@ pub struct FleasionApp {
     security_scan: fleasion_core::modifications::security_scan::SecurityScanService,
     /// Whether that scan was started after the first frame.
     security_scan_started: bool,
+    /// The Experiments card on the Proxy tab.
+    experiments: Experiments,
+    /// Cached trial plan, keyed by the allowlist toggle and the scan's flag count.
+    experiments_plan: Option<((bool, usize), experiments::Plan)>,
+    /// One line about the cached plan, shown on the card.
+    experiments_note: Option<String>,
     /// Whether the certificate-check detail window is open.
     ca_checks_open: bool,
     /// Whether the log panel is collapsed to its header bar.
@@ -870,6 +882,9 @@ impl FleasionApp {
             startup_done: false,
             security_scan: fleasion_core::modifications::security_scan::SecurityScanService::new(),
             security_scan_started: false,
+            experiments: Experiments::new(),
+            experiments_plan: None,
+            experiments_note: None,
             ca_checks_open: false,
             log_collapsed: load_log_collapsed(),
             window_rect: None,
@@ -1007,10 +1022,12 @@ impl FleasionApp {
         let roblox_lines = roblox_log_lines();
         // Never waits for the scan: it is the cached or partial result
         let security_lines = self.security_scan.report_lines();
+        let experiment_lines = self.experiments.report_lines();
         let report = diagnostic_report(
             &system_lines,
             &roblox_lines,
             &security_lines,
+            &experiment_lines,
             &proxy_line,
             &routing,
             &settings_json,
@@ -3404,6 +3421,9 @@ impl FleasionApp {
         theme::section(ui, "Roblox", |ui| {
             self.roblox_card_ui(ui);
         });
+        theme::section(ui, "Experiments", |ui| {
+            self.experiments_ui(ui);
+        });
         egui::CollapsingHeader::new("Advanced")
             .default_open(false)
             .show(ui, |ui| {
@@ -3631,6 +3651,93 @@ impl FleasionApp {
             self.launch_roblox(ui.ctx(), link.as_deref());
         }
         ui.label(RichText::new("Uses the Roblox link from Advanced when one is set.").weak());
+    }
+
+    /// The Experiments card: the ban warning, the plan and the results table.
+    fn experiments_ui(&mut self, ui: &mut egui::Ui) {
+        self.refresh_experiments_plan();
+        let can_start = matches!(self.status, ProxyStatus::Running { .. });
+        let plan_note = self.experiments_note.as_deref();
+        let action = self.experiments.ui(ui, plan_note, can_start);
+        match action {
+            experiments::Action::Start => self.start_tls_experiments(ui.ctx()),
+            experiments::Action::CopyReport => self.copy_diagnostic_report(),
+            experiments::Action::None => {}
+        }
+    }
+
+    /// Rebuild the trial plan only when the scan or the allowlist toggle moved.
+    fn refresh_experiments_plan(&mut self) {
+        let key = (
+            self.experiments.allowlisted_only,
+            self.security_scan.flag_count(),
+        );
+        if self
+            .experiments_plan
+            .as_ref()
+            .is_some_and(|(cached, _plan)| *cached == key)
+        {
+            return;
+        }
+        if key.1 == 0 {
+            self.experiments_plan = None;
+            self.experiments_note = None;
+            return;
+        }
+        let plan =
+            fleasion_core::modifications::experiments::plan(&self.security_scan.flags(), key.0);
+        self.experiments_note = Some(plan.note());
+        self.experiments_plan = Some((key, plan));
+    }
+
+    /// Start the trials with the cached plan, if the scan produced one.
+    #[cfg(target_os = "macos")]
+    fn start_tls_experiments(&mut self, ctx: &egui::Context) {
+        let Some((_key, plan)) = self.experiments_plan.as_ref() else {
+            self.push_log(
+                LogLevel::Warn,
+                "The certificate scan has not produced any candidate flag yet.",
+            );
+            return;
+        };
+        let trials = plan.trials.clone();
+        let plan_note = plan.note();
+        let settings_paths = fleasion_platform_macos::diagnostics::roblox_settings_paths();
+        if settings_paths.is_empty() {
+            self.push_log(
+                LogLevel::Error,
+                "No Roblox ClientSettings folder was found, so no experiment can be written.",
+            );
+            return;
+        }
+        let player = fleasion_platform_macos::diagnostics::roblox_player_executable()
+            .map_or_else(|| "unknown".to_owned(), |path| path.display().to_string());
+        self.push_log(
+            LogLevel::Warn,
+            format!(
+                "Starting {} TLS experiment(s); Roblox is quit before every run and the settings \
+                 files are restored afterwards.",
+                trials.len()
+            ),
+        );
+        self.experiments.start(experiments::ExperimentRequest {
+            trials,
+            allowlisted_only: self.experiments.allowlisted_only,
+            plan_note,
+            settings_paths,
+            player,
+            log_path: self.log_path.clone(),
+            proxy_url: fleasion_platform_macos::default_env_proxy_url(),
+        });
+        ctx.request_repaint();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn start_tls_experiments(&mut self, _ctx: &egui::Context) {
+        self.push_log(
+            LogLevel::Warn,
+            "TLS experiments launch Roblox and read its logs; they need the macOS build.",
+        );
     }
 
     fn other_tab(&mut self, ui: &mut egui::Ui, tab: DashboardTab) {
@@ -4715,10 +4822,15 @@ mod tests {
             "Player: /Applications/Roblox.app/Contents/MacOS/RobloxPlayer".to_owned(),
             "  DFFlagHttpUseEmbeddedCaCerts: present in this binary".to_owned(),
         ];
+        let experiments = vec![
+            "1. DFFlagHttpUseEmbeddedCaCerts=True -> TLS verification failed: no request"
+                .to_owned(),
+        ];
         let report = diagnostic_report(
             &system,
             &roblox_log,
             &security,
+            &experiments,
             "running on 127.0.0.1:51234",
             "Env Proxy (env)",
             "{\n  \"proxy_mode\": \"env\"\n}",
@@ -4732,6 +4844,7 @@ mod tests {
             "Proxy\n",
             "Roblox Player log\n",
             "Roblox certificate flags\n",
+            "TLS experiments\n",
             "Settings (redacted)",
             "Recent log (last 300 lines)",
         ];
@@ -4753,6 +4866,8 @@ mod tests {
             "the Roblox log block is included"
         );
         assert!(report.contains("TlsVerificationFail"));
+        assert!(report.contains("\nTLS experiments\n"));
+        assert!(report.contains("1. DFFlagHttpUseEmbeddedCaCerts=True -> TLS verification failed"));
         assert!(report.contains("\"proxy_mode\": \"env\""));
         assert!(report.contains("line 399"), "newest line is included");
         assert!(

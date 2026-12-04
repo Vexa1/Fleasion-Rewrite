@@ -334,6 +334,27 @@ impl SecurityScanService {
         matches!(self.phase(), ScanPhase::Running { .. })
     }
 
+    /// How many certificate/TLS names the scan resolved, without copying them.
+    #[must_use]
+    pub fn flag_count(&self) -> usize {
+        match self.phase() {
+            ScanPhase::Done(scan) => scan.scan.flags.len(),
+            _ => 0,
+        }
+    }
+
+    /// Certificate/TLS flag names the finished scan resolved, empty otherwise.
+    ///
+    /// The experiments plan is built from exactly these names, so a flag the
+    /// binary does not register can never be trialled.
+    #[must_use]
+    pub fn flags(&self) -> Vec<String> {
+        match self.phase() {
+            ScanPhase::Done(scan) => scan.scan.flags.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// One line for the dashboard, empty before the scan starts.
     #[must_use]
     pub fn status_line(&self) -> String {

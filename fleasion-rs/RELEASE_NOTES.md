@@ -1,37 +1,38 @@
-# Fleasion Rust v0.1.8
+# Fleasion Rust v0.1.9
 
-## What's new in 0.1.8
+## What's new in 0.1.9
 
-This release reworks the dashboard's layout, theme, cards and log panel. Nothing
-about the proxy, certificates, launching, scraping or logging behaviour changed;
-the same buttons and settings sit in new places.
-
-- **Layout.** A compact top bar (title, status pill, Launch Roblox, Start/Stop
-  and a settings button) and a tab strip with the certificate summary. The
-  certificate check table moved into its own window, and failures stay pinned
-  above the scrolling content. The log panel is resizable and remembers its
-  height and collapsed state between runs.
-- **One theme.** A single dark palette, spacing grid, font scale and a set of
-  button and card helpers now live in `theme.rs`; every tab uses them instead of
-  its own colours.
-- **Proxy and Settings cards.** Routing, Intercept TLS version, Certificates and
-  Roblox are cards, with the less-used controls in a collapsed Advanced section.
-  Settings is grouped into General, Logging, Appearance, Cache and Startup cards
-  with a one-line help under each setting.
-- **Log panel.** Level and component filters, a search box, Show debug and Pause
-  auto-scroll; Copy all logs, Copy last 200 lines, Copy diagnostic report, Save
-  to file and Clear view; coloured monospace rows, virtualized with a fixed row
-  height so thousands of entries stay smooth; clicking a row opens its full text.
-  DEBUG and the periodic `pgrep`/`ps` polling lines are hidden by default and
-  still included in every copy and file.
-- **Other tabs.** Replacer, Scraper, Modifications, Miscellaneous and Subplace
-  Joiner use the same cards and headings, with empty-state messages instead of
-  blank areas. Tables have a header row, zebra striping and columns you can
-  resize by dragging a separator.
+- **Experiments card on the Proxy tab.** It runs the certificate FastFlag candidates
+  the binary scan found, one flag set per launch, and records what each launch
+  produced. Nothing about the proxy, the certificates or the normal Launch path
+  changed; this is an extra card with its own button.
+- **How a trial runs.** Fleasion quits Roblox, snapshots both
+  `ClientAppSettings.json` files it patches, writes the base flags plus exactly one
+  candidate flag, launches the Player through the same Env Proxy launcher the
+  Launch button uses, waits up to 12 seconds while re-writing the set every 250 ms
+  (the CA patch and the launch guard re-assert the base flags during a launch),
+  then reads the newest `*_Player_*_last.log` and the proxy session log.
+- **What it records.** Whether `TlsVerificationFail` appears, whether any request
+  arrived on `clientsettingscdn.roblox.com`, and whether the Player was still
+  running after 12 seconds. The files are restored byte for byte after every run and
+  Roblox is quit between runs. The run stops at the first set that makes a request
+  arrive or removes `TlsVerificationFail`, and the table and the copied diagnostic
+  report say which one it was.
+- **Safety.** The card carries Roblox's rule that custom FastFlags outside its
+  allowlist can get an account banned, the run button needs an acknowledgement, and
+  the first run needs a confirmation dialog. "Only allowlisted flags" is on by
+  default, which runs the baseline (the flags Launch already writes) because none of
+  the scanned certificate names is on Roblox's local allowlist — `ROUTING3.md`
+  explains why, and why Python delivers flags through the ClientSettings response
+  instead of the file.
 
 ## Verification
 
 - `cargo fmt --all` and `cargo check --workspace --all-targets --target
-  x86_64-apple-darwin` are clean, and `cargo test -p fleasion-gui` passes.
-- The UI was compiled but not rendered on a display; the visual layout of the
-  new cards, tables and filters has not been reviewed on a Mac.
+  x86_64-apple-darwin` are clean.
+- `cargo test -p fleasion-core -p fleasion-gui --target x86_64-unknown-linux-gnu`
+  passes (204 + 53 tests), including the new candidate, allowlist, verdict and report
+  tests.
+- No experiment was run: this release was built and tested on Linux, so the
+  launch/quit/wait loop, the log and CDN detection and the file restore have not
+  been exercised against Roblox, and the card has not been rendered on a display.

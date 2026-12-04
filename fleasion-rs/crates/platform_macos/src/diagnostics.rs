@@ -64,6 +64,38 @@ pub fn roblox_security_target() -> Option<fleasion_core::modifications::security
     })
 }
 
+/// Every `ClientAppSettings.json` Fleasion patches for the installed Player.
+///
+/// The TLS experiments write one flag set into exactly these files and restore
+/// them afterwards, so this is the same pair [`crate::client_settings`] owns.
+#[must_use]
+pub fn roblox_settings_paths() -> Vec<PathBuf> {
+    let Some(executable) = roblox_player_executable() else {
+        return Vec::new();
+    };
+    // <Roblox.app>/Contents/MacOS/RobloxPlayer -> <Roblox.app>/Contents
+    let Some(contents) = executable.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let resources = contents.join("Resources");
+    if !resources.is_dir() {
+        return Vec::new();
+    }
+    client_settings::settings_paths(&resources)
+}
+
+/// The newest `*_Player_*_last.log` and its text, never a CrashHandler log.
+///
+/// The TLS experiments read this file after each launch: `TlsVerificationFail`
+/// is printed by Roblox's own HTTP stack and appears nowhere else.
+#[must_use]
+pub fn newest_player_log() -> Option<(PathBuf, String)> {
+    let folder = roblox_log_dir()?;
+    let path = newest_log(&folder, is_player_log_name)?;
+    let text = read_log(&path).ok()?;
+    Some((path, text))
+}
+
 /// How many `pgrep` lines the system report keeps.
 pub const PROCESS_LINE_LIMIT: usize = 20;
 
