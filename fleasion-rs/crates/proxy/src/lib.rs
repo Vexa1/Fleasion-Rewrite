@@ -18,10 +18,12 @@ pub mod body_codec;
 pub mod ca;
 pub mod diag;
 pub mod error;
+pub mod observe;
 pub mod original;
 pub mod selftest;
 pub mod server;
 pub mod tls;
+pub mod tls_policy;
 pub mod traffic;
 pub mod upstream;
 
@@ -29,11 +31,13 @@ pub use auto_replace::AutoReplaceRule;
 pub use body_codec::Encoding;
 pub use error::ProxyError;
 pub use original::fetch_original_avatar_url;
-pub use selftest::{probe_via_proxy, ProbeError, ProbeReport};
+pub use selftest::{probe_handshake_via_proxy, probe_via_proxy, ProbeError, ProbeReport};
 pub use server::{
     default_bind_addr, start, ProxyConfig, ProxyLogEvent, ProxyObserver, ResponseContext,
     ResponseInterceptor, RunningProxy, UpstreamOverride,
 };
+pub use tls::{server_config_with_version, InterceptTlsVersion};
+pub use tls_policy::{InterceptTlsState, Rejection, SWITCH_AFTER_REJECTIONS};
 pub use traffic::{InterceptGate, PendingAction, Stage, TrafficEntry, TrafficLog};
 pub use upstream::{AutoConnector, UpstreamEndpoint, UpstreamMode, VpnCaps};
 

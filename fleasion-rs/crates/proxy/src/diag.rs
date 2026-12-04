@@ -107,6 +107,19 @@ pub fn describe_tls_failure(error: &std::io::Error) -> String {
     }
 }
 
+/// Registry name of the TLS alert an I/O error carries, if any.
+///
+/// A client that rejects our certificate answers with an alert such as
+/// `bad_certificate` or `unknown_ca`; `tokio-rustls` hides it inside the
+/// `std::io::Error`, so it has to be dug out by name.
+#[must_use]
+pub fn alert_name_from_error(error: &std::io::Error) -> Option<String> {
+    match find_rustls_error(error) {
+        Some(rustls::Error::AlertReceived(alert)) => Some(tls_alert_name(*alert)),
+        _ => None,
+    }
+}
+
 /// Search an io error's source chain for the rustls error inside it.
 fn find_rustls_error(error: &std::io::Error) -> Option<&rustls::Error> {
     let inner = error.get_ref()?;
@@ -161,6 +174,52 @@ pub fn alpn_name(protocol: Option<&[u8]>) -> String {
         || "none".to_owned(),
         |value| String::from_utf8_lossy(value).into_owned(),
     )
+}
+
+/// How many bytes of a request head are kept for the log.
+pub const HEAD_LIMIT: usize = 200;
+
+/// First [`HEAD_LIMIT`] bytes of an HTTP request head, on one line.
+///
+/// The query string and secret headers are redacted, because this text ends up
+/// in pasted support logs.
+#[must_use]
+pub fn request_head(
+    method: &http::Method,
+    uri: &http::Uri,
+    version: http::Version,
+    headers: &http::HeaderMap,
+) -> String {
+    let mut head = format!("{method} {} {version:?}", redacted_path(&uri.to_string()));
+    for (name, value) in headers {
+        let value = value.to_str().unwrap_or("<non-utf8 value>");
+        head.push_str(" | ");
+        head.push_str(&fleasion_core::logging::redact(&format!("{name}: {value}")));
+    }
+    truncate_head(&head)
+}
+
+/// Collapse a head onto one line and cut it at [`HEAD_LIMIT`] bytes.
+#[must_use]
+pub fn truncate_head(head: &str) -> String {
+    let single: String = head
+        .chars()
+        .map(|character| {
+            if matches!(character, '\r' | '\n') {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    if single.len() <= HEAD_LIMIT {
+        return single;
+    }
+    let mut end = HEAD_LIMIT;
+    while !single.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &single[..end])
 }
 
 /// Milliseconds with no decimals, for timings in log lines.
@@ -263,5 +322,58 @@ mod tests {
         let text = short_debug(&"a".repeat(400));
         assert!(text.ends_with('…'));
         assert_eq!(short_debug(&7), "7");
+    }
+
+    #[test]
+    fn alerts_are_named_from_an_io_error() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(AlertDescription::CertificateUnknown),
+        );
+        assert_eq!(
+            alert_name_from_error(&error),
+            Some("certificate_unknown".to_owned())
+        );
+        let plain = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof");
+        assert_eq!(alert_name_from_error(&plain), None);
+    }
+
+    #[test]
+    fn request_heads_are_redacted_and_single_line() {
+        let request = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("/v2/settings-compressed/application/MacDesktopClient?token=abc")
+            .header("host", "clientsettingscdn.roblox.com")
+            .header("cookie", ".ROBLOSECURITY=secret")
+            .body(())
+            .expect("request");
+        let head = request_head(
+            request.method(),
+            request.uri(),
+            request.version(),
+            request.headers(),
+        );
+        assert!(
+            head.starts_with("GET /v2/settings-compressed/"),
+            "got {head}"
+        );
+        assert!(head.contains("?<redacted>"), "the query is dropped: {head}");
+        assert!(
+            head.contains("host: clientsettingscdn.roblox.com"),
+            "got {head}"
+        );
+        assert!(!head.contains("secret"), "the cookie value leaked: {head}");
+        assert!(!head.contains('\n') && !head.contains('\r'));
+    }
+
+    #[test]
+    fn request_heads_are_cut_at_the_limit() {
+        let long = format!("GET /{} HTTP/1.1", "a".repeat(400));
+        let head = truncate_head(&long);
+        assert!(head.ends_with('…'));
+        assert_eq!(head.len(), HEAD_LIMIT + '…'.len_utf8());
+        assert_eq!(truncate_head("GET / HTTP/1.1"), "GET / HTTP/1.1");
+        let multiline = truncate_head("GET / HTTP/1.1\r\nhost: x");
+        assert_eq!(multiline, "GET / HTTP/1.1  host: x");
     }
 }

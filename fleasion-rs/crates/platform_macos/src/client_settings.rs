@@ -14,10 +14,18 @@
 //! `HttpError: TlsVerificationFail` while downloading critical settings.
 //!
 //! The file is merged, never replaced: flags the user or a launcher already set
-//! stay exactly as they were. Python also merges into the AppleBlox
-//! `Contents/MacOS/ClientSettings/ClientAppSettings.json` that AppleBlox
-//! regenerates on each launch (`reassert_macos_bootstrapper_flags`); that file
-//! is upgraded in place only when it already exists.
+//! stay exactly as they were.
+//!
+//! Two files per install, the same pair `fflag_manager.client_settings_targets_
+//! for_resource_dir` writes:
+//!
+//! * `<Resources>/ClientSettings/ClientAppSettings.json`, which Roblox reads for
+//!   its normal startup settings;
+//! * `<Contents>/MacOS/ClientSettings/ClientAppSettings.json`, which AppleBlox
+//!   deletes and recreates immediately before it starts Roblox and which Roblox
+//!   reads early in startup. It is created when missing, because otherwise the
+//!   forced flag never reaches that location on a machine without AppleBlox, and
+//!   re-asserted during the launch window by [`crate::launch_guard`].
 
 use std::fs;
 use std::io;
@@ -97,10 +105,12 @@ pub struct FlagChange {
     pub verified: bool,
 }
 
-/// Startup settings files for one install.
+/// One startup settings file, held in the resources root or in the bundle's
+/// `MacOS` folder. Both are written, created if missing.
 ///
-/// The AppleBlox launch-time copy is only returned when it already exists, the
-/// same condition Python uses before merging into it.
+/// `fflag_manager.client_settings_targets_for_resource_dir` returns the same two
+/// paths for a macOS app bundle, and `_write_client_settings_target` creates the
+/// parent directory before writing.
 #[must_use]
 pub fn settings_paths(resources: &Path) -> Vec<PathBuf> {
     let mut paths = vec![resources
@@ -121,13 +131,12 @@ pub fn settings_paths(resources: &Path) -> Vec<PathBuf> {
             == Some("app");
     if is_app_bundle {
         if let Some(contents) = resources.parent() {
-            let appleblox = contents
-                .join("MacOS")
-                .join("ClientSettings")
-                .join("ClientAppSettings.json");
-            if appleblox.is_file() {
-                paths.push(appleblox);
-            }
+            paths.push(
+                contents
+                    .join("MacOS")
+                    .join("ClientSettings")
+                    .join("ClientAppSettings.json"),
+            );
         }
     }
     paths
@@ -138,82 +147,120 @@ pub fn force_ca_flags(
     resources: &Path,
     backups: &BackupStore,
 ) -> Result<Vec<FlagChange>, SettingsError> {
-    let flags = forced_flags();
     let mut changes = Vec::new();
-
     for path in settings_paths(resources) {
-        let existing_exists = path.is_file();
-        let existing = if existing_exists {
-            fs::read_to_string(&path).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let mut object = serde_json::from_str::<Value>(&existing)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default();
+        changes.push(force_ca_flags_in(&path, backups)?);
+    }
+    Ok(changes)
+}
 
-        let before = Value::Object(object.clone());
-        for (name, value) in flags {
-            object.insert(name.to_owned(), Value::String(value.to_owned()));
-        }
-        let after = Value::Object(object.clone());
-        if existing_exists && before == after {
-            changes.push(flag_change(path, false, false));
-            continue;
-        }
+/// Force the flags into one startup settings file and log the result.
+///
+/// The per-file entry point exists for the launch guard, which re-asserts only
+/// the files a bootstrapper just rewrote.
+pub fn force_ca_flags_in(path: &Path, backups: &BackupStore) -> Result<FlagChange, SettingsError> {
+    let change = write_forced_flags(path, backups)?;
+    log_change(&change);
+    Ok(change)
+}
 
-        backups
-            .ensure_backup(&path)
-            .map_err(|error| SettingsError::Backup {
-                path: path.clone(),
-                source: error,
-            })?;
+/// Merge the flags into one file without logging.
+fn write_forced_flags(path: &Path, backups: &BackupStore) -> Result<FlagChange, SettingsError> {
+    let flags = forced_flags();
+    let existing_exists = path.is_file();
+    let existing = if existing_exists {
+        fs::read_to_string(path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut object = serde_json::from_str::<Value>(&existing)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
 
-        let serialised = serde_json::to_vec_pretty(&after).map_err(|error| SettingsError::Io {
-            path: path.clone(),
-            source: io::Error::other(error),
-        })?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| SettingsError::Io {
-                path: path.clone(),
-                source: error,
-            })?;
-        }
-        fsutil::write_preserving_mode(&path, &serialised).map_err(|error| SettingsError::Io {
-            path: path.clone(),
+    let before = Value::Object(object.clone());
+    for (name, value) in flags {
+        object.insert(name.to_owned(), Value::String(value.to_owned()));
+    }
+    let after = Value::Object(object.clone());
+    if existing_exists && before == after {
+        return Ok(flag_change(path.to_path_buf(), false, false));
+    }
+
+    backups
+        .ensure_backup(path)
+        .map_err(|error| SettingsError::Backup {
+            path: path.to_path_buf(),
             source: error,
         })?;
-        changes.push(flag_change(path, true, !existing_exists));
+
+    let serialised = serde_json::to_vec_pretty(&after).map_err(|error| SettingsError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::other(error),
+    })?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| SettingsError::Io {
+            path: path.to_path_buf(),
+            source: error,
+        })?;
     }
-    for change in &changes {
+    fsutil::write_preserving_mode(path, &serialised).map_err(|error| SettingsError::Io {
+        path: path.to_path_buf(),
+        source: error,
+    })?;
+    Ok(flag_change(path.to_path_buf(), true, !existing_exists))
+}
+
+fn log_change(change: &FlagChange) {
+    flog!(
+        info,
+        Fflag,
+        "{} {} ({})",
+        if change.changed {
+            "Wrote startup flags to"
+        } else {
+            "Startup flags already current in"
+        },
+        change.path.display(),
+        if change.created {
+            "created"
+        } else {
+            "existing"
+        }
+    );
+    if let Some(value) = &change.value {
         flog!(
             info,
             Fflag,
-            "{} {} ({})",
-            if change.changed {
-                "Wrote startup flags to"
-            } else {
-                "Startup flags already current in"
-            },
+            "{EMBEDDED_CA_FLAG} in {}: {value} (verified={})",
             change.path.display(),
-            if change.created {
-                "created"
-            } else {
-                "existing"
-            }
+            change.verified
         );
-        if let Some(value) = &change.value {
-            flog!(
-                info,
-                Fflag,
-                "{EMBEDDED_CA_FLAG} in {}: {value} (verified={})",
-                change.path.display(),
-                change.verified
-            );
-        }
     }
-    Ok(changes)
+}
+
+/// Cheap change detector for a settings file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsSignature {
+    /// Modification time in nanoseconds since the Unix epoch.
+    pub modified_ns: u128,
+    /// File size in bytes.
+    pub size: u64,
+}
+
+/// Signature of `path`, or `None` when it does not exist.
+#[must_use]
+pub fn signature(path: &Path) -> Option<SettingsSignature> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(SettingsSignature {
+        modified_ns: modified.as_nanos(),
+        size: meta.len(),
+    })
 }
 
 fn flag_change(path: PathBuf, changed: bool, created: bool) -> FlagChange {
@@ -314,8 +361,9 @@ mod tests {
         fs::create_dir_all(&resources).expect("resources");
 
         let changes = force_ca_flags(&resources, &backups).expect("force");
-        assert_eq!(changes.len(), 1);
+        assert_eq!(changes.len(), 2, "resources and MacOS startup files");
         assert!(changes[0].changed && changes[0].created);
+        assert!(changes[1].changed && changes[1].created);
 
         let path = &changes[0].path;
         assert!(has_forced_flags(path));
@@ -386,14 +434,12 @@ mod tests {
     }
 
     #[test]
-    fn appleblox_launch_settings_are_only_upgraded_when_present() {
+    fn both_startup_settings_files_are_written_and_created() {
         let dir = tempfile::tempdir().expect("temp");
         let backups = BackupStore::at(dir.path().join("backups"));
         let app = dir.path().join("Roblox.app");
         let resources = app.join("Contents").join("Resources");
         fs::create_dir_all(resources.join("ClientSettings")).expect("resources");
-
-        assert_eq!(settings_paths(&resources).len(), 1);
 
         let launch = app
             .join("Contents")
@@ -403,13 +449,58 @@ mod tests {
         fs::create_dir_all(launch.parent().expect("parent")).expect("macos");
         fs::write(&launch, "{\"FFlagBootstrapper\":\"True\"}").expect("seed");
 
-        let paths = settings_paths(&resources);
-        assert_eq!(paths.len(), 2);
+        assert_eq!(settings_paths(&resources).len(), 2);
         let changes = force_ca_flags(&resources, &backups).expect("force");
         assert_eq!(changes.len(), 2);
         assert!(has_forced_flags(&launch));
+        assert!(changes[1].verified);
         let value: Value =
             serde_json::from_str(&fs::read_to_string(&launch).expect("read")).expect("json");
         assert_eq!(value["FFlagBootstrapper"], Value::String("True".to_owned()));
+    }
+
+    #[test]
+    fn a_missing_launch_settings_file_is_created() {
+        let dir = tempfile::tempdir().expect("temp");
+        let backups = BackupStore::at(dir.path().join("backups"));
+        let app = dir.path().join("Roblox.app");
+        let resources = app.join("Contents").join("Resources");
+        fs::create_dir_all(&resources).expect("resources");
+
+        let launch = app
+            .join("Contents")
+            .join("MacOS")
+            .join("ClientSettings")
+            .join("ClientAppSettings.json");
+        assert!(!launch.exists());
+
+        let changes = force_ca_flags(&resources, &backups).expect("force");
+        assert_eq!(changes.len(), 2);
+        assert!(changes[1].created, "the MacOS startup file is created");
+        assert!(has_forced_flags(&launch));
+
+        // Restoring removes the file Fleasion created there and the original
+        // resources file is deleted as well.
+        restore_ca_flags(&resources, &backups).expect("restore");
+        assert!(!launch.exists());
+    }
+
+    #[test]
+    fn a_rewritten_file_is_noticed_by_its_signature() {
+        let dir = tempfile::tempdir().expect("temp");
+        let backups = BackupStore::at(dir.path().join("backups"));
+        let resources = dir.path().join("Resources");
+        fs::create_dir_all(&resources).expect("resources");
+        force_ca_flags(&resources, &backups).expect("force");
+
+        let path = resources
+            .join("ClientSettings")
+            .join("ClientAppSettings.json");
+        let first = signature(&path).expect("signature");
+        assert_eq!(signature(&path), Some(first));
+
+        fs::write(&path, "{}").expect("rewrite");
+        assert_ne!(signature(&path), Some(first));
+        assert_eq!(signature(&dir.path().join("missing.json")), None);
     }
 }

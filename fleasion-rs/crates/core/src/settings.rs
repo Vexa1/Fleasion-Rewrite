@@ -508,6 +508,32 @@ impl Settings {
         self.set_and_save("proxy_mode", json!(normalised))
     }
 
+    /// Client-facing TLS version for intercepted connections.
+    ///
+    /// `"auto"` offers TLS 1.2 and 1.3, `"tls12"` pins 1.2 (the default,
+    /// Python's `PROXY_TLS_MAX_VERSION`) and `"tls13"` pins 1.3.
+    #[must_use]
+    pub fn intercept_tls_version(&self) -> &'static str {
+        match str_value(self.get("intercept_tls_version"), "tls12")
+            .to_lowercase()
+            .as_str()
+        {
+            "auto" => "auto",
+            "tls13" => "tls13",
+            _ => "tls12",
+        }
+    }
+
+    /// Persist the client-facing TLS version.
+    pub fn set_intercept_tls_version(&mut self, value: &str) -> Result<(), SettingsSaveError> {
+        let normalised = match value.to_lowercase().as_str() {
+            "auto" => "auto",
+            "tls13" => "tls13",
+            _ => "tls12",
+        };
+        self.set_and_save("intercept_tls_version", json!(normalised))
+    }
+
     /// Whether the proxy features are enabled.
     ///
     /// macOS only allows them together with the managed Rosemary launch path,
@@ -1376,6 +1402,21 @@ mod tests {
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         fs::write(&path, body).expect("write fixture");
         path
+    }
+
+    #[test]
+    fn intercept_tls_version_defaults_to_tls12_and_normalises() {
+        // The key is written on the first change instead of shipping in
+        // DEFAULT_SETTINGS, which stays byte-for-byte equal to Python's.
+        let dir = TempDir::new("intercept-tls");
+        let mut settings = Settings::defaults_at(dir.path().join("settings.json"));
+        assert_eq!(settings.intercept_tls_version(), "tls12");
+        settings.set_intercept_tls_version("TLS13").expect("save");
+        assert_eq!(settings.intercept_tls_version(), "tls13");
+        settings
+            .set_intercept_tls_version("nonsense")
+            .expect("save");
+        assert_eq!(settings.intercept_tls_version(), "tls12");
     }
 
     #[test]

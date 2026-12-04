@@ -23,6 +23,7 @@ use fleasion_core::{cache_dir, config_dir, Settings};
 use fleasion_platform_macos::{ApplyOutcome, RobloxPatcher, SystemProxySession, Watcher};
 #[cfg(target_os = "macos")]
 use fleasion_proxy::ca::CertificateAuthority;
+use fleasion_proxy::InterceptTlsVersion;
 
 use crate::clipboard;
 use crate::events::AppEvent;
@@ -126,6 +127,16 @@ struct RobloxStatus {
 #[cfg(target_os = "macos")]
 const ROBLOX_STATUS_INTERVAL: Duration = Duration::from_secs(2);
 
+/// One Roblox Player process the status poll has seen.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+struct TrackedPlayer {
+    /// Process id from `pgrep -x RobloxPlayer`.
+    pid: u32,
+    /// When the process started, from `ps -o etime` at its first sighting.
+    started: Instant,
+}
+
 /// A startup/stop failure kept visible until the next command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyFailure {
@@ -206,6 +217,17 @@ fn log_ca_audit() {
     fleasion_core::flog!(debug, Cert, "CA audit is macOS-only");
 }
 
+/// Roblox's own logs, for the diagnostic report
+#[cfg(target_os = "macos")]
+fn roblox_log_lines() -> Vec<String> {
+    fleasion_platform_macos::diagnostics::roblox_log_lines()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn roblox_log_lines() -> Vec<String> {
+    vec!["Roblox logs are only read on macOS.".to_owned()]
+}
+
 /// System facts for the diagnostic report
 #[cfg(target_os = "macos")]
 fn system_report_lines() -> Vec<String> {
@@ -224,6 +246,7 @@ fn system_report_lines() -> Vec<String> {
 /// One block a person can read without anything else attached
 fn diagnostic_report(
     system_lines: &[String],
+    roblox_lines: &[String],
     proxy_line: &str,
     routing: &str,
     settings_json: &str,
@@ -254,6 +277,13 @@ fn diagnostic_report(
     report.push_str("\nProxy\n");
     report.push_str(&format!("  Listen address: {proxy_line}\n"));
     report.push_str(&format!("  Routing mode: {routing}\n"));
+    report.push_str("\nRoblox Player log\n");
+    if roblox_lines.is_empty() {
+        report.push_str("  (no Roblox log was found)\n");
+    }
+    for line in roblox_lines {
+        report.push_str(&format!("  {line}\n"));
+    }
     report.push_str("\nSettings (redacted)\n");
     report.push_str(settings_json);
     if !settings_json.ends_with('\n') {
@@ -374,6 +404,9 @@ pub struct FleasionApp {
     roblox_status: RobloxStatus,
     #[cfg(target_os = "macos")]
     last_roblox_status_check: Option<Instant>,
+    /// Player processes seen by the status poll, so exits can be logged.
+    #[cfg(target_os = "macos")]
+    roblox_processes: Vec<TrackedPlayer>,
     proxy_testing: bool,
     confirm_restore_everything: bool,
     restoring_everything: bool,
@@ -382,6 +415,21 @@ pub struct FleasionApp {
     /// Why the last CA self-test failed, which blocks Launch Roblox.
     #[cfg(target_os = "macos")]
     ca_self_test_failure: Option<String>,
+    /// Last per-host verification result, shown on the Proxy tab.
+    #[cfg(target_os = "macos")]
+    ca_self_test: Option<fleasion_platform_macos::CaSelfTest>,
+    /// A certificate reset is running on its worker thread.
+    #[cfg(target_os = "macos")]
+    certificates_resetting: bool,
+    /// The automatic certificate reset already ran in this session.
+    #[cfg(target_os = "macos")]
+    certificates_reset_this_run: bool,
+    /// Repairs startup settings a bootstrapper rewrites during a launch.
+    #[cfg(target_os = "macos")]
+    launch_settings_guard: Option<fleasion_platform_macos::LaunchSettingsGuard>,
+    /// Egui context, so background work can wake the UI.
+    #[cfg(target_os = "macos")]
+    app_ctx: egui::Context,
     #[cfg(target_os = "macos")]
     roblox_ca_watcher: Option<RobloxCaWatcher>,
     #[cfg(target_os = "macos")]
@@ -577,6 +625,8 @@ impl FleasionApp {
             roblox_status: RobloxStatus::default(),
             #[cfg(target_os = "macos")]
             last_roblox_status_check: None,
+            #[cfg(target_os = "macos")]
+            roblox_processes: Vec::new(),
             proxy_testing: false,
             confirm_restore_everything: false,
             restoring_everything: false,
@@ -584,6 +634,16 @@ impl FleasionApp {
             launch_link: String::new(),
             #[cfg(target_os = "macos")]
             ca_self_test_failure: None,
+            #[cfg(target_os = "macos")]
+            ca_self_test: None,
+            #[cfg(target_os = "macos")]
+            certificates_resetting: false,
+            #[cfg(target_os = "macos")]
+            certificates_reset_this_run: false,
+            #[cfg(target_os = "macos")]
+            launch_settings_guard: None,
+            #[cfg(target_os = "macos")]
+            app_ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "macos")]
             roblox_ca_watcher: None,
             #[cfg(target_os = "macos")]
@@ -733,8 +793,10 @@ impl FleasionApp {
             Err(error) => format!("Could not serialise the settings: {error}"),
         };
         let system_lines = system_report_lines();
+        let roblox_lines = roblox_log_lines();
         let report = diagnostic_report(
             &system_lines,
+            &roblox_lines,
             &proxy_line,
             &routing,
             &settings_json,
@@ -822,8 +884,12 @@ impl FleasionApp {
                 return;
             }
         };
-        let report =
-            fleasion_platform_macos::install_trust(&ca.certificate_path(), ca.certificate_pem());
+        let leaf = Self::trust_audit_leaf(&ca);
+        let report = fleasion_platform_macos::install_trust(
+            &ca.certificate_path(),
+            ca.certificate_pem(),
+            leaf.as_deref(),
+        );
         if report.trusted {
             self.log_trust_report(&report);
             return;
@@ -849,6 +915,18 @@ impl FleasionApp {
 
     #[cfg(not(target_os = "macos"))]
     fn ensure_login_keychain_trust(&mut self) {}
+
+    /// The leaf `security verify-cert` also checks during a trust pass.
+    ///
+    /// `clientsettingscdn.roblox.com` is the host whose fetch the Player log
+    /// reports as `TlsVerificationFail`, so a broken chain for that leaf shows
+    /// up here before a launch.
+    #[cfg(target_os = "macos")]
+    fn trust_audit_leaf(ca: &CertificateAuthority) -> Option<std::path::PathBuf> {
+        ca.leaf_for_host("clientsettingscdn.roblox.com")
+            .ok()
+            .map(|leaf| leaf.certificate_path().to_path_buf())
+    }
 
     /// Log one keychain trust pass, including the CA fingerprint and whether
     /// `security verify-cert` accepted it for the SSL policy.
@@ -879,6 +957,46 @@ impl FleasionApp {
                     report.removed_stale
                 ),
             );
+        }
+        if report.removed_duplicates > 0 {
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "Removed {} duplicate copy(ies) of the Fleasion CA from the login keychain.",
+                    report.removed_duplicates
+                ),
+            );
+        }
+        if let Some(audit) = &report.audit {
+            match &audit.user_settings.error {
+                Some(error) => self.push_log(
+                    LogLevel::Warn,
+                    format!("security dump-trust-settings (user domain) failed: {error}"),
+                ),
+                None => self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "User trust settings: {} line(s), {} mentioning the Fleasion CA.",
+                        audit.user_settings.lines.len(),
+                        audit.user_settings.fleasion_entries
+                    ),
+                ),
+            }
+            if let Some((_, verdict)) = &audit.leaf {
+                match verdict {
+                    Ok(()) => self.push_log(
+                        LogLevel::Info,
+                        "security verify-cert accepted the clientsettingscdn.roblox.com leaf for the SSL policy."
+                            .to_owned(),
+                    ),
+                    Err(error) => self.push_log(
+                        LogLevel::Warn,
+                        format!(
+                            "security verify-cert did not accept the clientsettingscdn.roblox.com leaf: {error}"
+                        ),
+                    ),
+                }
+            }
         }
         if report.verified {
             self.push_log(
@@ -932,8 +1050,12 @@ impl FleasionApp {
         );
         let patcher = RobloxPatcher::new(ca.certificate_pem().to_owned());
         self.log_ca_patch(&patcher.apply());
-        let report =
-            fleasion_platform_macos::install_trust(&ca.certificate_path(), ca.certificate_pem());
+        let leaf = Self::trust_audit_leaf(&ca);
+        let report = fleasion_platform_macos::install_trust(
+            &ca.certificate_path(),
+            ca.certificate_pem(),
+            leaf.as_deref(),
+        );
         self.log_trust_report(&report);
     }
 
@@ -941,53 +1063,61 @@ impl FleasionApp {
     #[allow(dead_code)]
     fn ensure_proxy_ca_installed(&mut self) {}
 
-    /// Startup self-test: trust only the CA read back from Roblox's bundle and
-    /// complete a TLS handshake with the local proxy.
+    /// Run the CA self-test: patch the bundles, then verify every intercepted
+    /// host with rustls, `openssl` and `curl`.
     ///
-    /// Returns `false` when Roblox must not be launched, and leaves the reason
-    /// in the dashboard. The patch is re-applied first, so a Roblox update that
-    /// replaced `cacert.pem` is repaired before the check.
+    /// The patch is re-applied first, so a Roblox update that replaced
+    /// `cacert.pem` is repaired before the certificates are checked.
     #[cfg(target_os = "macos")]
-    fn run_ca_self_test(&mut self, addr: std::net::SocketAddr) -> bool {
-        let ca = match CertificateAuthority::ensure_default() {
-            Ok(ca) => ca,
-            Err(error) => {
-                let reason = format!("the proxy CA is unavailable: {error}");
-                self.ca_self_test_failure = Some(reason.clone());
-                self.report_integration_failure("Roblox CA self-test failed", reason);
-                return false;
-            }
-        };
+    fn ca_self_test_report(
+        &mut self,
+        addr: std::net::SocketAddr,
+    ) -> Result<fleasion_platform_macos::CaSelfTest, String> {
+        let ca = CertificateAuthority::ensure_default()
+            .map_err(|error| format!("the proxy CA is unavailable: {error}"))?;
         let patcher = RobloxPatcher::new(ca.certificate_pem().to_owned());
-        let report = fleasion_platform_macos::run_ca_self_test(
+        Ok(fleasion_platform_macos::run_ca_self_test(
             &patcher,
             addr,
-            fleasion_platform_macos::SELF_TEST_HOST,
-        );
+            Some(&ca),
+        ))
+    }
+
+    /// Log one self-test result and decide whether a launch may proceed.
+    ///
+    /// A launch is blocked only when `clientsettings.roblox.com` or
+    /// `clientsettingscdn.roblox.com` fails, and the user can always override
+    /// that from the banner.
+    #[cfg(target_os = "macos")]
+    fn apply_ca_self_test(&mut self, report: fleasion_platform_macos::CaSelfTest) -> bool {
+        let blocked = report.blocks_launch();
+        let level = if blocked {
+            LogLevel::Error
+        } else {
+            LogLevel::Info
+        };
         for line in &report.lines {
-            self.push_log(
-                if report.passed() {
-                    LogLevel::Info
-                } else {
-                    LogLevel::Error
-                },
-                format!("Roblox CA self-test: {line}"),
-            );
+            self.push_log(level, format!("Roblox CA self-test: {line}"));
+        }
+        for line in report.host_lines() {
+            self.push_log(level, format!("Roblox TLS verification: {line}"));
         }
         self.push_log(
             LogLevel::Info,
             format!(
-                "Roblox CA self-test fingerprints: proxy CA {}; matched bundles {}.",
+                "Roblox CA self-test fingerprints: proxy CA {}; matched bundles {} of {}.",
                 report.ca_fingerprint.as_deref().unwrap_or("unreadable"),
-                report.matched
+                report.matched,
+                report.matched + report.mismatched
             ),
         );
+        self.ca_self_test = Some(report.clone());
 
-        if report.passed() {
+        if !blocked {
             self.ca_self_test_failure = None;
             self.push_log(
                 LogLevel::Info,
-                format!("Roblox CA self-test passed: {}.", report.summary()),
+                format!("Roblox TLS verification passed: {}.", report.summary()),
             );
             return true;
         }
@@ -997,17 +1127,164 @@ impl FleasionApp {
         self.report_integration_failure(
             "Roblox CA self-test failed",
             format!(
-                "{reason}. The self-test connects to the local proxy for {} trusting only the CA stored in Roblox's ssl/cacert.pem, the same check Roblox makes, so launching now would fail with TlsVerificationFail.",
-                fleasion_platform_macos::SELF_TEST_HOST
+                "{reason}. This is the check Roblox's own TLS client makes against its ssl/cacert.pem, so launching now would fail with TlsVerificationFail. Fix the failure above or use Launch anyway."
             ),
         );
         false
+    }
+
+    /// Run the self-test and wait for it; used right before a launch.
+    #[cfg(target_os = "macos")]
+    fn run_ca_self_test(&mut self, addr: std::net::SocketAddr) -> bool {
+        match self.ca_self_test_report(addr) {
+            Ok(report) => self.apply_ca_self_test(report),
+            Err(reason) => {
+                self.ca_self_test_failure = Some(reason.clone());
+                self.report_integration_failure("Roblox CA self-test failed", reason);
+                false
+            }
+        }
+    }
+
+    /// Run the self-test in the background when the listener comes up.
+    ///
+    /// The sweep runs `openssl` and `curl` for several hosts, so it must never
+    /// hold the render thread; the result arrives as
+    /// [`AppEvent::CaSelfTestFinished`].
+    #[cfg(target_os = "macos")]
+    fn start_ca_self_test(&mut self, addr: std::net::SocketAddr) {
+        let sender = self.events_tx.clone();
+        let repaint = self.app_ctx.clone();
+        self.push_log(
+            LogLevel::Info,
+            "Checking every intercepted host with rustls, openssl and curl…".to_owned(),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("fleasion-ca-self-test".to_owned())
+            .spawn(move || {
+                let outcome = match CertificateAuthority::ensure_default() {
+                    Ok(ca) => {
+                        let patcher = RobloxPatcher::new(ca.certificate_pem().to_owned());
+                        Ok(Box::new(fleasion_platform_macos::run_ca_self_test(
+                            &patcher,
+                            addr,
+                            Some(&ca),
+                        )))
+                    }
+                    Err(error) => Err(format!("the proxy CA is unavailable: {error}")),
+                };
+                let _ = sender.send(AppEvent::CaSelfTestFinished(outcome));
+                repaint.request_repaint();
+            });
+        if let Err(error) = spawned {
+            self.push_log(
+                LogLevel::Error,
+                format!("The Roblox CA self-test could not be started: {error}"),
+            );
+        }
+    }
+
+    /// Apply a self-test that finished on its worker thread.
+    #[cfg(target_os = "macos")]
+    fn handle_ca_self_test_finished(
+        &mut self,
+        result: Result<Box<fleasion_platform_macos::CaSelfTest>, String>,
+    ) {
+        match result {
+            Ok(report) => {
+                let failed = !report.all_hosts_passed();
+                self.apply_ca_self_test(*report);
+                // Item 2: a self-test that fails once right after the listener
+                // comes up resets the certificates automatically, exactly once
+                // per session, and the reset finishes by re-running the checks.
+                if failed && !self.certificates_reset_this_run {
+                    self.certificates_reset_this_run = true;
+                    self.push_log(
+                        LogLevel::Warn,
+                        "A Roblox CA self-test failed; resetting the certificates automatically (once per run) and re-running the checks."
+                            .to_owned(),
+                    );
+                    self.reset_certificates();
+                }
+            }
+            Err(reason) => {
+                self.ca_self_test_failure = Some(reason.clone());
+                self.report_integration_failure("Roblox CA self-test failed", reason);
+            }
+        }
+    }
+
+    /// Remove every installed certificate and install a freshly generated CA.
+    ///
+    /// Runs on a worker thread because it spawns `security` and rewrites every
+    /// bundle; the result arrives as [`AppEvent::CertificatesResetFinished`],
+    /// which then re-runs the self-test.
+    #[cfg(target_os = "macos")]
+    fn reset_certificates(&mut self) {
+        if self.certificates_resetting {
+            return;
+        }
+        self.certificates_resetting = true;
+        self.push_log(
+            LogLevel::Warn,
+            "Resetting the certificates: removing the CA from the login keychain and every cacert.pem, deleting the cached leaves, then minting a fresh CA."
+                .to_owned(),
+        );
+        let sender = self.events_tx.clone();
+        let repaint = self.app_ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("fleasion-cert-reset".to_owned())
+            .spawn(move || {
+                let outcome = fleasion_platform_macos::reset_certificates();
+                let result = match outcome.error.clone() {
+                    Some(error) => Err(error),
+                    None => Ok(Box::new(outcome)),
+                };
+                let _ = sender.send(AppEvent::CertificatesResetFinished(result));
+                repaint.request_repaint();
+            });
+        if let Err(error) = spawned {
+            self.certificates_resetting = false;
+            self.report_integration_failure("Certificate reset failed", error.to_string());
+        }
+    }
+
+    /// Apply a certificate reset that finished on its worker thread.
+    #[cfg(target_os = "macos")]
+    fn handle_certificates_reset_finished(
+        &mut self,
+        result: Result<Box<fleasion_platform_macos::CertificateReset>, String>,
+    ) {
+        self.certificates_resetting = false;
+        match result {
+            Ok(report) => {
+                for message in &report.messages {
+                    self.push_log(LogLevel::Info, message.clone());
+                }
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Certificate reset complete: new CA {}.",
+                        report.new_fingerprint.as_deref().unwrap_or("unreadable")
+                    ),
+                );
+                if let ProxyStatus::Running { addr } = self.status {
+                    self.start_ca_self_test(addr);
+                }
+            }
+            Err(error) => {
+                self.report_integration_failure("Certificate reset failed", error);
+            }
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
     fn run_ca_self_test(&mut self, _addr: std::net::SocketAddr) -> bool {
         true
     }
+
+    #[cfg(not(target_os = "macos"))]
+    fn start_ca_self_test(&mut self, _addr: std::net::SocketAddr) {}
 
     fn start_proxy(&mut self) {
         if !self.status.can_start() {
@@ -1049,7 +1326,16 @@ impl FleasionApp {
             ),
         );
         let interceptor = self.client_settings_interceptor();
-        if !self.worker.start(interceptor) {
+        let intercept_tls_version =
+            InterceptTlsVersion::from_key(self.settings.intercept_tls_version());
+        self.push_log(
+            LogLevel::Info,
+            &format!(
+                "Intercepted connections use {}.",
+                intercept_tls_version.label()
+            ),
+        );
+        if !self.worker.start(interceptor, intercept_tls_version) {
             self.status = ProxyStatus::Failed;
             self.failure = Some(ProxyFailure {
                 summary: "The background proxy runtime is not available.".to_owned(),
@@ -1290,6 +1576,73 @@ impl FleasionApp {
             running: status.running,
             using_proxy: status.using_proxy,
         };
+        if let Some(error) = &status.scan_error {
+            // A failed pgrep is not an exit, so tracked processes are kept
+            fleasion_core::flog!(debug, Launch, "Roblox process scan failed: {error}");
+        } else {
+            self.track_roblox_processes(&status.pids);
+        }
+    }
+
+    /// Log Player processes as they appear and exit.
+    ///
+    /// The poll runs every [`ROBLOX_STATUS_INTERVAL`], so an exit is noticed up
+    /// to two seconds late; the line says so rather than pretending to know the
+    /// exact instant.
+    #[cfg(target_os = "macos")]
+    fn track_roblox_processes(&mut self, pids: &[u32]) {
+        use fleasion_platform_macos::roblox_status::{format_uptime, process_elapsed};
+
+        let mut gone = Vec::new();
+        self.roblox_processes.retain(|tracked| {
+            let alive = pids.contains(&tracked.pid);
+            if !alive {
+                gone.push(*tracked);
+            }
+            alive
+        });
+        for tracked in gone {
+            let at = fleasion_core::logging::utc_parts(std::time::SystemTime::now()).format_ms();
+            fleasion_core::flog!(
+                info,
+                Launch,
+                "Roblox Player process {} exited; uptime about {}; exit seen at {at} UTC (the status poll runs every 2 s, so the exit itself was up to 2 s earlier)",
+                tracked.pid,
+                format_uptime(tracked.started.elapsed()),
+            );
+        }
+        for pid in pids {
+            if self
+                .roblox_processes
+                .iter()
+                .any(|tracked| tracked.pid == *pid)
+            {
+                continue;
+            }
+            let started = match process_elapsed(*pid) {
+                Some(elapsed) => {
+                    fleasion_core::flog!(
+                        info,
+                        Launch,
+                        "Roblox Player process {pid} is running; it had been up for {} when the status poll first saw it (ps -p {pid} -o etime)",
+                        format_uptime(elapsed)
+                    );
+                    Instant::now()
+                        .checked_sub(elapsed)
+                        .unwrap_or_else(Instant::now)
+                }
+                None => {
+                    fleasion_core::flog!(
+                        warn,
+                        Launch,
+                        "Roblox Player process {pid} is running, but ps could not say for how long; its uptime is measured from this poll"
+                    );
+                    Instant::now()
+                }
+            };
+            self.roblox_processes
+                .push(TrackedPlayer { pid: *pid, started });
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1484,6 +1837,9 @@ impl FleasionApp {
 
     #[cfg(target_os = "macos")]
     fn stop_roblox_ca_watcher(&mut self) {
+        if let Some(mut guard) = self.launch_settings_guard.take() {
+            guard.stop();
+        }
         if let Some(mut state) = self.roblox_ca_watcher.take() {
             state.watcher.stop();
             self.push_log(
@@ -1518,159 +1874,43 @@ impl FleasionApp {
 
     #[cfg(target_os = "macos")]
     fn log_ca_patch(&mut self, outcome: &ApplyOutcome) {
-        if outcome.installs.is_empty() {
-            self.push_log(
-                LogLevel::Warn,
-                "Roblox CA patch: no Roblox installs found; the watcher will retry.",
-            );
-            return;
-        }
-
-        self.push_log(
-            if outcome.failed() == 0 {
-                LogLevel::Info
-            } else {
-                LogLevel::Error
-            },
-            format!(
-                "Roblox CA patch: {}/{} install(s) verified; backups in {}.",
-                outcome.patched(),
-                outcome.installs.len(),
-                fleasion_core::paths::roblox_backup_dir().display()
-            ),
-        );
-
-        for install in &outcome.installs {
-            let resources = install.resources.display();
-            if let Some(state) = &install.bundle {
-                self.push_log(
-                    if state.healthy() && install.cacert_backed_up {
-                        LogLevel::Info
-                    } else if state.healthy() {
-                        LogLevel::Warn
-                    } else {
-                        LogLevel::Error
-                    },
-                    format!(
-                        "{resources}/ssl/cacert.pem: health={} ({} bytes, {} certs, {} Fleasion, {} current); backup {}; {}; {}.",
-                        state.health.reason(),
-                        state.size,
-                        state.total_certificates,
-                        state.fleasion_certificates,
-                        state.current_certificates,
-                        if install.cacert_backed_up {
-                            "present"
-                        } else {
-                            "missing"
-                        },
-                        if install.cacert_verified {
-                            "CA verified present"
-                        } else {
-                            "CA NOT present after write"
-                        },
-                        install.primary_fingerprint
-                    ),
-                );
-            } else {
-                self.push_log(
-                    LogLevel::Error,
-                    format!("{resources}/ssl/cacert.pem could not be read after the write."),
-                );
-            }
-
-            for flag in &install.settings {
-                let value = flag.value.as_deref().unwrap_or("<missing>");
-                self.push_log(
-                    if flag.verified {
-                        LogLevel::Info
-                    } else {
-                        LogLevel::Error
-                    },
-                    format!(
-                        "{} at {}: {value} ({}).",
-                        fleasion_platform_macos::EMBEDDED_CA_FLAG,
-                        flag.path.display(),
-                        if flag.verified {
-                            "verified present"
-                        } else {
-                            "NOT present after write"
-                        }
-                    ),
-                );
-            }
-            if install.settings.is_empty() {
-                self.push_log(
-                    LogLevel::Error,
-                    format!("No startup settings file was verified for {resources}."),
-                );
-            } else if !install.settings_verified {
-                self.push_log(
-                    LogLevel::Error,
-                    format!(
-                        "The CA FastFlag was not verified in every settings file for {resources}."
-                    ),
-                );
-            }
-
-            for installer in &install.installer_ca {
-                if let Some(error) = &installer.error {
-                    self.push_log(
-                        LogLevel::Error,
-                        format!("Installer cacert.pem {}: {error}", installer.path.display()),
-                    );
-                    continue;
-                }
-                let health = installer
-                    .state
-                    .as_ref()
-                    .map_or("unknown", |state| state.health.reason());
-                self.push_log(
-                    if installer.verified && installer.backed_up {
-                        LogLevel::Info
-                    } else if installer.verified {
-                        LogLevel::Warn
-                    } else {
-                        LogLevel::Error
-                    },
-                    format!(
-                        "Installer cacert.pem {}: health={health}; backup {}; {}; {}.",
-                        installer.path.display(),
-                        if installer.backed_up {
-                            "present"
-                        } else {
-                            "missing"
-                        },
-                        if installer.verified {
-                            "CA verified present"
-                        } else {
-                            "CA NOT present after write"
-                        },
-                        installer.fingerprint_report()
-                    ),
-                );
-            }
-
-            if install.patched() {
-                self.push_log(
-                    LogLevel::Info,
-                    format!(
-                        "Roblox CA and {} verified present for {resources}.",
-                        fleasion_platform_macos::EMBEDDED_CA_FLAG
-                    ),
-                );
-            } else if let Some(error) = &install.error {
-                self.push_log(
-                    LogLevel::Error,
-                    format!("Roblox CA patch incomplete for {resources}: {error}"),
-                );
-            } else {
-                self.push_log(
-                    LogLevel::Error,
-                    format!("Roblox CA patch incomplete for {resources}."),
-                );
-            }
+        for line in fleasion_platform_macos::outcome_lines(outcome) {
+            let level = match line.level {
+                fleasion_platform_macos::PatchLogLevel::Info => LogLevel::Info,
+                fleasion_platform_macos::PatchLogLevel::Warn => LogLevel::Warn,
+                fleasion_platform_macos::PatchLogLevel::Error => LogLevel::Error,
+            };
+            self.push_log(level, format!("{}.", line.text));
         }
     }
+
+    /// Watch the startup settings while this launch starts.
+    ///
+    /// AppleBlox deletes and recreates `Contents/MacOS/ClientSettings` just
+    /// before it starts Roblox, so the flag file the launch pass wrote can be
+    /// gone by the time the Player reads it. Python's `MacBootstrapperBridge`
+    /// polls for 25 ms changes during the launch window; this is that guard.
+    #[cfg(target_os = "macos")]
+    fn start_launch_settings_guard(&mut self) {
+        let patcher = match self.roblox_ca_watcher.as_ref() {
+            Some(state) => Arc::clone(&state.patcher),
+            None => match CertificateAuthority::ensure_default() {
+                Ok(ca) => Arc::new(RobloxPatcher::new(ca.certificate_pem().to_owned())),
+                Err(error) => {
+                    self.push_log(
+                        LogLevel::Warn,
+                        format!("The launch settings guard could not load the proxy CA: {error}"),
+                    );
+                    return;
+                }
+            },
+        };
+        self.launch_settings_guard =
+            Some(fleasion_platform_macos::LaunchSettingsGuard::start(patcher));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn start_launch_settings_guard(&mut self) {}
 
     /// Launch the Player through the Env Proxy (`open --env … -a <bundle>`).
     ///
@@ -1716,6 +1956,7 @@ impl FleasionApp {
         } else if !self.run_ca_self_test(addr) {
             return;
         }
+        self.start_launch_settings_guard();
         let ca = match CertificateAuthority::ensure_default() {
             Ok(ca) => ca,
             Err(error) => {
@@ -2155,6 +2396,12 @@ impl FleasionApp {
                     message,
                 );
             }
+            #[cfg(target_os = "macos")]
+            AppEvent::CaSelfTestFinished(result) => self.handle_ca_self_test_finished(result),
+            #[cfg(target_os = "macos")]
+            AppEvent::CertificatesResetFinished(result) => {
+                self.handle_certificates_reset_finished(result);
+            }
             AppEvent::RestoreEverythingFinished { messages, error } => {
                 self.restoring_everything = false;
                 for message in messages {
@@ -2384,7 +2631,7 @@ impl FleasionApp {
                 self.start_roblox_ca_watcher();
                 self.ensure_login_keychain_trust();
                 if matches!(self.status, ProxyStatus::Running { .. }) {
-                    self.run_ca_self_test(addr);
+                    self.start_ca_self_test(addr);
                 }
                 if !was_stopping {
                     self.apply_system_proxy(addr.port());
@@ -2505,6 +2752,78 @@ impl FleasionApp {
     /// starting, so the user can always launch past it; the override is logged.
     #[cfg(target_os = "macos")]
     fn ca_self_test_banner(&mut self, ui: &mut egui::Ui) {
+        let pass_color = Color32::from_rgb(104, 199, 122);
+        let fail_color = Color32::from_rgb(226, 100, 100);
+        let skip_color = Color32::from_rgb(150, 150, 158);
+
+        if let Some(report) = self.ca_self_test.clone() {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(26, 30, 38))
+                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(56, 64, 76)))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .corner_radius(6)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Roblox TLS verification").strong());
+                        let fingerprint = report
+                            .ca_fingerprint
+                            .as_deref()
+                            .map(|value| format!("{}…", &value[..value.len().min(16)]))
+                            .unwrap_or_else(|| "unreadable".to_owned());
+                        ui.label(
+                            RichText::new(format!("proxy CA {fingerprint}"))
+                                .monospace()
+                                .weak(),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{} of {} ssl/cacert.pem bundle(s) hold the proxy CA. Every intercepted host is \
+                             checked with rustls, /usr/bin/openssl and /usr/bin/curl through the proxy.",
+                            report.matched,
+                            report.matched + report.mismatched
+                        ))
+                        .weak(),
+                    );
+                    egui::Grid::new("ca_self_test_grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for header in ["Host", "rustls", "openssl", "curl"] {
+                                ui.label(RichText::new(header).strong());
+                            }
+                            ui.end_row();
+                            for check in &report.hosts {
+                                ui.label(RichText::new(&check.host).monospace());
+                                for result in [&check.rustls, &check.openssl, &check.curl] {
+                                    let color = if result.passed() {
+                                        pass_color
+                                    } else if result.failed() {
+                                        fail_color
+                                    } else {
+                                        skip_color
+                                    };
+                                    let label = ui.label(
+                                        RichText::new(result.label()).monospace().color(color),
+                                    );
+                                    if let Some(detail) = result.detail() {
+                                        label.on_hover_text(detail);
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    ui.label(
+                        RichText::new(
+                            "Only clientsettings.roblox.com and clientsettingscdn.roblox.com block a launch; \
+                             SKIP means that check does not run for the host.",
+                        )
+                        .weak(),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+
         let Some(reason) = self.ca_self_test_failure.clone() else {
             return;
         };
@@ -2527,13 +2846,14 @@ impl FleasionApp {
                 );
                 ui.label(
                     RichText::new(
-                        "Roblox may reject the proxy certificate, but you can start it anyway.",
+                        "Roblox would reject the proxy certificate on a settings host, so it would not \
+                         start. The full openssl and curl output is in the log.",
                     )
                     .weak(),
                 );
                 if ui
                     .button("Launch anyway")
-                    .on_hover_text("Launch Roblox without a passing self-test")
+                    .on_hover_text("Launch Roblox even though a settings host failed verification")
                     .clicked()
                 {
                     launch_anyway = true;
@@ -2593,6 +2913,45 @@ impl FleasionApp {
         }
     }
 
+    fn intercept_tls_version_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Intercept TLS version").strong());
+        let running = self.status.is_active();
+        #[cfg(target_os = "macos")]
+        let running = running || self.system_proxy_session.is_some();
+        let current = self.settings.intercept_tls_version();
+        let mut selected = current.to_owned();
+        ui.add_enabled_ui(!running, |ui| {
+            for policy in [
+                InterceptTlsVersion::Auto,
+                InterceptTlsVersion::Tls12Only,
+                InterceptTlsVersion::Tls13Only,
+            ] {
+                ui.radio_value(&mut selected, policy.key().to_owned(), policy.label());
+            }
+        });
+        if selected != current {
+            if let Err(error) = self.settings.set_intercept_tls_version(&selected) {
+                self.push_log(
+                    LogLevel::Warn,
+                    &format!("Could not save the intercept TLS version: {error}"),
+                );
+            }
+        }
+        if running {
+            ui.label(RichText::new("Stop the proxy to change the TLS version.").weak());
+        } else {
+            ui.label(
+                RichText::new(
+                    "TLS 1.2 only matches the Python proxy, which caps the local handshake at \
+                     1.2. ALPN is always http/1.1 and no session tickets are issued. A host that \
+                     closes twice right after the handshake without sending a request is served \
+                     with the other version from then on.",
+                )
+                .weak(),
+            );
+        }
+    }
+
     fn starts_and_stops(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui
@@ -2643,6 +3002,28 @@ impl FleasionApp {
             {
                 self.confirm_restore_everything = true;
             }
+            #[cfg(target_os = "macos")]
+            {
+                if ui
+                    .add_enabled(
+                        !self.certificates_resetting,
+                        egui::Button::new(if self.certificates_resetting {
+                            "Resetting certificates…"
+                        } else {
+                            "Reset certificates"
+                        })
+                        .min_size(egui::vec2(150.0, 28.0)),
+                    )
+                    .on_hover_text(
+                        "Removes every Fleasion CA from the login keychain and every cacert.pem, \
+                         deletes the cached leaf certificates, then mints a fresh CA, re-installs \
+                         it everywhere and re-runs the self-tests.",
+                    )
+                    .clicked()
+                {
+                    self.reset_certificates();
+                }
+            }
             ui.label(
                 RichText::new(self.status.label())
                     .color(self.status.color())
@@ -2660,6 +3041,8 @@ impl FleasionApp {
         );
         ui.add_space(8.0);
         self.routing_mode_ui(ui);
+        ui.add_space(8.0);
+        self.intercept_tls_version_ui(ui);
         ui.add_space(8.0);
         self.starts_and_stops(ui);
         ui.add_space(4.0);
@@ -3518,8 +3901,13 @@ mod tests {
             "Roblox version: version-abc123".to_owned(),
         ];
         let log_text: String = (0..400).map(|index| format!("line {index}\n")).collect();
+        let roblox_log = vec![
+            "Folder: /Users/me/Library/Logs/Roblox".to_owned(),
+            "Error fetch flag exception: HttpError: TlsVerificationFail".to_owned(),
+        ];
         let report = diagnostic_report(
             &system,
+            &roblox_log,
             "running on 127.0.0.1:51234",
             "Env Proxy (env)",
             "{\n  \"proxy_mode\": \"env\"\n}",
@@ -3531,6 +3919,7 @@ mod tests {
             "Fleasion\n",
             "System\n",
             "Proxy\n",
+            "Roblox Player log\n",
             "Settings (redacted)",
             "Recent log (last 300 lines)",
         ];
@@ -3547,6 +3936,11 @@ mod tests {
         assert!(report.contains("  Roblox version: version-abc123"));
         assert!(report.contains("  Listen address: running on 127.0.0.1:51234"));
         assert!(report.contains("  Routing mode: Env Proxy (env)"));
+        assert!(
+            report.contains("  Folder: /Users/me/Library/Logs/Roblox"),
+            "the Roblox log block is included"
+        );
+        assert!(report.contains("TlsVerificationFail"));
         assert!(report.contains("\"proxy_mode\": \"env\""));
         assert!(report.contains("line 399"), "newest line is included");
         assert!(

@@ -44,6 +44,12 @@ pub enum AppEvent {
         /// Result line for the dashboard log.
         message: String,
     },
+    /// The Roblox CA/TLS self-test finished on its worker thread.
+    #[cfg(target_os = "macos")]
+    CaSelfTestFinished(Result<Box<fleasion_platform_macos::CaSelfTest>, String>),
+    /// A certificate reset finished on its worker thread.
+    #[cfg(target_os = "macos")]
+    CertificatesResetFinished(Result<Box<fleasion_platform_macos::CertificateReset>, String>),
     /// Restore everything finished on its worker thread.
     RestoreEverythingFinished {
         /// Completed steps to append to the dashboard log.

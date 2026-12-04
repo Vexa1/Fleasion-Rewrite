@@ -406,6 +406,25 @@ pub fn analyze_and_strip(bundle: &str, current_ca_pem: &str) -> (String, usize, 
     (parts, fleasion_count, current_count)
 }
 
+/// Remove every Fleasion CA block from `cacert`, leaving the rest untouched.
+///
+/// Returns how many blocks were removed; a missing file counts as zero.
+/// "Reset certificates" runs this before a fresh CA is generated so no copy of
+/// an old CA can survive in any bundle.
+pub fn strip_fleasion_cas(cacert: &Path) -> Result<usize, BundleError> {
+    if !cacert.is_file() {
+        return Ok(0);
+    }
+    let bundle = std::fs::read_to_string(cacert).map_err(|error| BundleError::io(cacert, error))?;
+    let (cleaned, fleasion, _) = analyze_and_strip(&bundle, "");
+    if fleasion == 0 {
+        return Ok(0);
+    }
+    crate::fsutil::write_preserving_mode(cacert, cleaned.as_bytes())
+        .map_err(|error| BundleError::io(cacert, error))?;
+    Ok(fleasion)
+}
+
 /// Whether a bundle already holds exactly one copy of `ca_pem`.
 #[must_use]
 pub fn contains_current_ca(bundle: &str, ca_pem: &str) -> bool {

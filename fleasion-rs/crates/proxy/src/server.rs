@@ -41,6 +41,9 @@ use crate::body_codec::Encoding;
 use crate::ca::CertificateAuthority;
 use crate::diag;
 use crate::error::ProxyError;
+use crate::observe;
+use crate::tls::InterceptTlsVersion;
+use crate::tls_policy::{InterceptTlsState, Rejection};
 use crate::{tls, ENV_PROXY_PORT, INTERCEPTED_HOSTS};
 
 /// Default loopback address for the env-proxy listener.
@@ -215,6 +218,12 @@ pub struct ProxyConfig {
     pub connect_timeout: Duration,
     /// Client-facing TLS handshake timeout.
     pub tls_handshake_timeout: Duration,
+    /// Client-facing TLS version policy for intercepted connections.
+    ///
+    /// Python caps the local handshake at TLS 1.2 (`PROXY_TLS_MAX_VERSION`). A
+    /// host that rejects the certificate twice is pinned to the other version
+    /// for the rest of the run; see [`crate::tls_policy`].
+    pub intercept_tls_version: InterceptTlsVersion,
     /// How long `shutdown` waits for in-flight connections before closing them.
     pub shutdown_grace: Duration,
 }
@@ -232,6 +241,7 @@ impl Default for ProxyConfig {
             upstream_override: None,
             max_body_bytes: 64 * 1024 * 1024,
             connect_timeout: Duration::from_secs(10),
+            intercept_tls_version: InterceptTlsVersion::default(),
             tls_handshake_timeout: Duration::from_secs(15),
             shutdown_grace: Duration::from_secs(3),
         }
@@ -326,6 +336,9 @@ pub async fn start(
     let tasks: Arc<Mutex<JoinSet<()>>> = Arc::new(Mutex::new(JoinSet::new()));
     let context = Context {
         ca,
+        // The configured version is fixed for this run; per-host switches live
+        // in the shared state and outlive individual connections.
+        tls_state: Arc::new(InterceptTlsState::new(config.intercept_tls_version)),
         config: Arc::new(config),
         client_config,
         tasks: Arc::clone(&tasks),
@@ -384,6 +397,7 @@ struct Context {
     ca: Arc<CertificateAuthority>,
     config: Arc<ProxyConfig>,
     client_config: Arc<rustls::ClientConfig>,
+    tls_state: Arc<InterceptTlsState>,
     tasks: Arc<Mutex<JoinSet<()>>>,
 }
 
@@ -592,7 +606,10 @@ impl Context {
             });
             return;
         };
-        let server_config = match tls::server_config(&self.ca, &host) {
+        // A host that rejected the certificate twice is pinned to the other
+        // version, so this lookup decides what this connection offers.
+        let policy = self.tls_state.version_for(&host);
+        let server_config = match tls::server_config_with_version(&self.ca, &host, policy) {
             Ok(config) => config,
             Err(error) => {
                 fleasion_core::flog!(
@@ -609,6 +626,7 @@ impl Context {
         };
         let acceptor = TlsAcceptor::from(server_config);
         let started = Instant::now();
+        let negotiated: Option<rustls::ProtocolVersion>;
         let session = match timeout(
             self.config.tls_handshake_timeout,
             acceptor.accept(TokioIo::new(client)),
@@ -622,10 +640,12 @@ impl Context {
                 let alpn = diag::alpn_name(connection.alpn_protocol());
                 let version = diag::protocol_name(connection.protocol_version());
                 let cipher = diag::cipher_name(connection.negotiated_cipher_suite());
+                negotiated = connection.protocol_version();
+                let policy_label = policy.label();
                 fleasion_core::flog!(
                     info,
                     Tls,
-                    "TLS handshake OK for {host}:{port} from {peer}; SNI {sni}; ALPN {alpn}; {version}; cipher {cipher}; {elapsed} ms"
+                    "TLS handshake OK for {host}:{port} from {peer}; SNI {sni}; ALPN {alpn}; {version}; cipher {cipher}; intercept TLS {policy_label}; {elapsed} ms"
                 );
                 session
             }
@@ -655,22 +675,100 @@ impl Context {
             }
         };
 
+        // Everything from here on is measured: a client that rejects the
+        // certificate finishes within milliseconds of the handshake, and the
+        // counters say whether it spoke at all
+        let handshake_done = Instant::now();
+        let observed = observe::Session::new();
+        let first_head: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let host_for_log = host.clone();
         let peer_for_log = peer.clone();
         let context = self.clone();
+        let tls_state = Arc::clone(&self.tls_state);
+        let head_slot = Arc::clone(&first_head);
         let service = service_fn(move |request| {
             let context = context.clone();
             let host = host.clone();
             let peer = peer.clone();
-            async move { Ok::<_, Infallible>(context.forward(&host, port, request, &peer).await) }
+            let head_slot = Arc::clone(&head_slot);
+            let tls_state = Arc::clone(&tls_state);
+            async move {
+                observe::note_first_request(&head_slot, &request);
+                if let Some(pinned) = tls_state.note_request(&host) {
+                    fleasion_core::flog!(
+                        info,
+                        Tls,
+                        "TLS {} works for {host}: the first request arrived after the switch away from the configured version",
+                        pinned.label()
+                    );
+                }
+                Ok::<_, Infallible>(context.forward(&host, port, request, &peer).await)
+            }
         });
-        let connection = http1::Builder::new().serve_connection(TokioIo::new(session), service);
-        if let Err(error) = connection.await {
-            fleasion_core::flog!(
-                debug,
-                Proxy,
-                "Intercepted connection {host_for_log}:{port} for {peer_for_log} ended: {error}"
-            );
+        let observed_stream = observe::ObservedStream::new(session, observed.clone());
+        let connection =
+            http1::Builder::new().serve_connection(TokioIo::new(observed_stream), service);
+        let outcome = connection.await;
+
+        // A client that rejects the certificate finishes within milliseconds of
+        // the handshake and never writes a byte of plaintext. Count that per
+        // host and, on the second one, serve the host with the other version.
+        if observed.bytes_in() == 0 {
+            let switch_after = crate::tls_policy::SWITCH_AFTER_REJECTIONS;
+            match self.tls_state.note_rejected(&host_for_log, policy, negotiated) {
+                Rejection::Counted(count) => fleasion_core::flog!(
+                    warn,
+                    Tls,
+                    "client rejected after handshake for {host_for_log}:{port} from {peer_for_log}: no request arrived; {} ({count} of {switch_after} on this host)",
+                    policy.label()
+                ),
+                Rejection::Switched(next) => fleasion_core::flog!(
+                    warn,
+                    Tls,
+                    "client rejected after handshake for {host_for_log}:{port} from {peer_for_log}: no request arrived; {} ({switch_after} of {switch_after} on this host); switching {host_for_log} to {} for the next connection",
+                    policy.label(),
+                    next.label()
+                ),
+                Rejection::Exhausted => fleasion_core::flog!(
+                    warn,
+                    Tls,
+                    "client rejected after handshake for {host_for_log}:{port} from {peer_for_log}: no request arrived; {} and the other version were both rejected by this client, keeping {}",
+                    policy.label(),
+                    policy.label()
+                ),
+            }
+        }
+
+        let ending = observed.ending();
+        let first = first_head
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .unwrap_or_else(|| "no HTTP request arrived".to_owned());
+        let client_side = ending.as_ref().map_or_else(
+            || "the client's side never ended, so the proxy ended the connection".to_owned(),
+            observe::Ending::describe,
+        );
+        let closed_by = if ending.is_some() {
+            "the client"
+        } else {
+            "the proxy"
+        };
+        let hyper = outcome
+            .err()
+            .map(|error| format!("; hyper reported: {error}"))
+            .unwrap_or_default();
+        let summary = format!(
+            "Intercepted connection {host_for_log}:{port} from {peer_for_log} closed {} ms after the handshake; client sent {} bytes, proxy sent {} bytes; {client_side}; closed first by {closed_by}; first request head: {first}{hyper}",
+            diag::millis(handshake_done.elapsed()),
+            observed.bytes_in(),
+            observed.bytes_out(),
+        );
+        if ending.as_ref().is_some_and(observe::Ending::is_error) {
+            fleasion_core::flog!(warn, Tls, "{summary}");
+        } else {
+            fleasion_core::flog!(info, Tls, "{summary}");
         }
     }
 
@@ -1230,6 +1328,56 @@ mod tests {
             assert!(config.intercepted_hosts.contains(host));
         }
         assert!(config.interceptor.is_none());
+        assert_eq!(
+            config.intercept_tls_version,
+            InterceptTlsVersion::Tls12Only,
+            "the default matches the Python proxy's ceiling"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_rejected_twice_is_served_with_the_other_tls_version() {
+        let (_ca_dir, ca) = test_ca();
+        let config = ProxyConfig {
+            intercept_tls_version: InterceptTlsVersion::Tls12Only,
+            ..test_config()
+        };
+        let proxy = start(Arc::clone(&ca), config).await.expect("start");
+        let addr = proxy.local_addr();
+        let host = "clientsettingscdn.roblox.com";
+        let client = trusting_config(&ca);
+
+        // Two clients accept the certificate and then leave without a request,
+        // which is exactly what a rejection looks like from the proxy's side.
+        for attempt in 1..=2 {
+            let (stream, head) = connect_through(addr, host, 443).await;
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            let connector = TlsConnector::from(Arc::clone(&client));
+            let name = ServerName::try_from(host.to_owned()).expect("server name");
+            let session = connector.connect(name, stream).await.expect("tls");
+            assert_eq!(
+                session.get_ref().1.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_2),
+                "attempt {attempt} uses the configured version"
+            );
+            drop(session);
+            // Let the proxy see the end of the connection and count it.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        // The host is now pinned to the other version.
+        let (stream, head) = connect_through(addr, host, 443).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let connector = TlsConnector::from(client);
+        let name = ServerName::try_from(host.to_owned()).expect("server name");
+        let session = connector.connect(name, stream).await.expect("tls");
+        assert_eq!(
+            session.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3),
+            "the third connection is offered TLS 1.3"
+        );
+        drop(session);
+        proxy.shutdown().await.expect("shutdown");
     }
 
     #[tokio::test]

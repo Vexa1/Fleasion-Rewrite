@@ -217,6 +217,32 @@ fn push_installer_resources(
     }
 }
 
+/// Whether `path` is a bootstrapper restore snapshot rather than a live install.
+///
+/// AppleBlox keeps one under `~/Library/Application Support/AppleBlox/cache/mods/
+/// Resources` and Froststrap one per version under `.../Froststrap/ModBackup/`.
+/// Both are patched like an install because the bootstrapper copies them back
+/// over the live app, but the log names them apart from a real install.
+#[must_use]
+pub fn is_restore_snapshot_dir(path: &Path) -> bool {
+    let appleblox = path.file_name().and_then(|name| name.to_str()) == Some("Resources")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some("mods");
+    let froststrap = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("version-"))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some("ModBackup");
+    appleblox || froststrap
+}
+
 /// True when `path` holds a Roblox install's resources (`ssl/cacert.pem` or
 /// `content/`), the check Python uses before trusting a candidate.
 #[must_use]
@@ -512,6 +538,22 @@ mod tests {
         let mut seen: HashSet<String> = HashSet::new();
         push_unique(&mut found, &mut seen, &studio);
         assert!(found.is_empty(), "Studio must never enter the managed set");
+    }
+
+    #[test]
+    fn restore_snapshots_are_told_apart_from_installs() {
+        let appleblox =
+            PathBuf::from("/x/Library/Application Support/AppleBlox/cache/mods/Resources");
+        let froststrap =
+            PathBuf::from("/x/Library/Application Support/Froststrap/ModBackup/version-abc");
+        let install = PathBuf::from("/Applications/Roblox.app/Contents/Resources");
+
+        assert!(is_restore_snapshot_dir(&appleblox));
+        assert!(is_restore_snapshot_dir(&froststrap));
+        assert!(!is_restore_snapshot_dir(&install));
+        assert!(!is_restore_snapshot_dir(&PathBuf::from(
+            "/x/ModBackup/not-a-version"
+        )));
     }
 
     #[test]

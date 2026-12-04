@@ -6,9 +6,9 @@
 //! only counts a loopback URL on the expected listener port.
 
 use std::process::Command;
+use std::time::Duration;
 
 use crate::commands;
-use crate::discovery;
 use crate::ROBLOX_PROCESS;
 
 /// Proxy variables Fleasion writes when it launches Roblox.
@@ -31,6 +31,22 @@ pub struct RobloxProxyStatus {
     pub using_proxy: bool,
     /// Player process IDs that were inspected.
     pub pids: Vec<u32>,
+    /// Why the process scan could not answer, when `pgrep` failed.
+    ///
+    /// A failed scan is not the same as Roblox exiting, so callers that track
+    /// process lifetime must not treat it as one.
+    pub scan_error: Option<String>,
+}
+
+/// What one `pgrep -x RobloxPlayer` scan said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerScan {
+    /// These Player processes are running.
+    Running(Vec<u32>),
+    /// `pgrep` found no match (exit status 1).
+    NotRunning,
+    /// The scan could not answer; the value says why.
+    Unknown(String),
 }
 
 impl RobloxProxyStatus {
@@ -41,13 +57,49 @@ impl RobloxProxyStatus {
     }
 }
 
+/// Scan for running Roblox Player processes, keeping "none" apart from
+/// "could not tell".
+#[must_use]
+pub fn scan_player_processes() -> PlayerScan {
+    let mut command = Command::new("pgrep");
+    command.arg("-x").arg(ROBLOX_PROCESS);
+    let output = match commands::poll(&mut command) {
+        Ok(output) => output,
+        Err(error) => return PlayerScan::Unknown(format!("pgrep could not run: {error}")),
+    };
+    if output.status.success() {
+        let pids: Vec<u32> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .collect();
+        if pids.is_empty() {
+            return PlayerScan::Unknown("pgrep exited 0 without printing a PID".to_owned());
+        }
+        return PlayerScan::Running(pids);
+    }
+    if output.status.code() == Some(1) {
+        return PlayerScan::NotRunning;
+    }
+    let stderr = commands::truncate_output(&String::from_utf8_lossy(&output.stderr));
+    PlayerScan::Unknown(format!(
+        "pgrep {}: {stderr}",
+        commands::describe_status(&output.status)
+    ))
+}
+
 /// Inspect the running Roblox Player processes.
 #[must_use]
 pub fn inspect_roblox_proxy(expected_port: u16) -> RobloxProxyStatus {
-    let pids = discovery::process_ids(ROBLOX_PROCESS);
-    if pids.is_empty() {
-        return RobloxProxyStatus::not_running();
-    }
+    let pids = match scan_player_processes() {
+        PlayerScan::Running(pids) => pids,
+        PlayerScan::NotRunning => return RobloxProxyStatus::not_running(),
+        PlayerScan::Unknown(reason) => {
+            return RobloxProxyStatus {
+                scan_error: Some(reason),
+                ..RobloxProxyStatus::not_running()
+            }
+        }
+    };
     let using_proxy = pids.iter().all(|pid| {
         process_environment(*pid)
             .is_some_and(|environment| parse_proxy_environment(&environment, expected_port))
@@ -56,6 +108,53 @@ pub fn inspect_roblox_proxy(expected_port: u16) -> RobloxProxyStatus {
         running: true,
         using_proxy,
         pids,
+        scan_error: None,
+    }
+}
+
+/// How long a process has been running, from `ps -p PID -o etime=`.
+#[must_use]
+pub fn process_elapsed(pid: u32) -> Option<Duration> {
+    let output = commands::run("ps", &["-p", &pid.to_string(), "-o", "etime="]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_elapsed(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parse `ps`'s elapsed format: `mm:ss`, `hh:mm:ss` or `dd-hh:mm:ss`.
+#[must_use]
+pub fn parse_elapsed(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (days, clock) = match text.split_once('-') {
+        Some((days, clock)) => (days.trim().parse::<u64>().ok()?, clock),
+        None => (0, text),
+    };
+    let fields: Vec<u64> = clock
+        .split(':')
+        .map(|field| field.trim().parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let seconds = match fields.as_slice() {
+        [minutes, seconds] => minutes * 60 + seconds,
+        [hours, minutes, seconds] => hours * 3_600 + minutes * 60 + seconds,
+        _ => return None,
+    };
+    Some(Duration::from_secs(days * 86_400 + seconds))
+}
+
+/// Compact uptime for a log line: `5.4 s`, `1 m 02 s` or `1 h 02 m`.
+#[must_use]
+pub fn format_uptime(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        format!("{:.1} s", elapsed.as_secs_f64())
+    } else if seconds < 3_600 {
+        format!("{} m {:02} s", seconds / 60, seconds % 60)
+    } else {
+        format!("{} h {:02} m", seconds / 3_600, (seconds % 3_600) / 60)
     }
 }
 
@@ -148,7 +247,30 @@ mod tests {
                 running: false,
                 using_proxy: false,
                 pids: Vec::new(),
+                scan_error: None,
             }
         );
+    }
+
+    #[test]
+    fn elapsed_times_are_parsed_from_every_ps_shape() {
+        assert_eq!(parse_elapsed("01:23"), Some(Duration::from_secs(83)));
+        assert_eq!(parse_elapsed("1:02:03\n"), Some(Duration::from_secs(3_723)));
+        assert_eq!(
+            parse_elapsed("2-01:02:03"),
+            Some(Duration::from_secs(2 * 86_400 + 3_723))
+        );
+        assert_eq!(parse_elapsed(""), None);
+        assert_eq!(parse_elapsed("   "), None);
+        assert_eq!(parse_elapsed("garbage"), None);
+        assert_eq!(parse_elapsed("1:2:3:4"), None);
+    }
+
+    #[test]
+    fn uptimes_read_naturally() {
+        assert_eq!(format_uptime(Duration::from_millis(5_400)), "5.4 s");
+        assert_eq!(format_uptime(Duration::from_secs(59)), "59.0 s");
+        assert_eq!(format_uptime(Duration::from_secs(62)), "1 m 02 s");
+        assert_eq!(format_uptime(Duration::from_secs(3_725)), "1 h 02 m");
     }
 }

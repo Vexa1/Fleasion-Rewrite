@@ -12,18 +12,20 @@
 //! a new version folder is repaired without a restart. The pass is idempotent:
 //! an already correct bundle is never rewritten.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use fleasion_core::flog;
 use fleasion_core::paths::read_only_modes_file;
 use fleasion_core::stores::RobloxDirStore;
 
 use crate::backup::BackupStore;
 use crate::cert_bundle::{self, BundleState};
-use crate::client_settings::{self, FlagChange};
+use crate::client_settings::{self, FlagChange, SettingsSignature};
 use crate::discovery;
 use crate::guard::ReadOnlyGuard;
 
@@ -73,6 +75,17 @@ pub struct RestoreOutcome {
     /// Installs whose CA bundle or startup settings were touched.
     pub touched: usize,
     /// Per-file failures that prevented a complete restore.
+    pub errors: Vec<String>,
+}
+
+/// Result of removing every Fleasion CA block from the managed bundles.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StripOutcome {
+    /// Bundles that lost at least one block.
+    pub changed: Vec<PathBuf>,
+    /// CA blocks removed in total.
+    pub removed: usize,
+    /// Files that could not be read or written.
     pub errors: Vec<String>,
 }
 
@@ -150,6 +163,190 @@ impl ApplyOutcome {
                     .any(|installer| installer.changed)
         })
     }
+}
+
+/// Severity of one [`PatchLogLine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchLogLevel {
+    /// Path written or already correct.
+    Info,
+    /// Path correct but something is missing, such as the original backup.
+    Warn,
+    /// Path not patched or not verified.
+    Error,
+}
+
+/// One line describing a patch pass.
+///
+/// The dashboard and the support log both use these, so every path written and
+/// its re-read result appear in the same words whichever caller patched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchLogLine {
+    /// Severity for the line.
+    pub level: PatchLogLevel,
+    /// Text without a trailing period.
+    pub text: String,
+}
+
+/// Every path of one pass with its result, ready to log.
+#[must_use]
+pub fn outcome_lines(outcome: &ApplyOutcome) -> Vec<PatchLogLine> {
+    if outcome.installs.is_empty() {
+        return vec![PatchLogLine {
+            level: PatchLogLevel::Warn,
+            text: "Roblox CA patch: no Roblox installs found; the watcher will retry".to_owned(),
+        }];
+    }
+
+    let mut lines = vec![PatchLogLine {
+        level: if outcome.failed() == 0 {
+            PatchLogLevel::Info
+        } else {
+            PatchLogLevel::Error
+        },
+        text: format!(
+            "Roblox CA patch: {}/{} install(s) verified; backups in {}",
+            outcome.patched(),
+            outcome.installs.len(),
+            fleasion_core::paths::roblox_backup_dir().display()
+        ),
+    }];
+
+    for install in &outcome.installs {
+        let resources = install.resources.display();
+        let kind = if discovery::is_restore_snapshot_dir(&install.resources) {
+            "restore snapshot"
+        } else {
+            "install"
+        };
+        match &install.bundle {
+            Some(state) => lines.push(PatchLogLine {
+                level: if state.healthy() && install.cacert_backed_up {
+                    PatchLogLevel::Info
+                } else if state.healthy() {
+                    PatchLogLevel::Warn
+                } else {
+                    PatchLogLevel::Error
+                },
+                text: format!(
+                    "{kind} {resources}/ssl/cacert.pem: health={} ({} bytes, {} certs, {} Fleasion, {} current); backup {}; {}; {}",
+                    state.health.reason(),
+                    state.size,
+                    state.total_certificates,
+                    state.fleasion_certificates,
+                    state.current_certificates,
+                    if install.cacert_backed_up {
+                        "present"
+                    } else {
+                        "missing"
+                    },
+                    if install.cacert_verified {
+                        "CA verified present"
+                    } else {
+                        "CA NOT present after write"
+                    },
+                    install.primary_fingerprint
+                ),
+            }),
+            None => lines.push(PatchLogLine {
+                level: PatchLogLevel::Error,
+                text: format!("{kind} {resources}/ssl/cacert.pem could not be read after the write"),
+            }),
+        }
+
+        for flag in &install.settings {
+            let value = flag.value.as_deref().unwrap_or("<missing>");
+            lines.push(PatchLogLine {
+                level: if flag.verified {
+                    PatchLogLevel::Info
+                } else {
+                    PatchLogLevel::Error
+                },
+                text: format!(
+                    "{} at {}: {value} ({}; {})",
+                    client_settings::EMBEDDED_CA_FLAG,
+                    flag.path.display(),
+                    if flag.verified {
+                        "verified present"
+                    } else {
+                        "NOT present after write"
+                    },
+                    if flag.created { "created" } else { "existing" }
+                ),
+            });
+        }
+        if install.settings.is_empty() {
+            lines.push(PatchLogLine {
+                level: PatchLogLevel::Error,
+                text: format!("No startup settings file was verified for {resources}"),
+            });
+        } else if !install.settings_verified {
+            lines.push(PatchLogLine {
+                level: PatchLogLevel::Error,
+                text: format!(
+                    "{} was not verified in every settings file for {resources}",
+                    client_settings::EMBEDDED_CA_FLAG
+                ),
+            });
+        }
+
+        for installer in &install.installer_ca {
+            if let Some(error) = &installer.error {
+                lines.push(PatchLogLine {
+                    level: PatchLogLevel::Error,
+                    text: format!("Installer cacert.pem {}: {error}", installer.path.display()),
+                });
+                continue;
+            }
+            let health = installer
+                .state
+                .as_ref()
+                .map_or("unknown", |state| state.health.reason());
+            lines.push(PatchLogLine {
+                level: if installer.verified && installer.backed_up {
+                    PatchLogLevel::Info
+                } else if installer.verified {
+                    PatchLogLevel::Warn
+                } else {
+                    PatchLogLevel::Error
+                },
+                text: format!(
+                    "Installer cacert.pem {}: health={health}; backup {}; {}; {}",
+                    installer.path.display(),
+                    if installer.backed_up {
+                        "present"
+                    } else {
+                        "missing"
+                    },
+                    if installer.verified {
+                        "CA verified present"
+                    } else {
+                        "CA NOT present after write"
+                    },
+                    installer.fingerprint_report()
+                ),
+            });
+        }
+
+        lines.push(match &install.error {
+            _ if install.patched() => PatchLogLine {
+                level: PatchLogLevel::Info,
+                text: format!(
+                    "Roblox CA and {} verified present for {resources}",
+                    client_settings::EMBEDDED_CA_FLAG
+                ),
+            },
+            Some(error) => PatchLogLine {
+                level: PatchLogLevel::Error,
+                text: format!("Roblox CA patch incomplete for {resources}: {error}"),
+            },
+            None => PatchLogLine {
+                level: PatchLogLevel::Error,
+                text: format!("Roblox CA patch incomplete for {resources}"),
+            },
+        });
+    }
+    lines
 }
 
 /// Applies the CA bundle and certificate FastFlags to Roblox installs.
@@ -331,6 +528,87 @@ impl RobloxPatcher {
                 error: Some(error.to_string()),
             },
         }
+    }
+
+    /// Every `ssl/cacert.pem` this patcher manages, including installer copies.
+    #[must_use]
+    pub fn cacert_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for resources in self.resource_dirs() {
+            if discovery::is_roblox_studio_resource_dir(&resources) {
+                continue;
+            }
+            paths.push(resources.join("ssl").join("cacert.pem"));
+            for installer in discovery::installer_resource_dirs(&resources) {
+                paths.push(installer.join("ssl").join("cacert.pem"));
+            }
+        }
+        paths
+    }
+
+    /// Remove every Fleasion CA block from each managed bundle.
+    ///
+    /// The regular patch pass installs the current CA afterwards, so
+    /// "Reset certificates" can drop every old copy first without leaving the
+    /// bundles unusable in between.
+    pub fn strip_ca(&self) -> StripOutcome {
+        let mut outcome = StripOutcome::default();
+        for cacert in self.cacert_paths() {
+            match cert_bundle::strip_fleasion_cas(&cacert) {
+                Ok(0) => {}
+                Ok(removed) => {
+                    outcome.removed += removed;
+                    outcome.changed.push(cacert);
+                }
+                Err(error) => outcome.errors.push(format!("{}", error)),
+            }
+        }
+        outcome
+    }
+
+    /// Every startup settings file this patcher manages.
+    ///
+    /// The launch guard stats these rather than re-running discovery, which
+    /// spawns `pgrep`/`ps` and cannot run at a 25 ms interval.
+    #[must_use]
+    pub fn settings_files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for resources in self.resource_dirs() {
+            files.extend(client_settings::settings_paths(&resources));
+        }
+        files
+    }
+
+    /// Put the forced flags back into files a bootstrapper rewrote.
+    ///
+    /// Ported from `MacBootstrapperBridge._reconcile_launch_settings`: AppleBlox
+    /// deletes and recreates `Contents/MacOS/ClientSettings` immediately before
+    /// it starts Roblox, so the file the last pass wrote can be gone before the
+    /// Player reads its early-startup flags. `known` carries the signatures
+    /// between calls; a path seen for the first time only seeds the map.
+    pub fn reassert_settings_files(
+        &self,
+        files: &[PathBuf],
+        known: &mut HashMap<PathBuf, Option<SettingsSignature>>,
+    ) -> Vec<FlagChange> {
+        let mut forced = Vec::new();
+        for path in files {
+            let current = client_settings::signature(path);
+            let previous = known.insert(path.clone(), current);
+            if previous.is_none() || previous == Some(current) {
+                continue;
+            }
+            match client_settings::force_ca_flags_in(path, &self.backups) {
+                Ok(change) => forced.push(change),
+                Err(error) => flog!(
+                    warn,
+                    Fflag,
+                    "Could not re-assert the startup flags in {}: {error}",
+                    path.display()
+                ),
+            }
+        }
+        forced
     }
 
     /// SHA-256 fingerprint of the CA this patcher installs.
@@ -699,6 +977,84 @@ mod tests {
         assert!(!settings.exists(), "settings Fleasion created are removed");
         assert_eq!(fsutil::mode_of(&cacert).expect("mode") & 0o777, 0o644);
         assert!(!patcher.is_guarded(&cacert));
+    }
+
+    #[test]
+    fn a_bootstrapper_rewrite_is_reasserted() {
+        let dir = tempfile::tempdir().expect("temp");
+        let resources = install(dir.path());
+        let patcher = patcher(dir.path(), ca_pem("ca"), vec![resources.clone()]);
+        patcher.apply();
+
+        let files = patcher.settings_files();
+        assert_eq!(files.len(), 2, "resources and MacOS startup files");
+        let mut known = HashMap::new();
+        // First sighting only seeds the map.
+        assert!(patcher
+            .reassert_settings_files(&files, &mut known)
+            .is_empty());
+        assert!(patcher
+            .reassert_settings_files(&files, &mut known)
+            .is_empty());
+
+        // AppleBlox deletes and recreates its launch file without our flags.
+        let launch = resources
+            .parent()
+            .expect("contents")
+            .join("MacOS")
+            .join("ClientSettings")
+            .join("ClientAppSettings.json");
+        fsutil::make_writable(&launch).expect("writable");
+        fs::write(&launch, "{\"FFlagBootstrapper\":\"True\"}").expect("rewrite");
+
+        let changes = patcher.reassert_settings_files(&files, &mut known);
+        assert_eq!(changes.len(), 1, "only the rewritten file is touched");
+        assert_eq!(changes[0].path, launch);
+        assert!(changes[0].verified);
+        assert!(client_settings::has_forced_flags(&launch));
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&launch).expect("read")).expect("json");
+        assert_eq!(value["FFlagBootstrapper"], serde_json::json!("True"));
+    }
+
+    #[test]
+    fn outcome_lines_name_every_path_and_result() {
+        let dir = tempfile::tempdir().expect("temp");
+        let resources = install(dir.path());
+        let snapshot = dir
+            .path()
+            .join("Library")
+            .join("Application Support")
+            .join("Froststrap")
+            .join("ModBackup")
+            .join("version-abc");
+        fs::create_dir_all(snapshot.join("ssl")).expect("ssl");
+        fs::write(snapshot.join("ssl").join("cacert.pem"), bundle("snapshot"))
+            .expect("snapshot cacert");
+
+        let patcher = patcher(
+            dir.path(),
+            ca_pem("ca"),
+            vec![resources.clone(), snapshot.clone()],
+        );
+        let lines = outcome_lines(&patcher.apply());
+        let text = lines
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("install ")
+                && text.contains(&format!("{}/ssl/cacert.pem", resources.display()))
+        );
+        assert!(
+            text.contains("restore snapshot ") && text.contains(&snapshot.display().to_string())
+        );
+        assert!(text.contains("DFFlagHttpUseEmbeddedCaCerts at "));
+        assert!(lines
+            .iter()
+            .any(|line| line.text.contains("verified present for")));
+        assert!(lines.iter().all(|line| !line.text.ends_with('.')));
     }
 
     #[test]

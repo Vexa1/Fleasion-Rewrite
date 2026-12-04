@@ -26,6 +26,7 @@ pub mod keychain;
 pub mod launcher_app;
 pub mod links;
 pub mod patcher;
+pub mod reset;
 pub mod roblox_status;
 pub mod root_helper;
 pub mod rosemary;
@@ -42,7 +43,9 @@ pub use backup::BackupStore;
 pub use cache_clean::delete_cache;
 pub use cert_bundle::{BundleHealth, BundleState, CaPatch};
 pub use client_settings::{forced_flags, EMBEDDED_CA_FLAG};
-pub use diagnostics::{app_version_from_plist, ca_audit, certificate_facts, system_report};
+pub use diagnostics::{
+    app_version_from_plist, ca_audit, certificate_facts, roblox_log_lines, system_report,
+};
 pub use direct_launch::{
     redact_launch_argument, terminate_roblox_processes, LaunchError, ProcessCleanup,
     RobloxLaunchReport, RobloxLaunchRequest, RobloxProcess, ROBLOX_PLAYER_BINARY,
@@ -63,7 +66,11 @@ pub use launcher_app::{
     LauncherCommand,
 };
 pub use links::{is_roblox_uri, roblox_uri_from_args, RobloxLaunchUri};
-pub use patcher::{ApplyOutcome, InstallOutcome, RestoreOutcome, RobloxPatcher, Watcher};
+pub use patcher::{
+    outcome_lines, ApplyOutcome, InstallOutcome, PatchLogLevel, PatchLogLine, RestoreOutcome,
+    RobloxPatcher, StripOutcome, Watcher,
+};
+pub use reset::{reset_certificates, CertificateReset};
 pub use roblox_status::{inspect_roblox_proxy, parse_proxy_environment, RobloxProxyStatus};
 pub use root_helper::{
     clean_hosts_leftovers, hosts_leftover_count, install_helper, strip_hosts_leftovers,
@@ -72,7 +79,13 @@ pub use root_helper::{
 pub use rosemary::{
     managed_launch_plan, managed_prefix_directory, rosemary_environment, PinnedBuild,
 };
-pub use self_test::{run_ca_self_test, CaSelfTest, SELF_TEST_HOST};
+pub mod launch_guard;
+
+pub use launch_guard::LaunchSettingsGuard;
+
+pub use self_test::{
+    run_ca_self_test, CaSelfTest, CheckResult, HostCheck, LAUNCH_CRITICAL_HOSTS, SELF_TEST_HOST,
+};
 pub use single_instance::{
     claim, claim_at, other_fleasion_pids, run_restart_handoff_parent, send_command, ControlCommand,
     ControlServer, ControlServerThread, RestartHandoffError, SingleInstanceLock,

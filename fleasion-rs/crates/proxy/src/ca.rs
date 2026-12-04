@@ -16,8 +16,14 @@
 //!   `cryptography`'s `TraditionalOpenSSL` format writes.
 //! * `CN=Fleasion Proxy CA, O=Fleasion`, critical `basicConstraints`,
 //!   critical `keyUsage`, a SHA-1 subject key identifier over the DER-encoded
-//!   SubjectPublicKeyInfo, 3650 CA / 825 leaf days and a five-minute backdated
+//!   SubjectPublicKeyInfo, 3650 CA days and a five-minute backdated CA
 //!   `notBefore`.
+//! * Leaves whose validity is at most 397 days: one day of backdating plus 396
+//!   days ahead. Apple's TLS policy, which Roblox's Security framework applies,
+//!   rejects a server certificate whose `notAfter - notBefore` exceeds 398 days,
+//!   so the span is kept a day under that limit. Python's 825-day leaves are
+//!   what this replaces.
+//! * Leaves are served as a chain: the leaf first, then this CA.
 //!
 //! File names, the "regenerate before expiry" margins, owner-only key
 //! permissions and the reuse rules also follow Python.
@@ -40,9 +46,14 @@ use rsa::pkcs1::{DecodeRsaPrivateKey as _, EncodeRsaPrivateKey as _, EncodeRsaPu
 use rsa::pkcs1v15::{
     Signature as RsaSignature, SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey,
 };
-use rsa::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, EncodePublicKey as _, LineEnding};
+use rsa::pkcs8::{
+    DecodePrivateKey as _, DecodePublicKey as _, EncodePrivateKey as _, EncodePublicKey as _,
+    LineEnding,
+};
 use rsa::signature::{SignatureEncoding as _, Signer as _, Verifier as _};
+use rsa::traits::PublicKeyParts as _;
 use rsa::{RsaPrivateKey, RsaPublicKey};
+use rustls::pki_types::CertificateDer;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 use time::{Duration, OffsetDateTime};
@@ -66,11 +77,18 @@ pub const CA_ORGANIZATION: &str = "Fleasion";
 pub const CA_VALIDITY_DAYS: i64 = 3650;
 /// A root with less time than this left is regenerated.
 pub const CA_MIN_REMAINING_DAYS: i64 = 30;
-/// Lifetime of a generated leaf certificate, in days.
-pub const LEAF_CERT_VALIDITY_DAYS: i64 = 825;
+/// Validity span of a generated leaf certificate, in days.
+///
+/// This is `notAfter - notBefore`, not "days from today": Apple's TLS policy
+/// rejects a server certificate whose validity span is longer than 398 days, so
+/// a leaf asks for 397 and keeps one day of margin under that limit.
+pub const LEAF_CERT_VALIDITY_DAYS: i64 = 397;
+/// How far in the past a leaf starts, in days, so a client clock that is behind
+/// cannot treat a fresh leaf as "not valid yet".
+pub const LEAF_NOT_VALID_BEFORE_DAYS: i64 = 1;
 /// A leaf with less time than this left is regenerated.
 pub const LEAF_MIN_REMAINING_DAYS: i64 = 7;
-/// Certificates start slightly in the past so a slow clock cannot reject them.
+/// The CA starts slightly in the past so a slow clock cannot reject it.
 pub const NOT_VALID_BEFORE_SKEW_MINUTES: i64 = 5;
 /// Key size for the CA and every leaf, matching Python's `rsa.generate_private_key`.
 pub const RSA_KEY_BITS: usize = 2048;
@@ -254,6 +272,13 @@ impl CertificateAuthority {
                 ca.certificate_path().display(),
                 ca.fingerprint_sha256()
             );
+            fleasion_core::flog!(debug, Cert, "Loaded CA certificate fields:");
+            for line in describe_certificate(&ca.cert_der) {
+                fleasion_core::flog!(debug, Cert, "  {line}");
+            }
+            // A leaf cached next to a CA that was replaced in place cannot be
+            // served: its authority key identifier points at the old CA
+            ca.purge_stale_leaves();
             return Ok(ca);
         }
         let ca = Self::generate(&dir)?;
@@ -264,6 +289,8 @@ impl CertificateAuthority {
             ca.certificate_path().display(),
             ca.fingerprint_sha256()
         );
+        // Every leaf in the folder was signed by the CA this one replaced
+        ca.purge_stale_leaves();
         Ok(ca)
     }
 
@@ -360,6 +387,94 @@ impl CertificateAuthority {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         leaves.get(&host).map(Arc::clone)
+    }
+
+    /// Certificate chain served for `leaf`: the leaf, then this CA.
+    ///
+    /// A client that trusts the CA from its own bundle (Roblox copies it into
+    /// `ssl/cacert.pem`) needs only the leaf, but sending the root as well lets
+    /// any other client complete the chain from the handshake.
+    #[must_use]
+    pub fn chain_for_leaf(&self, leaf: &HostCertificate) -> Vec<CertificateDer<'static>> {
+        vec![
+            CertificateDer::from(leaf.certificate_der().to_vec()),
+            CertificateDer::from(self.cert_der.clone()),
+        ]
+    }
+
+    /// Delete cached leaf certificates that this CA did not issue.
+    ///
+    /// Every leaf carries this CA's subject key identifier as its authority key
+    /// identifier, so a cached `.crt` whose identifier is missing or different
+    /// came from another CA and can never be reused. [`Self::ensure`] runs this
+    /// on every load, which also cleans up after a regenerated CA.
+    ///
+    /// Returns the files that were deleted.
+    pub fn purge_stale_leaves(&self) -> Vec<PathBuf> {
+        let mut removed = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return removed;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .map_or(true, |extension| extension != "crt")
+                || path == self.certificate_path()
+            {
+                continue;
+            }
+            let key_path = path.with_extension("key");
+            let parsed = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| decode_pem(&text).ok())
+                .and_then(|der| parse_certificate(&der).ok());
+            let stale = match &parsed {
+                Some(parsed) => {
+                    parsed.authority_key_id != self.key_id || parsed.authority_key_id.is_empty()
+                }
+                // A file that is not one of our certificates is only removed
+                // when it comes as a leaf pair, so other files are left alone
+                None => key_path.is_file(),
+            };
+            if !stale {
+                continue;
+            }
+            let reason = match &parsed {
+                Some(parsed) if parsed.authority_key_id.is_empty() => {
+                    "it has no authority key identifier".to_owned()
+                }
+                Some(_) => "its authority key identifier is not this CA's".to_owned(),
+                None => "it could not be read as a certificate".to_owned(),
+            };
+            for target in [&path, &key_path] {
+                match fs::remove_file(target) {
+                    Ok(()) => removed.push(target.clone()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => fleasion_core::flog!(
+                        error,
+                        Cert,
+                        "Could not delete the stale leaf file {}: {error}",
+                        target.display()
+                    ),
+                }
+            }
+            fleasion_core::flog!(
+                warn,
+                Cert,
+                "Deleted cached leaf certificate {} because {reason}",
+                path.display()
+            );
+        }
+        if removed.is_empty() {
+            fleasion_core::flog!(
+                debug,
+                Cert,
+                "No stale leaf certificate in {}",
+                self.dir.display()
+            );
+        }
+        removed
     }
 
     /// Forget the in-memory leaf cache; files on disk are untouched.
@@ -502,6 +617,11 @@ impl CertificateAuthority {
                 reason,
             })?;
 
+        fleasion_core::flog!(info, Cert, "New CA certificate:");
+        for line in describe_certificate(&cert_der) {
+            fleasion_core::flog!(info, Cert, "  {line}");
+        }
+
         let key_path = dir.join(CA_KEY_FILE);
         let cert_path = dir.join(CA_CERT_FILE);
         write_private_key(&key_path, key_pem.as_bytes())?;
@@ -569,6 +689,14 @@ impl CertificateAuthority {
             return Ok(None);
         }
 
+        fleasion_core::flog!(
+            debug,
+            Cert,
+            "Reusing the cached leaf certificate for {host}:"
+        );
+        for line in describe_certificate(&cert_der) {
+            fleasion_core::flog!(debug, Cert, "  {line}");
+        }
         secure_private_key(key_path);
         Ok(Some(HostCertificate {
             host: host.to_owned(),
@@ -607,8 +735,11 @@ impl CertificateAuthority {
             name.push(DnType::CommonName, host);
             name
         };
-        params.not_before = now - Duration::minutes(NOT_VALID_BEFORE_SKEW_MINUTES);
-        params.not_after = now + Duration::days(LEAF_CERT_VALIDITY_DAYS);
+        // One day back so a slow client clock accepts a fresh leaf, and a span
+        // of 397 days so the platform's 398-day limit is never reached
+        let not_before = now - Duration::days(LEAF_NOT_VALID_BEFORE_DAYS);
+        params.not_before = not_before;
+        params.not_after = not_before + Duration::days(LEAF_CERT_VALIDITY_DAYS);
         // `ExplicitNoCa` makes rcgen emit `basicConstraints: CA=false` plus a
         // subject key identifier, matching the Python leaf certificates.
         params.is_ca = IsCa::ExplicitNoCa;
@@ -628,6 +759,11 @@ impl CertificateAuthority {
             .map_err(|error| CaError::Certificate(error.to_string()))?;
         let cert_der = certificate.der().to_vec();
         let cert_pem = certificate.pem();
+
+        fleasion_core::flog!(info, Cert, "New leaf certificate for {host}:");
+        for line in describe_certificate(&cert_der) {
+            fleasion_core::flog!(info, Cert, "  {line}");
+        }
 
         write_private_key(key_path, key_pem.as_bytes())?;
         fs::write(cert_path, cert_pem.as_bytes()).map_err(|error| CaError::io(cert_path, error))?;
@@ -917,6 +1053,211 @@ fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, String> {
     })
 }
 
+/// Every field and extension of a DER certificate, one line each.
+///
+/// Used when a CA or leaf is created and by the CA audit, so a pasted log shows
+/// exactly what a client is asked to trust: `basicConstraints` with its
+/// criticality, `keyUsage`, `extendedKeyUsage`, the subject and authority key
+/// identifiers, `subjectAltName`, the signature algorithm, key size, serial
+/// number and validity.
+#[must_use]
+pub fn describe_certificate(der: &[u8]) -> Vec<String> {
+    let (_, cert) = match X509Certificate::from_der(der) {
+        Ok(parsed) => parsed,
+        Err(error) => return vec![format!("certificate: unreadable DER ({error})")],
+    };
+    let algorithm_oid = cert.signature_algorithm.algorithm.to_id_string();
+    let key_oid = cert.public_key().algorithm.algorithm.to_id_string();
+    let key_bits =
+        RsaPublicKey::from_public_key_der(&cert.public_key().raw).map_or(0, |key| key.n().bits());
+    let public_key = if key_bits > 0 {
+        format!("RSA {key_bits} bits")
+    } else {
+        format!("OID {key_oid} (key size unreadable)")
+    };
+    let not_before = cert.validity().not_before;
+    let not_after = cert.validity().not_after;
+    let span_days = (not_after.timestamp() - not_before.timestamp()).div_euclid(86_400);
+
+    let mut lines = vec![
+        format!("subject: {}", cert.subject()),
+        format!("issuer: {}", cert.issuer()),
+        format!("serial: 0x{}", hex_plain(cert.raw_serial())),
+        format!(
+            "signature algorithm: {} ({algorithm_oid})",
+            signature_algorithm_name(&algorithm_oid)
+        ),
+        format!("public key: {public_key}"),
+        format!(
+            "validity: {not_before} to {not_after} UTC ({span_days} days, unix {}..{})",
+            not_before.timestamp(),
+            not_after.timestamp()
+        ),
+        format!("extensions: {}", cert.extensions().len()),
+    ];
+    for extension in cert.extensions() {
+        lines.push(format!(
+            "  {} {}: {}",
+            extension.oid.to_id_string(),
+            if extension.critical {
+                "critical"
+            } else {
+                "non-critical"
+            },
+            describe_extension(extension.parsed_extension())
+        ));
+    }
+    lines
+}
+
+/// One X.509 extension written the way RFC 5280 spells its fields.
+fn describe_extension(extension: &ParsedExtension<'_>) -> String {
+    match extension {
+        ParsedExtension::BasicConstraints(basic) => match basic.path_len_constraint {
+            Some(length) => format!("CA:{} pathLen:{length}", yes_no(basic.ca)),
+            None => format!("CA:{}", yes_no(basic.ca)),
+        },
+        ParsedExtension::KeyUsage(usage) => {
+            let mut set = Vec::new();
+            for (enabled, name) in [
+                (usage.digital_signature(), "digitalSignature"),
+                (usage.non_repudiation(), "nonRepudiation"),
+                (usage.key_encipherment(), "keyEncipherment"),
+                (usage.data_encipherment(), "dataEncipherment"),
+                (usage.key_agreement(), "keyAgreement"),
+                (usage.key_cert_sign(), "keyCertSign"),
+                (usage.crl_sign(), "cRLSign"),
+                (usage.encipher_only(), "encipherOnly"),
+                (usage.decipher_only(), "decipherOnly"),
+            ] {
+                if enabled {
+                    set.push(name);
+                }
+            }
+            if set.is_empty() {
+                "none".to_owned()
+            } else {
+                set.join(", ")
+            }
+        }
+        ParsedExtension::ExtendedKeyUsage(usage) => {
+            let mut set = Vec::new();
+            for (enabled, name) in [
+                (usage.any, "anyExtendedKeyUsage"),
+                (usage.server_auth, "serverAuth"),
+                (usage.client_auth, "clientAuth"),
+                (usage.code_signing, "codeSigning"),
+                (usage.email_protection, "emailProtection"),
+                (usage.time_stamping, "timeStamping"),
+                (usage.ocsp_signing, "OCSPSigning"),
+            ] {
+                if enabled {
+                    set.push(name.to_owned());
+                }
+            }
+            for oid in &usage.other {
+                set.push(oid.to_id_string());
+            }
+            if set.is_empty() {
+                "none".to_owned()
+            } else {
+                set.join(", ")
+            }
+        }
+        ParsedExtension::SubjectKeyIdentifier(identifier) => hex_colon(identifier.0),
+        ParsedExtension::AuthorityKeyIdentifier(identifier) => {
+            let mut parts = Vec::new();
+            if let Some(key) = &identifier.key_identifier {
+                parts.push(format!("keyIdentifier {}", hex_colon(key.0)));
+            }
+            if let Some(issuer) = &identifier.authority_cert_issuer {
+                let names: Vec<String> = issuer.iter().map(describe_general_name).collect();
+                parts.push(format!("authorityCertIssuer {}", names.join(", ")));
+            }
+            if let Some(serial) = identifier.authority_cert_serial {
+                parts.push(format!("authorityCertSerial 0x{}", hex_plain(serial)));
+            }
+            if parts.is_empty() {
+                "empty".to_owned()
+            } else {
+                parts.join(", ")
+            }
+        }
+        ParsedExtension::SubjectAlternativeName(names) => {
+            let rendered: Vec<String> = names
+                .general_names
+                .iter()
+                .map(describe_general_name)
+                .collect();
+            if rendered.is_empty() {
+                "empty".to_owned()
+            } else {
+                rendered.join(", ")
+            }
+        }
+        ParsedExtension::UnsupportedExtension { oid } => {
+            format!("unsupported extension {}", oid.to_id_string())
+        }
+        ParsedExtension::ParseError { error } => format!("could not be parsed: {error:?}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// One `GeneralName` as `DNS:host` or `IP:1.2.3.4`.
+fn describe_general_name(name: &GeneralName<'_>) -> String {
+    match name {
+        GeneralName::DNSName(value) => format!("DNS:{value}"),
+        GeneralName::IPAddress(bytes) => format_ip(bytes).map_or_else(
+            || format!("IP:{bytes:02X?}"),
+            |address| format!("IP:{address}"),
+        ),
+        GeneralName::RFC822Name(value) => format!("email:{value}"),
+        GeneralName::URI(value) => format!("URI:{value}"),
+        GeneralName::DirectoryName(value) => format!("dirname:{value}"),
+        GeneralName::RegisteredID(oid) => format!("registeredID:{}", oid.to_id_string()),
+        GeneralName::OtherName(oid, _) => format!("otherName:{}", oid.to_id_string()),
+        GeneralName::X400Address(_) => "x400Address".to_owned(),
+        GeneralName::EDIPartyName(_) => "ediPartyName".to_owned(),
+    }
+}
+
+/// Name of a signature algorithm OID, in the spelling `openssl x509 -text` uses.
+fn signature_algorithm_name(oid: &str) -> &'static str {
+    match oid {
+        "1.2.840.113549.1.1.11" => "sha256WithRSAEncryption",
+        "1.2.840.113549.1.1.5" => "sha1WithRSAEncryption",
+        "1.2.840.113549.1.1.12" => "sha384WithRSAEncryption",
+        "1.2.840.113549.1.1.13" => "sha512WithRSAEncryption",
+        "1.2.840.113549.1.1.10" => "rsassaPss",
+        "1.2.840.10045.4.3.2" => "ecdsa-with-SHA256",
+        "1.2.840.10045.4.3.3" => "ecdsa-with-SHA384",
+        "1.2.840.10045.4.3.4" => "ecdsa-with-SHA512",
+        _ => "unknown signature algorithm",
+    }
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value {
+        "TRUE"
+    } else {
+        "FALSE"
+    }
+}
+
+/// `AB:CD:EF`, the form key identifiers are printed in.
+fn hex_colon(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// `ABCDEF`, the form a serial number is printed in.
+fn hex_plain(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
 fn format_ip(bytes: &[u8]) -> Option<String> {
     match bytes.len() {
         4 => Some(std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]).to_string()),
@@ -1010,10 +1351,13 @@ fn write_private_key(path: &Path, data: &[u8]) -> Result<(), CaError> {
 
 #[cfg(test)]
 mod tests {
-    use rsa::pkcs8::DecodePublicKey as _;
-    use rsa::traits::PublicKeyParts as _;
-
     use super::*;
+
+    /// Raw serial number bytes of a DER certificate.
+    fn raw_serial(der: &[u8]) -> Vec<u8> {
+        let (_, cert) = X509Certificate::from_der(der).expect("certificate parses");
+        cert.raw_serial().to_vec()
+    }
 
     fn open_ca(dir: &Path) -> CertificateAuthority {
         CertificateAuthority::ensure(dir).expect("certificate authority")
@@ -1144,15 +1488,24 @@ mod tests {
             let leaf = ca.leaf_for_host(host).expect("dns leaf");
             let parsed = parsed(&leaf);
             assert!(parsed.not_before <= now, "{host} is not valid yet");
+            // `now` is read before the leaf is signed, so a few seconds of key
+            // generation show up here
+            let backdated = now - parsed.not_before;
             assert!(
-                now - parsed.not_before <= (NOT_VALID_BEFORE_SKEW_MINUTES * 60) + 60,
-                "{host} has an unexpected notBefore skew"
+                (86_400 - 10..=86_400 + 60).contains(&backdated),
+                "{host} must start one day in the past, not {backdated} s"
             );
             assert!(parsed.not_after > now, "{host} is already expired");
-            let days = (parsed.not_after - now) / 86_400;
+            let span = (parsed.not_after - parsed.not_before).div_euclid(86_400);
+            assert_eq!(
+                span, LEAF_CERT_VALIDITY_DAYS,
+                "{host} has an unexpected validity span"
+            );
+            assert!(span <= 397, "{host} exceeds the 397-day limit");
+            let ahead = (parsed.not_after - now).div_euclid(86_400);
             assert!(
-                (LEAF_CERT_VALIDITY_DAYS - 2..=LEAF_CERT_VALIDITY_DAYS).contains(&days),
-                "{host} has an unexpected lifetime: {days} days"
+                (394..=396).contains(&ahead),
+                "{host} expires in {ahead} days"
             );
             assert_eq!(parsed.dns_names, vec![host.to_owned()]);
             assert!(parsed.ip_addresses.is_empty());
@@ -1445,5 +1798,160 @@ mod tests {
             .expect("request");
         stream.flush().expect("flush");
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn certificate_descriptions_list_every_extension() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = open_ca(dir.path());
+
+        let ca_text = describe_certificate(ca.certificate_der()).join("\n");
+        assert!(
+            ca_text.contains("subject: CN=Fleasion Proxy CA, O=Fleasion"),
+            "got {ca_text}"
+        );
+        assert!(
+            ca_text
+                .contains("signature algorithm: sha256WithRSAEncryption (1.2.840.113549.1.1.11)"),
+            "got {ca_text}"
+        );
+        assert!(
+            ca_text.contains("public key: RSA 2048 bits"),
+            "got {ca_text}"
+        );
+        assert!(ca_text.contains("serial: 0x"), "got {ca_text}");
+        assert!(
+            ca_text.contains("2.5.29.19 critical: CA:TRUE"),
+            "got {ca_text}"
+        );
+        assert!(
+            ca_text.contains("2.5.29.15 critical: digitalSignature, keyCertSign, cRLSign"),
+            "got {ca_text}"
+        );
+        assert!(
+            ca_text.contains("2.5.29.14 non-critical: "),
+            "got {ca_text}"
+        );
+
+        let host = "clientsettingscdn.roblox.com";
+        let leaf = ca.leaf_for_host(host).expect("leaf");
+        let leaf_text = describe_certificate(leaf.certificate_der()).join("\n");
+        assert!(
+            leaf_text.contains(&format!("subject: CN={host}")),
+            "got {leaf_text}"
+        );
+        assert!(
+            leaf_text.contains(&format!("2.5.29.17 non-critical: DNS:{host}")),
+            "got {leaf_text}"
+        );
+        assert!(
+            leaf_text.contains("2.5.29.19 critical: CA:FALSE"),
+            "got {leaf_text}"
+        );
+        assert!(
+            leaf_text.contains("2.5.29.15 critical: digitalSignature, keyEncipherment"),
+            "got {leaf_text}"
+        );
+        assert!(
+            leaf_text.contains("2.5.29.37 non-critical: serverAuth"),
+            "got {leaf_text}"
+        );
+        assert!(
+            leaf_text.contains("2.5.29.35 non-critical: keyIdentifier "),
+            "got {leaf_text}"
+        );
+        let ca_key_id = hex_colon(&ca.key_id);
+        assert!(
+            leaf_text.contains(&ca_key_id),
+            "the leaf AKI must equal the CA SKI: {leaf_text}"
+        );
+    }
+
+    #[test]
+    fn the_served_chain_is_the_leaf_followed_by_the_ca() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = open_ca(dir.path());
+        let leaf = ca.leaf_for_host("apis.roblox.com").expect("leaf");
+
+        let chain = ca.chain_for_leaf(&leaf);
+        assert_eq!(chain.len(), 2, "the chain is the leaf plus the CA");
+        assert_eq!(chain[0].as_ref(), leaf.certificate_der());
+        assert_eq!(chain[1].as_ref(), ca.certificate_der());
+    }
+
+    #[test]
+    fn serials_are_positive_and_distinct() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = open_ca(dir.path());
+        let ca_serial = raw_serial(ca.certificate_der());
+        assert!(ca_serial[0] & 0x80 == 0, "the CA serial must be positive");
+        assert!(
+            ca_serial.iter().any(|byte| *byte != 0),
+            "the CA serial must not be zero"
+        );
+
+        let first = ca.leaf_for_host("apis.roblox.com").expect("leaf");
+        let second = ca.leaf_for_host("gamejoin.roblox.com").expect("leaf");
+        let first = raw_serial(first.certificate_der());
+        let second = raw_serial(second.certificate_der());
+        assert!(first[0] & 0x80 == 0, "serial must be positive");
+        assert_ne!(first, second, "each leaf needs its own serial");
+    }
+
+    #[test]
+    fn leaves_from_another_ca_are_deleted_on_the_next_load() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first = open_ca(dir.path());
+        let old = first
+            .leaf_for_host("assetdelivery.roblox.com")
+            .expect("leaf");
+        let old_cert = old.certificate_path().to_path_buf();
+        let old_key = old.private_key_path().to_path_buf();
+        let old_der = old.certificate_der().to_vec();
+        assert!(old_cert.is_file() && old_key.is_file());
+
+        // Swap only the CA files, as a regenerated CA would leave them
+        let replacement = open_ca(&dir.path().join("replacement"));
+        fs::copy(replacement.certificate_path(), first.certificate_path()).expect("copy ca.crt");
+        fs::copy(replacement.private_key_path(), first.private_key_path()).expect("copy ca.key");
+
+        let reopened = open_ca(dir.path());
+        assert!(
+            !old_cert.exists(),
+            "a stale leaf certificate must be deleted"
+        );
+        assert!(!old_key.exists(), "a stale leaf key must be deleted");
+
+        let fresh = reopened
+            .leaf_for_host("assetdelivery.roblox.com")
+            .expect("fresh leaf");
+        assert_ne!(fresh.certificate_der(), old_der.as_slice());
+        assert_eq!(
+            parse_certificate(fresh.certificate_der())
+                .expect("parses")
+                .authority_key_id,
+            reopened.key_id
+        );
+    }
+
+    #[test]
+    fn leaves_from_the_same_ca_survive_a_reload() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = open_ca(dir.path());
+        let leaf = ca.leaf_for_host("thumbnails.roblox.com").expect("leaf");
+        let der = leaf.certificate_der().to_vec();
+
+        let reopened = open_ca(dir.path());
+        assert!(
+            leaf.certificate_path().is_file(),
+            "a leaf from the current CA must not be deleted"
+        );
+        assert_eq!(
+            reopened
+                .leaf_for_host("thumbnails.roblox.com")
+                .expect("cached leaf")
+                .certificate_der(),
+            der.as_slice()
+        );
     }
 }

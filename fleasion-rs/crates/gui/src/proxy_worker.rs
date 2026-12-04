@@ -15,7 +15,8 @@ use std::thread::{self, JoinHandle};
 
 use fleasion_proxy::ca::CertificateAuthority;
 use fleasion_proxy::{
-    default_bind_addr, start, ProxyConfig, ProxyLogEvent, ProxyObserver, ResponseInterceptor,
+    default_bind_addr, start, InterceptTlsVersion, ProxyConfig, ProxyLogEvent, ProxyObserver,
+    ResponseInterceptor,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -29,6 +30,8 @@ pub enum ProxyCommand {
         ca_dir: Option<PathBuf>,
         /// Response body rewriter (the custom-FastFlag ClientSettings merge).
         interceptor: Option<Arc<dyn ResponseInterceptor>>,
+        /// Client-facing TLS version policy for intercepted connections.
+        intercept_tls_version: InterceptTlsVersion,
     },
     /// Stop accepting and drain in-flight connections.
     Stop,
@@ -43,11 +46,13 @@ impl std::fmt::Debug for ProxyCommand {
                 bind_addr,
                 ca_dir,
                 interceptor,
+                intercept_tls_version,
             } => formatter
                 .debug_struct("Start")
                 .field("bind_addr", bind_addr)
                 .field("ca_dir", ca_dir)
                 .field("has_interceptor", &interceptor.is_some())
+                .field("intercept_tls_version", intercept_tls_version)
                 .finish(),
             Self::Stop => formatter.write_str("Stop"),
             Self::Shutdown => formatter.write_str("Shutdown"),
@@ -172,6 +177,7 @@ impl ProxyWorker {
                                 bind_addr,
                                 ca_dir,
                                 interceptor,
+                                intercept_tls_version,
                             } => {
                                 if running.is_some() {
                                     let _ = event_tx.send(ProxyEvent::Failed {
@@ -213,6 +219,7 @@ impl ProxyWorker {
                                     bind_addr,
                                     interceptor,
                                     observer: Some(observer),
+                                    intercept_tls_version,
                                     ..ProxyConfig::default()
                                 };
                                 match start(authority, config).await {
@@ -269,11 +276,16 @@ impl ProxyWorker {
     }
 
     /// Start on the env-proxy loopback port with the user's CA.
-    pub fn start(&self, interceptor: Option<Arc<dyn ResponseInterceptor>>) -> bool {
+    pub fn start(
+        &self,
+        interceptor: Option<Arc<dyn ResponseInterceptor>>,
+        intercept_tls_version: InterceptTlsVersion,
+    ) -> bool {
         self.send(ProxyCommand::Start {
             bind_addr: default_bind_addr(),
             ca_dir: None,
             interceptor,
+            intercept_tls_version,
         })
     }
 
@@ -337,6 +349,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().expect("addr"),
             ca_dir: Some(dir.path().join("proxy_ca")),
             interceptor: None,
+            intercept_tls_version: InterceptTlsVersion::default(),
         }));
 
         let running = wait_for(&worker, |event| matches!(event, ProxyEvent::Running { .. }))
@@ -362,6 +375,7 @@ mod tests {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
             ca_dir: Some(dir.path().join("proxy_ca")),
             interceptor: None,
+            intercept_tls_version: InterceptTlsVersion::default(),
         }));
         let event = wait_for(&worker, |event| matches!(event, ProxyEvent::Failed { .. }))
             .expect("start should fail");

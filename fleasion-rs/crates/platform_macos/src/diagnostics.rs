@@ -11,7 +11,8 @@
 //! each compared by SHA-256 fingerprint.
 
 use std::fs;
-use std::path::Path;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use fleasion_core::flog;
@@ -31,9 +32,37 @@ use crate::keychain;
 pub const CA_AUDIT_HEADER: &str = "CA audit";
 /// Header printed before the system report block.
 pub const SYSTEM_REPORT_HEADER: &str = "System report";
+/// Header printed before the Roblox log block.
+pub const ROBLOX_LOG_HEADER: &str = "Roblox Player log";
 
 /// How many `pgrep` lines the system report keeps.
 pub const PROCESS_LINE_LIMIT: usize = 20;
+
+/// Lines kept from the start of the Player log.
+pub const PLAYER_LOG_HEAD: usize = 20;
+/// Lines kept from the end of the Player log.
+pub const PLAYER_LOG_TAIL: usize = 40;
+/// Matching Player log lines kept, so one noisy log cannot fill the report.
+pub const PLAYER_LOG_MATCH_LIMIT: usize = 200;
+/// Characters kept per Player log line.
+pub const PLAYER_LOG_LINE_LIMIT: usize = 512;
+/// Bytes read from one log file before only its ends are kept.
+pub const PLAYER_LOG_BYTE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Lowercase substrings that make a Roblox log line worth reporting.
+pub const PLAYER_LOG_KEYWORDS: [&str; 11] = [
+    "error",
+    "tlsverificationfail",
+    "fetch flag",
+    "settingsurl",
+    "cert",
+    "ssl",
+    "tls",
+    "http",
+    "curl",
+    "fflag",
+    "crash",
+];
 
 /// Who a line belongs to, so it is logged with the right component tag.
 #[derive(Clone, Copy)]
@@ -153,6 +182,11 @@ pub fn ca_audit() -> Vec<String> {
             )),
             None => audit.cert_warn("Proxy CA: the certificate could not be parsed"),
         }
+        audit.cert("Proxy CA certificate fields:");
+        for line in fleasion_proxy::ca::describe_certificate(ca.certificate_der()) {
+            audit.cert(format!("  {line}"));
+        }
+        audit_leaf_certificates(&mut audit, ca.dir());
         audit.cert(format!(
             "Proxy CA private key: {} ({})",
             ca.private_key_path().display(),
@@ -177,6 +211,51 @@ pub fn ca_audit() -> Vec<String> {
     audit_verify_cert(&mut audit, ca.as_ref());
 
     audit.lines
+}
+
+/// Every cached leaf certificate with its full extension list.
+///
+/// The leaves are what Roblox actually validates against the CA it trusts, so
+/// the audit shows the chain that will be served: criticality of
+/// `basicConstraints`/`keyUsage`, `extendedKeyUsage`, subject and authority key
+/// identifiers, SANs and the validity window.
+fn audit_leaf_certificates(audit: &mut Audit, dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        audit.cert(format!(
+            "Cached leaf certificates: {} is unreadable",
+            dir.display()
+        ));
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "crt"))
+        .filter(|path| path.file_name().is_some_and(|name| name != "ca.crt"))
+        .collect();
+    paths.sort();
+    if paths.is_empty() {
+        audit.cert("Cached leaf certificates: none yet");
+        return;
+    }
+    for path in paths {
+        audit.cert(format!(
+            "Cached leaf certificate: {} ({})",
+            path.display(),
+            file_facts(&path)
+        ));
+        match fs::read_to_string(&path) {
+            Ok(text) => match fleasion_proxy::selftest::pem_certificates(&text).first() {
+                Some(der) => {
+                    for line in fleasion_proxy::ca::describe_certificate(der) {
+                        audit.cert(format!("  {line}"));
+                    }
+                }
+                None => audit.cert_warn(format!("{}: no PEM certificate", path.display())),
+            },
+            Err(error) => audit.cert_warn(format!("{}: unreadable ({error})", path.display())),
+        }
+    }
 }
 
 fn audit_install(
@@ -258,6 +337,28 @@ fn audit_keychain(audit: &mut Audit, expected: Option<&str>) {
         keychain_path.display(),
         file_facts(&keychain_path)
     ));
+    // What the user domain actually stores, not just what we asked it to store.
+    let settings = keychain::dump_user_trust_settings();
+    match &settings.error {
+        Some(error) => audit.keychain_warn(format!(
+            "security dump-trust-settings (user domain) failed: {error}"
+        )),
+        None if settings.lines.is_empty() => audit.keychain(
+            "security dump-trust-settings (user domain): no user trust settings are stored"
+                .to_owned(),
+        ),
+        None => {
+            audit.keychain(format!(
+                "security dump-trust-settings (user domain): {} line(s), {} mentioning {}",
+                settings.lines.len(),
+                settings.fleasion_entries,
+                keychain::CA_COMMON_NAME
+            ));
+            for line in settings.lines.iter().take(200) {
+                audit.keychain(format!("trust-settings: {line}"));
+            }
+        }
+    }
     let stored = keychain::stored_certificates(&keychain_path);
     if stored.is_empty() {
         audit.keychain_warn(format!(
@@ -296,6 +397,36 @@ fn audit_verify_cert(audit: &mut Audit, ca: Option<&CertificateAuthority>) {
         Err(error) => {
             audit.keychain_warn(format!("security verify-cert could not run: {error}"));
         }
+    }
+
+    // One leaf as well: it is the certificate Roblox actually connects to, and a
+    // trusted CA that cannot sign a chain for it would still fail the launch.
+    match ca.leaf_for_host("clientsettingscdn.roblox.com") {
+        Ok(leaf) => {
+            let arguments =
+                verify_cert_arguments(leaf.certificate_path(), keychain_path.as_deref());
+            let line = commands::format_command_line("/usr/bin/security", &arguments);
+            let borrowed: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            match commands::run("/usr/bin/security", &borrowed) {
+                Ok(output) if output.status.success() => {
+                    audit.keychain(format!("security verify-cert passed for the leaf: {line}"));
+                }
+                Ok(output) => {
+                    let stderr = first_line(&String::from_utf8_lossy(&output.stderr));
+                    audit.keychain_warn(format!(
+                        "security verify-cert failed for the leaf: {line} -> {stderr}"
+                    ));
+                }
+                Err(error) => {
+                    audit.keychain_warn(format!(
+                        "security verify-cert could not run for the leaf: {error}"
+                    ));
+                }
+            }
+        }
+        Err(error) => audit.keychain_warn(format!(
+            "The clientsettingscdn.roblox.com leaf could not be prepared: {error}"
+        )),
     }
 }
 
@@ -500,6 +631,223 @@ pub fn installed_app_version(app: &Path) -> Option<String> {
     app_version_from_plist(&plist)
 }
 
+/// `~/Library/Logs/Roblox`, where the Player and its updater write.
+#[must_use]
+pub fn roblox_log_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Logs")
+            .join("Roblox"),
+    )
+}
+
+/// Excerpts of Roblox's own logs for the diagnostic report.
+///
+/// Roblox's Player log is the only place that records why its TLS client
+/// rejected the proxy certificate (`TlsVerificationFail`, `fetch flag`, the
+/// settings URL it was fetching), so the report carries the start of the newest
+/// Player log, every error-ish line and its end. The newest updater log is
+/// added when there is one. Every line is redacted and shortened before it is
+/// returned, because this text is pasted into support requests.
+#[must_use]
+pub fn roblox_log_lines() -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(folder) = roblox_log_dir() else {
+        lines.push("Folder: HOME is not set, so the Roblox log folder is unknown".to_owned());
+        return lines;
+    };
+    lines.push(format!("Folder: {}", folder.display()));
+    if !folder.is_dir() {
+        lines.push("The Roblox log folder does not exist; Roblox has not run yet".to_owned());
+        return lines;
+    }
+    match newest_log(&folder, is_player_log_name) {
+        Some(path) => {
+            flog!(info, App, "Roblox Player log: {}", path.display());
+            lines.extend(player_log_excerpt(&path));
+        }
+        None => {
+            lines.push("No *_Player_*_last.log file (CrashHandler logs are never used)".to_owned())
+        }
+    }
+    match newest_log(&folder, is_updater_log_name) {
+        Some(path) => {
+            flog!(info, App, "Roblox updater log: {}", path.display());
+            lines.extend(updater_log_excerpt(&path));
+        }
+        None => lines.push("Updater log: none found".to_owned()),
+    }
+    lines
+}
+
+/// Whether a file name looks like a Roblox Player session log.
+#[must_use]
+pub fn is_player_log_name(name: &str) -> bool {
+    name.contains("_Player_")
+        && name.ends_with("_last.log")
+        && !name.to_ascii_lowercase().contains("crashhandler")
+}
+
+/// Whether a file name looks like a Roblox installer or updater log.
+#[must_use]
+pub fn is_updater_log_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.contains("installer") || lower.contains("updater")) && !lower.contains("crashhandler")
+}
+
+/// Whether a log line mentions an error, TLS, HTTP or a flag.
+#[must_use]
+pub fn is_interesting_log_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    PLAYER_LOG_KEYWORDS
+        .iter()
+        .any(|keyword| lower.contains(keyword))
+}
+
+/// Newest file in `folder` whose name `accept` likes.
+fn newest_log(folder: &Path, accept: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let entries = fs::read_dir(folder).ok()?;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !accept(&name) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if best.as_ref().map_or(true, |(newest, _)| modified > *newest) {
+            best = Some((modified, entry.path()));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// Start, matching lines and end of one Player log.
+fn player_log_excerpt(path: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    let text = match read_log(path) {
+        Ok(text) => text,
+        Err(error) => {
+            lines.push(format!(
+                "Player log {} could not be read: {error}",
+                path.display()
+            ));
+            return lines;
+        }
+    };
+    let all: Vec<&str> = text.lines().collect();
+    lines.push(format!(
+        "Player log: {} ({})",
+        path.display(),
+        file_facts(path)
+    ));
+
+    lines.push(format!(
+        "--- first {PLAYER_LOG_HEAD} lines of {} ---",
+        all.len()
+    ));
+    for line in all.iter().take(PLAYER_LOG_HEAD) {
+        lines.push(excerpt_line(line));
+    }
+
+    let matching: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|line| is_interesting_log_line(line))
+        .collect();
+    lines.push(format!(
+        "--- {} line(s) mentioning errors, TLS, HTTP, flags or crashes ---",
+        matching.len()
+    ));
+    if matching.is_empty() {
+        lines.push("(no matching line)".to_owned());
+    }
+    for line in matching.iter().take(PLAYER_LOG_MATCH_LIMIT) {
+        lines.push(excerpt_line(line));
+    }
+    if matching.len() > PLAYER_LOG_MATCH_LIMIT {
+        lines.push(format!(
+            "… {} more matching line(s) not shown",
+            matching.len() - PLAYER_LOG_MATCH_LIMIT
+        ));
+    }
+
+    lines.push(format!("--- last {PLAYER_LOG_TAIL} lines ---"));
+    for line in &all[all.len().saturating_sub(PLAYER_LOG_TAIL)..] {
+        lines.push(excerpt_line(line));
+    }
+    lines
+}
+
+/// End of one updater log.
+fn updater_log_excerpt(path: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    match read_log(path) {
+        Ok(text) => {
+            let all: Vec<&str> = text.lines().collect();
+            lines.push(format!(
+                "Updater log: {} ({}); last {PLAYER_LOG_TAIL} line(s)",
+                path.display(),
+                file_facts(path)
+            ));
+            for line in &all[all.len().saturating_sub(PLAYER_LOG_TAIL)..] {
+                lines.push(excerpt_line(line));
+            }
+        }
+        Err(error) => lines.push(format!(
+            "Updater log {} could not be read: {error}",
+            path.display()
+        )),
+    }
+    lines
+}
+
+/// Read a log file, keeping both ends of one too large to hold.
+fn read_log(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    if length as usize <= PLAYER_LOG_BYTE_LIMIT {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    // The head names the version and the tail holds the failure, so the middle
+    // is dropped rather than the part worth reading
+    let head_length = PLAYER_LOG_BYTE_LIMIT / 4;
+    let tail_length = PLAYER_LOG_BYTE_LIMIT - head_length;
+    let mut head = vec![0_u8; head_length];
+    file.read_exact(&mut head)?;
+    file.seek(SeekFrom::End(-(tail_length as i64)))?;
+    let mut tail = vec![0_u8; tail_length];
+    file.read_exact(&mut tail)?;
+    let mut text = String::from_utf8_lossy(&head).into_owned();
+    text.push_str(&format!(
+        "\n… {length} byte log, its middle was not read …\n"
+    ));
+    text.push_str(&String::from_utf8_lossy(&tail));
+    Ok(text)
+}
+
+/// One log line, redacted and cut to [`PLAYER_LOG_LINE_LIMIT`].
+fn excerpt_line(line: &str) -> String {
+    let line = fleasion_core::logging::redact(line.trim_end());
+    if line.len() <= PLAYER_LOG_LINE_LIMIT {
+        return line;
+    }
+    let mut end = PLAYER_LOG_LINE_LIMIT;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &line[..end])
+}
+
 /// `CFBundleShortVersionString` from an XML property list.
 #[must_use]
 pub fn app_version_from_plist(plist: &str) -> Option<String> {
@@ -586,6 +934,109 @@ mod tests {
             app_version_from_plist("<key>CFBundleShortVersionString</key><string></string>"),
             None
         );
+    }
+
+    #[test]
+    fn player_log_names_exclude_crash_handler_files() {
+        assert!(is_player_log_name(
+            "0.749.0.7491426_20241203_101112_Player_4321_last.log"
+        ));
+        assert!(!is_player_log_name(
+            "0.749.0.7491426_20241203_101112_CrashHandler_4321_last.log"
+        ));
+        assert!(!is_player_log_name("RobloxPlayerInstaller.log"));
+        assert!(!is_player_log_name("0.749_first.log"));
+    }
+
+    #[test]
+    fn updater_log_names_are_installer_logs() {
+        assert!(is_updater_log_name("RobloxPlayerInstaller_2024.log"));
+        assert!(is_updater_log_name("RobloxUpdater.log"));
+        assert!(!is_updater_log_name("0.749_Player_4321_last.log"));
+        assert!(!is_updater_log_name("CrashHandler_installer.log"));
+    }
+
+    #[test]
+    fn interesting_lines_cover_the_reported_failures() {
+        for line in [
+            "Error fetch flag exception: HttpError: TlsVerificationFail",
+            "Warning settingsUrl: https://clientsettingscdn.roblox.com/v2/settings-compressed/application/MacDesktopClient/abc.dcz",
+            "Failed to access version URL, Http status code: 0",
+            "curl error 60",
+            "DFFlagHttpUseEmbeddedCaCerts=False",
+            "ssl/cacert.pem was loaded",
+            "the client crashed",
+        ] {
+            assert!(is_interesting_log_line(line), "missed {line}");
+        }
+        assert!(!is_interesting_log_line("Info: game joined"));
+    }
+
+    #[test]
+    fn player_log_excerpt_has_head_matches_and_tail() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir
+            .path()
+            .join("0.749.0.7491426_20241203_101112_Player_4321_last.log");
+        let mut text = String::from("Roblox Player starting\n");
+        for index in 0..80 {
+            text.push_str(&format!("filler line {index}\n"));
+        }
+        text.push_str("Error fetch flag exception: HttpError: TlsVerificationFail\n");
+        text.push_str("the end of the log\n");
+        fs::write(&path, text).expect("write");
+
+        let lines = player_log_excerpt(&path);
+        assert!(lines[0].starts_with("Player log: "), "got {}", lines[0]);
+        assert!(lines[0].contains("bytes, modified "));
+        assert!(
+            lines[1].starts_with("--- first 20 lines"),
+            "got {}",
+            lines[1]
+        );
+        assert!(lines.iter().any(|line| line == "Roblox Player starting"));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("TlsVerificationFail")));
+        assert_eq!(lines.last().map(String::as_str), Some("the end of the log"));
+        let matching_header = lines
+            .iter()
+            .find(|line| line.starts_with("--- 1 line(s) mentioning"))
+            .expect("matching header");
+        assert!(matching_header.contains("mentioning errors, TLS"));
+    }
+
+    #[test]
+    fn log_lines_are_redacted_and_cut() {
+        let secret = "Cookie: .ROBLOSECURITY=abcdef";
+        let rendered = excerpt_line(secret);
+        assert!(!rendered.contains("abcdef"), "cookie leaked: {rendered}");
+        assert!(rendered.contains("<redacted>"), "got {rendered}");
+
+        let long = "x".repeat(PLAYER_LOG_LINE_LIMIT + 50);
+        let rendered = excerpt_line(&long);
+        assert!(rendered.ends_with('…'));
+        assert_eq!(rendered.len(), PLAYER_LOG_LINE_LIMIT + '…'.len_utf8());
+        assert_eq!(excerpt_line("plain"), "plain");
+    }
+
+    #[test]
+    fn the_newest_matching_log_is_chosen() {
+        let dir = tempfile::tempdir().expect("temp");
+        let older = dir.path().join("old_Player_1_last.log");
+        let newer = dir.path().join("new_Player_2_last.log");
+        let crash = dir.path().join("CrashHandler_Player_3_last.log");
+        fs::write(&older, "old").expect("write");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&newer, "new").expect("write");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&crash, "crash").expect("write");
+        assert_eq!(
+            newest_log(dir.path(), is_player_log_name),
+            Some(newer),
+            "the CrashHandler log is never picked"
+        );
+        assert_eq!(newest_log(dir.path(), is_updater_log_name), None);
     }
 
     #[test]

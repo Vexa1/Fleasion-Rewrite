@@ -86,16 +86,16 @@ impl ProbeReport {
                 self.leaf_fingerprint,
                 millis(self.handshake_time)
             ),
-            format!(
-                "HTTP: {}{}",
-                self.http_status_line,
-                if self.http_status_line.is_empty() {
-                    String::new()
-                } else {
-                    format!(" in {}", millis(self.http_time))
-                }
-            ),
         ]
+        .into_iter()
+        .chain((!self.http_status_line.is_empty()).then(|| {
+            format!(
+                "HTTP: {} in {}",
+                self.http_status_line,
+                millis(self.http_time)
+            )
+        }))
+        .collect()
     }
 
     /// One-line summary for the dashboard log.
@@ -181,6 +181,28 @@ pub fn probe_via_proxy(
     addressed: SocketAddr,
     host: &str,
     ca_pems: &[String],
+) -> Result<ProbeReport, ProbeError> {
+    probe(addressed, host, ca_pems, true)
+}
+
+/// Verify the TLS handshake only, without sending a request afterwards.
+///
+/// This is what the per-host sweep uses: the certificate is the subject, the
+/// sweep runs for every intercepted host, and a request would wait for the
+/// upstream connection (which is not part of TLS verification).
+pub fn probe_handshake_via_proxy(
+    addressed: SocketAddr,
+    host: &str,
+    ca_pems: &[String],
+) -> Result<ProbeReport, ProbeError> {
+    probe(addressed, host, ca_pems, false)
+}
+
+fn probe(
+    addressed: SocketAddr,
+    host: &str,
+    ca_pems: &[String],
+    fetch: bool,
 ) -> Result<ProbeReport, ProbeError> {
     let mut roots = RootCertStore::empty();
     let mut trusted = Vec::new();
@@ -273,21 +295,26 @@ pub fn probe_via_proxy(
     // Step 4: a small request so the status line can be logged. A failure here
     // is reported but does not fail the check: the certificate already proved
     // itself in the handshake.
-    let started = Instant::now();
-    let mut stream = StreamOwned::new(connection, socket);
-    let request =
-        format!("GET /v2/client-version/MacPlayer HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nConnection: close\r\n\r\n");
-    let http_status_line = match stream.write_all(request.as_bytes()) {
-        Ok(()) => {
-            let _ = stream.flush();
-            match read_until(&mut stream, b"\n", HEAD_LIMIT) {
-                Ok(line) => first_line(&line),
-                Err(_) => String::new(),
+    let (http_status_line, http_time) = if fetch {
+        let started = Instant::now();
+        let mut stream = StreamOwned::new(connection, socket);
+        let request = format!(
+            "GET /v2/client-version/MacPlayer HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
+        let line = match stream.write_all(request.as_bytes()) {
+            Ok(()) => {
+                let _ = stream.flush();
+                match read_until(&mut stream, b"\n", HEAD_LIMIT) {
+                    Ok(line) => first_line(&line),
+                    Err(_) => String::new(),
+                }
             }
-        }
-        Err(_) => String::new(),
+            Err(_) => String::new(),
+        };
+        (line, started.elapsed())
+    } else {
+        (String::new(), Duration::ZERO)
     };
-    let http_time = started.elapsed();
 
     Ok(ProbeReport {
         host: host.to_owned(),
@@ -453,6 +480,30 @@ mod tests {
         assert!(lines[1].contains("200"));
         assert!(lines[2].starts_with("TLS: handshake OK"));
         assert!(lines[3].starts_with("HTTP: HTTP/1.1 200 OK"));
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn the_handshake_only_probe_stops_after_tls() {
+        let dir = tempfile::tempdir().expect("temp");
+        let ca = ca(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let server = {
+            let ca = Arc::clone(&ca);
+            thread::spawn(move || serve(listener, ca, "HTTP/1.1 200 Connection established"))
+        };
+        let report = probe_handshake_via_proxy(addr, HOST, &[ca.certificate_pem().to_owned()])
+            .expect("the handshake must verify");
+
+        assert_eq!(report.proxy_status, 200);
+        assert_eq!(report.host, HOST);
+        assert!(!report.leaf_fingerprint.is_empty());
+        assert!(
+            report.http_status_line.is_empty(),
+            "no request is sent when only TLS is checked"
+        );
+        assert_eq!(report.lines().len(), 3, "lines: {:?}", report.lines());
         server.join().expect("server thread");
     }
 
