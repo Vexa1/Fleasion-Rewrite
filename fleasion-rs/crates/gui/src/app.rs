@@ -210,15 +210,6 @@ impl LogEntry {
 fn log_ca_audit() {
     let lines = fleasion_platform_macos::diagnostics::ca_audit();
     fleasion_core::flog!(debug, Cert, "CA audit returned {} line(s)", lines.len());
-    // The certificate/TLS FastFlags of the installed build, so the verbose log
-    // and the copied report answer "which knobs does this client have"
-    let security = roblox_security_lines();
-    fleasion_core::flog!(
-        debug,
-        Cert,
-        "Roblox certificate scan returned {} line(s)",
-        security.len()
-    );
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -237,15 +228,31 @@ fn roblox_log_lines() -> Vec<String> {
     vec!["Roblox logs are only read on macOS.".to_owned()]
 }
 
-/// Certificate/TLS FastFlags and literals of the installed Player, for the report
+/// Start the background certificate scan of the installed Player
+///
+/// Called once, after the first frame, so the window is already drawn. The scan
+/// runs on its own thread and logs its duration, the file size and whether the
+/// cached result was used.
 #[cfg(target_os = "macos")]
-fn roblox_security_lines() -> Vec<String> {
-    fleasion_platform_macos::diagnostics::roblox_security_lines()
+fn start_roblox_security_scan(
+    service: &fleasion_core::modifications::security_scan::SecurityScanService,
+) {
+    match fleasion_platform_macos::diagnostics::roblox_security_target() {
+        Some(target) => {
+            service.start(target);
+        }
+        None => service.mark_unavailable(format!(
+            "no Roblox Player was found at {}",
+            fleasion_platform_macos::ROBLOX_PLAYER_BINARY
+        )),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn roblox_security_lines() -> Vec<String> {
-    vec!["The Roblox FastFlag scan is only available in the macOS build.".to_owned()]
+fn start_roblox_security_scan(
+    service: &fleasion_core::modifications::security_scan::SecurityScanService,
+) {
+    service.mark_unavailable("the Roblox binary scan is only available in the macOS build");
 }
 
 /// System facts for the diagnostic report
@@ -480,6 +487,10 @@ pub struct FleasionApp {
     tray: Option<TrayUi>,
     tray_error: Option<String>,
     startup_done: bool,
+    /// Background certificate-flag scan of the installed Player binary.
+    security_scan: fleasion_core::modifications::security_scan::SecurityScanService,
+    /// Whether that scan was started after the first frame.
+    security_scan_started: bool,
     start_hidden: bool,
     window_visible: bool,
     quitting: bool,
@@ -690,6 +701,8 @@ impl FleasionApp {
             tray: None,
             tray_error: None,
             startup_done: false,
+            security_scan: fleasion_core::modifications::security_scan::SecurityScanService::new(),
+            security_scan_started: false,
             start_hidden,
             window_visible: true,
             quitting: false,
@@ -819,7 +832,8 @@ impl FleasionApp {
         };
         let system_lines = system_report_lines();
         let roblox_lines = roblox_log_lines();
-        let security_lines = roblox_security_lines();
+        // Never waits for the scan: it is the cached or partial result
+        let security_lines = self.security_scan.report_lines();
         let report = diagnostic_report(
             &system_lines,
             &roblox_lines,
@@ -3710,6 +3724,15 @@ impl FleasionApp {
             }
             self.log_notice_ui(ui);
         });
+        let scan_status = self.security_scan.status_line();
+        if !scan_status.is_empty() {
+            ui.horizontal(|ui| {
+                if self.security_scan.is_running() {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(scan_status).weak());
+            });
+        }
         let origin = match &self.log_path {
             Some(path) => format!(
                 "Writing every line to {} (newest 5 files kept)",
@@ -3762,6 +3785,7 @@ impl Drop for FleasionApp {
 
 impl eframe::App for FleasionApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.security_scan.cancel();
         if let Err(error) = self.restore_system_proxy("application exit") {
             self.push_log(
                 LogLevel::Error,
@@ -3788,6 +3812,13 @@ impl eframe::App for FleasionApp {
         if !self.startup_done {
             self.startup_done = true;
             self.startup(ctx);
+        }
+        if !self.security_scan_started {
+            self.security_scan_started = true;
+            start_roblox_security_scan(&self.security_scan);
+        }
+        if self.security_scan.is_running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         let imported_config = self
             .replacer

@@ -1,4 +1,35 @@
-# Fleasion Rust v0.1.6
+# Fleasion Rust v0.1.7
+
+## What's new in 0.1.7
+
+This release moves the start-up scan of the Roblox Player binary off the UI
+thread, so starting the app and copying a diagnostic report no longer freeze.
+
+- **The scan runs in the background.** After the window is shown, a dedicated
+  thread with the background quality-of-service class reads the Player binary;
+  before this it ran inside the start-up audit and inside "Copy diagnostic
+  report", on whatever thread called them. The Log tab shows
+  "Scanning Roblox binary..." with a spinner while it runs.
+- **Only the string sections are read, in chunks.** `__TEXT,__cstring` and
+  `__TEXT,__const` are read 4 MiB at a time instead of loading the whole
+  executable, with a 20 s time limit and a 512 MiB byte limit; hitting either is
+  logged and reported. A binary whose sections cannot be located falls back to
+  the whole file within the same limits.
+- **Results are cached.** The app cache now holds `roblox_security_scan.json`,
+  keyed by binary path, file size, modification time and the Roblox version from
+  the app bundle. An unchanged install is not scanned again; an update, a
+  replaced binary or a touched file re-scans. The log records the file size, how
+  long the scan took and whether the cache was used.
+- **The report never waits.** "Copy diagnostic report" uses the cached or
+  partial result: it writes "scan is still running" while the worker is busy and
+  "scan is not available" with the reason otherwise.
+- **One scan at a time, cancel on exit.** A second start is refused while a scan
+  runs, and quitting cancels the worker between reads.
+- **The section scan lists flag-shaped names rather than decoded registration
+  records.** Names are collected from the text sections, so the report's record
+  count reads 0 and the flag list comes from what the strings show; the old
+  whole-binary structured decode remains available as
+  `roblox_security::scan` for callers that can afford it.
 
 ## What's new in 0.1.6
 

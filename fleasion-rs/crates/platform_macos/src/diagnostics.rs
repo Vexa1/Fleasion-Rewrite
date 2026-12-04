@@ -44,27 +44,24 @@ pub fn roblox_player_executable() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Certificate/TLS FastFlags and literals in the installed Player.
+/// Where the background certificate scan reads from and caches to.
 ///
-/// The static decoder reads a few hundred megabytes, so the block is produced
-/// once per process and then reused by the log and the copied report.
-pub fn roblox_security_lines() -> Vec<String> {
-    static LINES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    LINES
-        .get_or_init(|| {
-            let Some(executable) = roblox_player_executable() else {
-                let line = format!(
-                    "No Roblox Player was found at {}.",
-                    crate::direct_launch::ROBLOX_PLAYER_BINARY
-                );
-                flog!(warn, Cert, "Roblox certificate scan: {line}");
-                return vec![line];
-            };
-            let scan = fleasion_core::modifications::roblox_security::scan(&executable);
-            scan.log();
-            scan.report_lines()
-        })
-        .clone()
+/// `None` when no Player executable is installed. The Roblox version from the
+/// app bundle is part of the cache key, so an update triggers a fresh scan.
+pub fn roblox_security_target() -> Option<fleasion_core::modifications::security_scan::ScanTarget> {
+    use fleasion_core::modifications::security_scan::{default_cache_file, ScanTarget};
+
+    let path = roblox_player_executable()?;
+    let version = path
+        .ancestors()
+        .nth(3)
+        .and_then(installed_app_version)
+        .unwrap_or_else(|| "unknown".to_owned());
+    Some(ScanTarget {
+        path,
+        version,
+        cache_file: default_cache_file(),
+    })
 }
 
 /// How many `pgrep` lines the system report keeps.

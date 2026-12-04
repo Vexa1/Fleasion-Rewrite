@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use super::fflag_static::{self, ClientBinary};
 
 /// Substrings that make a registration name relevant to certificate handling.
@@ -47,7 +49,7 @@ const SAMPLES_PER_LITERAL: usize = 3;
 pub const MAX_REPORTED_FLAGS: usize = 400;
 
 /// One literal search result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiteralHit {
     /// Needle that was searched for.
     pub needle: String,
@@ -58,7 +60,7 @@ pub struct LiteralHit {
 }
 
 /// What one Player binary contains.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RobloxSecurityScan {
     /// Executable that was inspected.
     pub source: String,
