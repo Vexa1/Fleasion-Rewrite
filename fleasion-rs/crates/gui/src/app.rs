@@ -2304,9 +2304,7 @@ impl FleasionApp {
         } else {
             LogLevel::Warn
         };
-        for line in record.lines() {
-            self.push_log(level, line);
-        }
+        self.push_log(level, record.line());
     }
 
     /// Patcher for the pre-launch checks: the watcher's, or a fresh one

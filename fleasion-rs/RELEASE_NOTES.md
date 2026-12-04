@@ -1,4 +1,18 @@
-# Fleasion Rust v0.1.12
+# Fleasion Rust v0.1.13
+
+## What's new in 0.1.13
+
+- **The macOS launch log now records the trust state before Roblox starts.**
+  Right after the launch pass patches the bundle and before the Player is
+  opened, the env-proxy launcher re-reads every
+  `ClientSettings/ClientAppSettings.json` it wrote and every `ssl/cacert.pem` it
+  manages. One `Pre-launch trust record:` line carries each path, the
+  `DFFlagHttpUseEmbeddedCaCerts` value, whether the forced value survived, and
+  whether the proxy CA fingerprint is present in each bundle, so the line can be
+  copied straight out of the log. The launch button logs the same line for both
+  routing modes, at warning level whenever a file is missing the flag or the CA.
+  A `TlsVerificationFail` on `clientsettingscdn.roblox.com` can then be read
+  against exactly what the Player saw before its first settings fetch.
 
 ## What's new in 0.1.12
 

@@ -70,22 +70,20 @@ impl LaunchTrustRecord {
             && self.bundles.iter().all(|bundle| bundle.ca_present)
     }
 
-    /// One line per file, then a summary line
+    /// The whole record as one copyable line, so it can be pasted back
     #[must_use]
-    pub fn lines(&self) -> Vec<String> {
-        let mut lines = vec![format!(
-            "{PREFIX}: {} install(s), CA SHA-256 {}",
+    pub fn line(&self) -> String {
+        let mut parts = vec![format!(
+            "{} install(s), CA SHA-256 {}",
             self.installs,
             self.ca_fingerprint.as_deref().unwrap_or("unknown")
         )];
         if self.installs == 0 {
-            lines.push(format!(
-                "{PREFIX}: no Roblox install was discovered, so nothing was written"
-            ));
+            parts.push("no Roblox install was discovered".to_owned());
         }
-        lines.extend(self.settings.iter().map(|settings| {
+        parts.extend(self.settings.iter().map(|settings| {
             format!(
-                "{PREFIX}: settings {}: DFFlagHttpUseEmbeddedCaCerts={}, file {}, forced value {}",
+                "{}=DFFlagHttpUseEmbeddedCaCerts={} (file {}, forced {})",
                 settings.path.display(),
                 settings.value.as_deref().unwrap_or("absent"),
                 if settings.exists {
@@ -100,9 +98,9 @@ impl LaunchTrustRecord {
                 }
             )
         }));
-        lines.extend(self.bundles.iter().map(|bundle| {
+        parts.extend(self.bundles.iter().map(|bundle| {
             format!(
-                "{PREFIX}: bundle {}: Fleasion CA {}, {}, bundle fingerprint {}",
+                "{}: Fleasion CA {} ({}), fingerprint {}",
                 bundle.path.display(),
                 if bundle.ca_present {
                     "present"
@@ -113,15 +111,15 @@ impl LaunchTrustRecord {
                 bundle.fingerprint.as_deref().unwrap_or("none")
             )
         }));
-        lines.push(format!(
-            "{PREFIX}: {}",
+        parts.push(
             if self.complete() {
-                "trust is in place before the first settings fetch"
+                "trust in place before the first settings fetch"
             } else {
-                "trust is NOT in place for every file Roblox reads"
+                "trust NOT in place"
             }
-        ));
-        lines
+            .to_owned(),
+        );
+        format!("{PREFIX}: {}", parts.join("; "))
     }
 }
 
@@ -161,20 +159,14 @@ pub fn record(patcher: &RobloxPatcher) -> LaunchTrustRecord {
     }
 }
 
-/// Log the record, with the summary as a warning when trust is incomplete
+/// Log the one-line record, as a warning when trust is incomplete
 pub fn log(patcher: &RobloxPatcher) {
     let record = record(patcher);
-    let lines = record.lines();
-    let Some((summary, details)) = lines.split_last() else {
-        return;
-    };
-    for line in details {
-        flog!(info, Cert, "{line}");
-    }
+    let line = record.line();
     if record.complete() {
-        flog!(info, Cert, "{summary}");
+        flog!(info, Cert, "{line}");
     } else {
-        flog!(warn, Cert, "{summary}");
+        flog!(warn, Cert, "{line}");
     }
 }
 
@@ -225,13 +217,14 @@ mod tests {
         );
         assert!(record.complete());
 
-        let lines = record.lines().join("\n");
+        let line = record.line();
+        assert!(!line.contains('\n'), "record must be one line: {line}");
         assert!(
-            lines.contains("DFFlagHttpUseEmbeddedCaCerts=False"),
-            "{lines}"
+            line.contains("DFFlagHttpUseEmbeddedCaCerts=False"),
+            "{line}"
         );
-        assert!(lines.contains("Fleasion CA present"), "{lines}");
-        assert!(lines.contains("trust is in place"), "{lines}");
+        assert!(line.contains("Fleasion CA present"), "{line}");
+        assert!(line.contains("trust in place"), "{line}");
     }
 
     #[test]
@@ -253,12 +246,13 @@ mod tests {
         assert_eq!(record.settings[0].value, None);
         assert!(!record.bundles[0].ca_present);
 
-        let lines = record.lines().join("\n");
+        let line = record.line();
+        assert!(!line.contains('\n'), "record must be one line: {line}");
         assert!(
-            lines.contains("DFFlagHttpUseEmbeddedCaCerts=absent"),
-            "{lines}"
+            line.contains("DFFlagHttpUseEmbeddedCaCerts=absent"),
+            "{line}"
         );
-        assert!(lines.contains("Fleasion CA MISSING"), "{lines}");
-        assert!(lines.contains("trust is NOT in place"), "{lines}");
+        assert!(line.contains("Fleasion CA MISSING"), "{line}");
+        assert!(line.contains("trust NOT in place"), "{line}");
     }
 }
