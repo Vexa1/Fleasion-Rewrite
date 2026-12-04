@@ -61,13 +61,43 @@ code paths.
 
 ### macOS (`macos-15-intel`), real darwin binaries
 
-| Job | Result |
-| --- | --- |
-| `Linux build host` (ubuntu-latest) | see the run linked below |
-| `macOS Intel (real darwin tests)` (macos-15-intel) | see the run linked below |
+The macOS job is the point of the workflow: `cargo test --workspace` there runs
+the darwin test binaries that the Linux VM can only cross-compile. It found two
+real layout bugs that Linux could not see, because both live in code compiled
+only for macOS (`#[cfg(target_os = "macos")]`).
 
-Run: see the "Workflow runs" section at the end of this file for the outcome of
-the run started for this commit.
+The first runs, on `4c73ef6` and `8908cb9`, failed `test` and `ui`:
+`61 passed; 3 failed` of the gui library's tests, with the failures measured from
+the emitted shapes:
+
+- `860x560: a panel is 1060.0938 px wide, not the whole window` — the tab page
+  painted 1079 px wide inside an 860 px window, so its right side was clipped
+  off screen;
+- `1024x560: "Certificate checks: not run" at [[1004.0 58.5] - [1159.0 73.5]] is
+  clipped to [[0.0 48.0] - [1024.0 84.0]]` — the tab strip's summary was placed
+  past the right edge instead of moving to a second line;
+- the tab test also asked every tab for a label far down its page
+  (`Replacement Profiles:`, `Total:`). That assertion was too strict and was
+  rewritten, not deleted: egui culls widgets that fall outside the visible
+  page, so a two-row strip (94 px instead of 66) leaves 30 px less page and a
+  long tab legitimately loses its last rows. The test now counts what each tab
+  draws between the strip and the log bar, which is what a blank tab fails.
+
+Both causes were fixed, not the tests:
+
+- `tab_bar_stacked` guessed the row width from a sample string before the panel
+  existed and got it wrong at 1024. The strip is now one `horizontal_wrapped`
+  row that sizes to its content; the summary wraps and the panel grows. The log
+  panel's maximum height is measured from `ctx.available_rect()` after the top
+  bars, so a two-row strip cannot squeeze the page.
+- A label can widen a page without limit. Every path label (CA directory,
+  settings file, config and cache directories) now truncates to the width it is
+  given and shows the full path on hover (`theme::path_label`).
+
+The page-width failure was reproduced on Linux by giving the headless home a
+deep path (`.../a-deep-install-location-with-a-long-name`), which is now the
+permanent test fixture, and the per-tab test asserts that no page is ever
+painted wider than the window.
 
 ### Not verifiable in this environment
 

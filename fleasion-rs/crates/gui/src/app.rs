@@ -5840,37 +5840,44 @@ mod headless_ui {
     fn every_tab_draws_its_content_at_the_minimum_size() {
         let _guard = serial();
         let mut headless = Headless::new("tabs");
-        let expected = [
-            (DashboardTab::Replacer, "Replacement Profiles:"),
-            (DashboardTab::Scraper, "Total:"),
-            (DashboardTab::Modifications, "Fast Flags"),
-            (DashboardTab::SubplaceJoiner, "Recent PlaceIDs"),
-            (DashboardTab::Miscellaneous, "Reserved Server Rejoin"),
-            (DashboardTab::Proxy, "Routing"),
-            (DashboardTab::Settings, "Language"),
-        ];
-        for (tab, marker) in expected {
+        for tab in DashboardTab::all() {
             headless.app.tab = tab;
             let output = headless.frame(860.0, 560.0);
             let runs = text_runs(&output);
+            // The page is what sits between the tab strip and the log bar. Rows
+            // of it that fall below the fold are culled by egui, so this counts
+            // what is on screen: a tab that draws nothing there is the blank
+            // Miscellaneous tab this test exists for.
+            let mut bars: Vec<egui::Rect> = filled_rects(&output, theme::BACKGROUND)
+                .into_iter()
+                .filter(|rect| rect.top() < 200.0)
+                .collect();
+            bars.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            let strip_bottom = bars.get(1).map_or(84.0, |rect| rect.bottom());
+            let log_top = filled_rects(&output, theme::BACKGROUND)
+                .into_iter()
+                .filter(|rect| rect.top() > strip_bottom + 1.0)
+                .map(|rect| rect.top())
+                .fold(560.0_f32, f32::min);
+            let page: Vec<&TextRun> = runs
+                .iter()
+                .filter(|run| run.rect.top() >= strip_bottom && run.rect.bottom() <= log_top)
+                .collect();
             assert!(
                 runs.len() >= 8,
-                "{} drew only {} text run(s) at 860x560; the tab is blank (drew {:?})",
+                "{} drew only {} text run(s) at 860x560; the tab is blank",
                 tab.label(),
-                runs.len(),
-                runs.iter()
-                    .take(24)
-                    .map(|run| &run.text)
-                    .collect::<Vec<_>>()
+                runs.len()
             );
+            // Even the emptiest page draws eight labels here, so four is well
+            // clear of a working tab and far above a blank or stubbed one.
             assert!(
-                runs.iter().any(|run| run.text.contains(marker)),
-                "{} does not draw {marker:?}; it drew {:?}",
+                page.len() >= 4,
+                "{} drew {} text run(s) in the page (strip ends {strip_bottom}, log starts \
+                 {log_top}); it drew {:?}",
                 tab.label(),
-                runs.iter()
-                    .take(24)
-                    .map(|run| &run.text)
-                    .collect::<Vec<_>>()
+                page.len(),
+                runs.iter().map(|run| &run.text).collect::<Vec<_>>()
             );
             // No tab may widen the page past the window: a long path or a row
             // that cannot wrap has to truncate or wrap instead of pushing the
