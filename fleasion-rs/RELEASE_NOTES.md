@@ -1,6 +1,41 @@
-# Fleasion Rust v0.1.3
+# Fleasion Rust v0.1.4
 
-## What's new
+## What's new in 0.1.4
+
+This release is the certificate side of the `HttpError: TlsVerificationFail`
+launch failure: Fleasion now checks its own certificate the way Roblox does, and
+can repair a broken install without reinstalling.
+
+- **Live connection forensics.** Every intercepted connection logs how long it
+  lived after the handshake, the bytes in each direction, who closed first and
+  the first request head, so a client that rejects the certificate is visible as
+  "closed 1 ms after the handshake, 0 bytes in".
+- **Certificate audit against `certs.py`.** CA and leaf fields, extensions,
+  criticality, key identifiers and lifetimes are printed in the report; leaves
+  now span exactly 397 days from a one-day backdate because Apple's TLS policy
+  rejects anything over 398. Stale leaves signed by a replaced CA are deleted.
+- **Self-test before a launch.** rustls, `/usr/bin/openssl` and `/usr/bin/curl`
+  verify all eight intercepted hosts through the real proxy certificate, shown as
+  a PASS/FAIL/SKIP grid. Only the two ClientSettings hosts block a launch, and a
+  "Launch anyway" button stays available.
+- **Every macOS patch location is written and logged**, including the
+  `Contents/MacOS/ClientSettings/ClientAppSettings.json` that AppleBlox rewrites,
+  with a launch guard that puts the flags back during the first 30 seconds of a
+  launch.
+- **TLS behaviour now matches the Python proxy**: TLS 1.2 only on the
+  client-facing side (Auto and TLS 1.3 only are selectable), ALPN `http/1.1`,
+  no session tickets. A host that closes twice right after the handshake is
+  retried with the other TLS version, and the version that works is logged.
+- **Keychain trust is audited**: `security dump-trust-settings` (user domain),
+  `security verify-cert` for the CA and a leaf, and duplicate or stale Fleasion
+  CAs are removed before the current one is trusted. The admin and system
+  domains stay untouched, exactly like the Python proxy.
+- **Reset certificates.** One button removes every Fleasion CA from the login
+  keychain and every `cacert.pem`, deletes the cached leaves, mints a fresh CA
+  and re-installs it, then re-runs the self-tests. It also runs automatically
+  (once) when the start-up self-test fails.
+
+## What's new in 0.1.3
 
 - **Diagnostic logs you can paste into a bug report.** Every line now carries a
   UTC timestamp with milliseconds, a level (`DEBUG`/`INFO`/`WARN`/`ERROR`) and a
