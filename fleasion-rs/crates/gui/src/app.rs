@@ -32,6 +32,8 @@ use crate::gate::ProxyGate;
 use crate::hotkeys::{self, HotkeyBinding, HotkeyController, HotkeyTarget};
 use crate::integration::{self, UpdateNotice};
 use crate::logs;
+use crate::misc::{MiscState, SubplaceState, TabAction};
+use crate::modifications::{ModificationsAction, ModificationsState};
 use crate::proxy_worker::{ProxyEvent, ProxyWorker};
 use crate::replacer::ReplacerState;
 use crate::scraper::ScraperState;
@@ -109,6 +111,60 @@ impl ProxyStatus {
 
 /// Human-readable label for a saved routing mode.
 #[must_use]
+/// One boolean setting exposed by Python's Convenience, Scraper or Scraped Games groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleSetting {
+    OpenDashboard,
+    AutoClearCache,
+    ClearCacheOnLaunch,
+    LockRobloxFiles,
+    CloseEnvRoblox,
+    CloseScrapedGames,
+    CloseToTray,
+    AlwaysOnTop,
+    ShowNames,
+    ShowCreatorId,
+    ShowReplacerNotifications,
+    CloseViewerOnReplace,
+}
+
+impl ToggleSetting {
+    fn read(self, settings: &Settings) -> bool {
+        match self {
+            Self::OpenDashboard => settings.open_dashboard_on_launch(),
+            Self::AutoClearCache => settings.auto_delete_cache_on_exit(),
+            Self::ClearCacheOnLaunch => settings.clear_cache_on_launch(),
+            Self::LockRobloxFiles => settings.lock_roblox_files_read_only(),
+            Self::CloseEnvRoblox => settings.close_env_proxy_roblox_on_exit(),
+            Self::CloseScrapedGames => settings.close_scraped_games_on_open(),
+            Self::CloseToTray => settings.close_to_tray(),
+            Self::AlwaysOnTop => settings.always_on_top(),
+            Self::ShowNames => settings.show_names(),
+            Self::ShowCreatorId => settings.show_creator_id(),
+            Self::ShowReplacerNotifications => settings.show_replacer_notifications(),
+            Self::CloseViewerOnReplace => settings.close_viewer_on_replace(),
+        }
+    }
+
+    fn write(self, settings: &mut Settings, value: bool) -> Result<(), String> {
+        let result = match self {
+            Self::OpenDashboard => settings.set_open_dashboard_on_launch(value),
+            Self::AutoClearCache => settings.set_auto_delete_cache_on_exit(value),
+            Self::ClearCacheOnLaunch => settings.set_clear_cache_on_launch(value),
+            Self::LockRobloxFiles => settings.set_lock_roblox_files_read_only(value),
+            Self::CloseEnvRoblox => settings.set_close_env_proxy_roblox_on_exit(value),
+            Self::CloseScrapedGames => settings.set_close_scraped_games_on_open(value),
+            Self::CloseToTray => settings.set_close_to_tray(value),
+            Self::AlwaysOnTop => settings.set_always_on_top(value),
+            Self::ShowNames => settings.set_show_names(value),
+            Self::ShowCreatorId => settings.set_show_creator_id(value),
+            Self::ShowReplacerNotifications => settings.set_show_replacer_notifications(value),
+            Self::CloseViewerOnReplace => settings.set_close_viewer_on_replace(value),
+        };
+        result.map_err(|error| error.to_string())
+    }
+}
+
 fn proxy_mode_label(mode: &str) -> &'static str {
     match mode {
         "system_proxy" => "System Proxy",
@@ -206,6 +262,38 @@ impl LogEntry {
 
 /// Height of one virtualized log row.
 const LOG_ROW_HEIGHT: f32 = 16.0;
+
+/// Height of the top bar.
+const TOP_BAR_HEIGHT: f32 = 48.0;
+/// Height of the tab strip.
+#[allow(dead_code)]
+const TAB_BAR_HEIGHT: f32 = 36.0;
+/// Side margin of the tab strip, in points.
+const TAB_BAR_SIDE_MARGIN: f32 = 20.0;
+/// Height of one tab button.
+const TAB_BUTTON_HEIGHT: f32 = 24.0;
+/// Horizontal padding inside a tab button.
+const TAB_BUTTON_PADDING_X: f32 = 10.0;
+/// Height of the expanded log panel before anyone drags the divider.
+const LOG_DEFAULT_HEIGHT: f32 = 220.0;
+/// Smallest height the expanded log panel may be dragged to.
+const LOG_MIN_HEIGHT: f32 = 120.0;
+/// Height of the collapsed log panel: its one header row.
+const LOG_COLLAPSED_HEIGHT: f32 = 32.0;
+/// Vertical space the tab page keeps whatever the log panel is set to.
+const CONTENT_MIN_HEIGHT: f32 = 140.0;
+
+/// Tooltip for a control the Python UI has and this build does not.
+const NOT_AVAILABLE: &str = "Not available in this build";
+
+/// Tallest the log panel may become in a window `window_height` tall.
+///
+/// The log never takes the room the tab page needs, even when the divider was
+/// dragged up in a taller window and the window was then made shorter; the
+/// page therefore keeps [`CONTENT_MIN_HEIGHT`] at 860x560 and above.
+fn log_max_height(window_height: f32) -> f32 {
+    (window_height - TOP_BAR_HEIGHT - TAB_BAR_HEIGHT - CONTENT_MIN_HEIGHT).max(LOG_MIN_HEIGHT)
+}
 
 /// Which severities the log view shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,6 +697,10 @@ pub struct FleasionApp {
     replacer_error: Option<String>,
     scraper: Option<ScraperState>,
     scraper_error: Option<String>,
+    modifications: Option<ModificationsState>,
+    modifications_error: Option<String>,
+    misc: MiscState,
+    subplace: SubplaceState,
     settings: Settings,
     last_tab: DashboardTab,
     logs: VecDeque<LogEntry>,
@@ -653,6 +745,14 @@ pub struct FleasionApp {
     experiments_plan: Option<((bool, usize), experiments::Plan)>,
     /// One line about the cached plan, shown on the card.
     experiments_note: Option<String>,
+    /// Proxy tab: Python's filter, intercept-match and highlight fields.
+    traffic_filter: String,
+    traffic_intercept: String,
+    traffic_highlight: String,
+    /// Proxy tab: Python's `Enable` (intercept beyond our hosts) checkbox.
+    traffic_enable: bool,
+    /// Proxy tab: Python's `Preserve` (keep rows across restarts) checkbox.
+    traffic_preserve: bool,
     /// Whether the certificate-check detail window is open.
     ca_checks_open: bool,
     /// Whether the log panel is collapsed to its header bar.
@@ -801,6 +901,16 @@ impl FleasionApp {
                 (None, Some(error))
             }
         };
+        let (modifications, modifications_error) = match ModificationsState::open() {
+            Ok(state) => (Some(state), None),
+            Err(error) => {
+                logs.push_back(LogEntry::new(
+                    LogLevel::Error,
+                    format!("Could not open the modifications store: {error}"),
+                ));
+                (None, Some(error))
+            }
+        };
 
         // The panel starts empty: start-up lines are replayed into the logger
         // so the file and the panel receive them in order, with timestamps,
@@ -860,6 +970,10 @@ impl FleasionApp {
             replacer_error,
             scraper,
             scraper_error,
+            modifications,
+            modifications_error,
+            misc: MiscState::new(&settings),
+            subplace: SubplaceState::default(),
             settings,
             last_tab: DashboardTab::Proxy,
             logs,
@@ -885,6 +999,11 @@ impl FleasionApp {
             experiments: Experiments::new(),
             experiments_plan: None,
             experiments_note: None,
+            traffic_filter: String::new(),
+            traffic_intercept: String::new(),
+            traffic_highlight: String::new(),
+            traffic_enable: false,
+            traffic_preserve: false,
             ca_checks_open: false,
             log_collapsed: load_log_collapsed(),
             window_rect: None,
@@ -2998,35 +3117,92 @@ impl FleasionApp {
         }
     }
 
-    /// Tab strip with an equally padded button per tab and the compact
-    /// certificate-check summary on the right.
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+    /// Tab strip with one flat button per tab and the compact certificate-check
+    /// summary on the right.
+    ///
+    /// The summary drops to its own line when the strip plus the summary would not
+    /// fit the window, so nothing is cut off at the 860pt minimum width; the panel
+    /// sizes itself to whichever of the two layouts it drew.
+    fn tab_bar(&mut self, ui: &mut egui::Ui, stacked: bool) {
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.spacing_mut().button_padding = egui::vec2(12.0, 5.0);
-            for tab in DashboardTab::all() {
-                let selected = self.tab == tab;
-                let text = RichText::new(tab.label()).color(if selected {
-                    theme::TEXT
-                } else {
-                    theme::MUTED
+            self.tab_buttons(ui);
+            if !stacked {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.certificate_checks(ui);
                 });
-                let button = egui::Button::new(text)
-                    .fill(if selected {
-                        theme::ACCENT_DIM
-                    } else {
-                        theme::RAISED
-                    })
-                    .min_size(egui::vec2(0.0, 26.0))
-                    .corner_radius(5);
-                if ui.add(button).clicked() {
-                    self.tab = tab;
-                }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.certificate_checks(ui);
-            });
         });
+        if stacked {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.certificate_checks(ui);
+                });
+            });
+        }
+    }
+
+    /// Whether the certificate summary has to move to a second line at this width.
+    ///
+    /// Measured on the context because the tab bar's height depends on the answer,
+    /// and the height has to be known before the panel is built.
+    fn tab_bar_stacked(&self, ctx: &egui::Context) -> bool {
+        let measure = |text: &str| {
+            ctx.fonts(|fonts| {
+                fonts
+                    .layout_no_wrap(
+                        text.to_owned(),
+                        egui::FontId::proportional(theme::BODY_SIZE),
+                        theme::TEXT,
+                    )
+                    .size()
+                    .x
+            })
+        };
+        if !cfg!(target_os = "macos") {
+            return false;
+        }
+        let summary_width = measure("Certificate checks: 000/000 hosts OK") + 26.0;
+        let tabs = DashboardTab::all();
+        let tabs_width: f32 = tabs
+            .iter()
+            .map(|tab| measure(tab.label()) + 2.0 * TAB_BUTTON_PADDING_X)
+            .sum::<f32>()
+            + 6.0 * tabs.len().saturating_sub(1) as f32;
+        tabs_width + 16.0 + summary_width > ctx.screen_rect().width() - TAB_BAR_SIDE_MARGIN
+    }
+
+    /// The tab buttons themselves: Fusion's flat plates, with the accent marking
+    /// the open tab along its bottom edge.
+    fn tab_buttons(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().button_padding = egui::vec2(TAB_BUTTON_PADDING_X, 4.0);
+        for tab in DashboardTab::all() {
+            let selected = self.tab == tab;
+            let text =
+                RichText::new(tab.label()).color(if selected { theme::TEXT } else { theme::MUTED });
+            let stroke = if selected {
+                egui::Stroke::new(2.0_f32, theme::ACCENT)
+            } else {
+                egui::Stroke::NONE
+            };
+            let button = egui::Button::new(text)
+                .fill(if selected {
+                    theme::BUTTON_FILL
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .stroke(stroke)
+                .corner_radius(egui::CornerRadius {
+                    nw: theme::BUTTON_RADIUS,
+                    ne: theme::BUTTON_RADIUS,
+                    sw: 0,
+                    se: 0,
+                })
+                .min_size(egui::vec2(0.0, TAB_BUTTON_HEIGHT));
+            if ui.add(button).clicked() {
+                self.tab = tab;
+            }
+        }
     }
 
     /// Compact certificate-check line: `8/8 hosts OK` or `2 failed`.
@@ -3407,23 +3583,234 @@ impl FleasionApp {
         });
     }
 
+    /// The Proxy tab, in Python's order: routing, status, traffic, then the
+    /// Rust-only groups, with the diagnostics last under "Troubleshooting".
     fn proxy_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading(DashboardTab::Proxy.label());
+        ui.label(RichText::new("Everything Roblox sends through the Fleasion Env Proxy.").weak());
         theme::section(ui, "Routing", |ui| {
             self.routing_mode_ui(ui);
         });
-        theme::section(ui, "Intercept TLS version", |ui| {
-            self.intercept_tls_version_ui(ui);
-        });
-        theme::section(ui, "Certificates", |ui| {
-            self.certificates_ui(ui);
-        });
+        self.proxy_status_ui(ui);
+        self.traffic_ui(ui);
         theme::section(ui, "Roblox", |ui| {
             self.roblox_card_ui(ui);
         });
         theme::section(ui, "Experiments", |ui| {
             self.experiments_ui(ui);
         });
+        self.proxy_advanced_ui(ui);
+        self.troubleshooting_ui(ui);
+    }
+
+    /// Python's status strip as a card: listener, routing, Roblox and hosts.
+    fn proxy_status_ui(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Proxy status", |ui| {
+            egui::Grid::new("proxy_status_grid")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Status");
+                    ui.label(self.status.label());
+                    ui.end_row();
+
+                    ui.label("Listener");
+                    ui.label(match self.status {
+                        ProxyStatus::Running { addr } => addr.to_string(),
+                        _ => format!("127.0.0.1:{}", fleasion_proxy::ENV_PROXY_PORT),
+                    });
+                    ui.end_row();
+
+                    ui.label("Routing mode");
+                    ui.label(proxy_mode_label(self.settings.proxy_mode()));
+                    ui.end_row();
+
+                    ui.label("Roblox is using the proxy:");
+                    ui.label(if self.roblox_is_using_proxy() {
+                        "yes"
+                    } else {
+                        "no"
+                    });
+                    ui.end_row();
+
+                    ui.label("Asset traffic reached proxy:");
+                    ui.label(if self.asset_traffic_seen { "yes" } else { "no" });
+                    ui.end_row();
+
+                    ui.label("CA directory");
+                    ui.label(proxy_ca_dir().display().to_string());
+                    ui.end_row();
+
+                    ui.label("Proxy features");
+                    ui.label(if self.proxy_features_enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    });
+                    ui.end_row();
+                });
+            if self.roblox_status.running && !self.roblox_is_using_proxy() {
+                ui.add_space(6.0);
+                ui.colored_label(
+                    theme::WARNING,
+                    "Quit Roblox and use Launch Roblox in Fleasion.",
+                );
+            }
+            ui.add_space(theme::SPACE);
+            ui.label(RichText::new("Intercepted hosts").strong());
+            ui.horizontal_wrapped(|ui| {
+                for host in fleasion_proxy::INTERCEPTED_HOSTS {
+                    ui.monospace(host);
+                }
+            });
+        });
+    }
+
+    /// Python's traffic view: filter row, action row, table and previews.
+    ///
+    /// The proxy crate has the request log, but the listener does not feed it
+    /// yet, so every control that needs live rows is drawn disabled with the
+    /// reason rather than left out.
+    fn traffic_ui(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Traffic", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.traffic_filter)
+                        .hint_text("Filter (APIs, method, status, etc.)")
+                        .desired_width(210.0),
+                )
+                .on_hover_text("Filters the rows below by host, path, method or status");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.traffic_intercept)
+                        .hint_text("Auto-intercept by API URL")
+                        .desired_width(210.0),
+                )
+                .on_hover_text("Holds a matching request or response until Forward or Drop");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.traffic_highlight)
+                        .hint_text("Highlight stuff")
+                        .desired_width(180.0),
+                )
+                .on_hover_text("Tints rows whose host or path contains this text");
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(&mut self.traffic_enable, "Enable"),
+                )
+                .on_disabled_hover_text(NOT_AVAILABLE);
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(&mut self.traffic_preserve, "Preserve"),
+                )
+                .on_disabled_hover_text(NOT_AVAILABLE);
+                ui.add_space(theme::SPACE);
+                ui.add_enabled(false, egui::Button::new("Clear"))
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                ui.add_enabled(false, egui::Button::new("Auto replace"))
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                ui.add_enabled(false, egui::Button::new("Forward \u{25BE}"))
+                    .on_disabled_hover_text(
+                        "Forward selected / Forward all: not available in this build",
+                    );
+                ui.add_enabled(false, egui::Button::new("Drop \u{25BE}"))
+                    .on_disabled_hover_text(
+                        "Drop selected / Drop all: not available in this build",
+                    );
+            });
+            ui.add_space(theme::SPACE);
+            egui::ScrollArea::horizontal()
+                .id_salt("traffic_columns")
+                .show(ui, |ui| {
+                    theme::table_header(
+                        ui,
+                        "traffic_grid",
+                        &[
+                            "#", "Time", "Method", "Host", "Path", "Status", "Size", "ms",
+                        ],
+                        &[56.0, 96.0, 78.0, 200.0, 280.0, 72.0, 84.0, 72.0],
+                    );
+                });
+            theme::empty_state(
+                ui,
+                "No traffic captured yet: the listener does not feed the request log in this build.",
+            );
+            ui.add_space(theme::SPACE);
+            ui.columns(2, |columns| {
+                Self::traffic_preview(
+                    &mut columns[0],
+                    "Request",
+                    "Select a row to read the request that was sent.",
+                );
+                Self::traffic_preview(
+                    &mut columns[1],
+                    "Response",
+                    "Select a row to read the response that came back.",
+                );
+            });
+            ui.add_space(theme::SPACE);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(
+                        "This tab may expose your Roblox session traffic. Only use it on your own account.",
+                    )
+                    .color(theme::WARNING),
+                );
+                if ui
+                    .button("Clear Cache\u{2026}")
+                    .on_hover_text(
+                        "Close Roblox and delete its storage and Fleasion's converted-object cache",
+                    )
+                    .clicked()
+                {
+                    self.confirm_clear_cache = true;
+                }
+            });
+        });
+    }
+
+    /// One read-only preview pane in the traffic card.
+    fn traffic_preview(ui: &mut egui::Ui, title: &str, hint: &str) {
+        ui.label(RichText::new(title).strong());
+        egui::Frame::new()
+            .fill(theme::TABLE_HEADER)
+            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+            .corner_radius(theme::RADIUS)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_height(96.0);
+                ui.add(egui::Label::new(RichText::new(hint).monospace().weak()).wrap());
+            });
+    }
+
+    /// Rust-only controls that change Roblox's trust store or our certificates.
+    fn troubleshooting_ui(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Troubleshooting", |ui| {
+            ui.label(RichText::new("Intercept TLS version").strong());
+            self.intercept_tls_version_ui(ui);
+            ui.separator();
+            self.certificates_ui(ui);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Open certificate checks")
+                    .on_hover_text("The same per-host table the top-bar badge opens")
+                    .clicked()
+                {
+                    self.ca_checks_open = true;
+                }
+                ui.label(
+                    RichText::new(
+                        "These actions change Roblox's trust store and Fleasion's certificates; normal proxying does not need them.",
+                    )
+                    .weak(),
+                );
+            });
+        });
+    }
+
+    /// Start/Stop, the launch link and the last failure detail.
+    fn proxy_advanced_ui(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Advanced")
             .default_open(false)
             .show(ui, |ui| {
@@ -3458,59 +3845,6 @@ impl FleasionApp {
                                 );
                                 ui.label(RichText::new(&failure.detail).monospace());
                             });
-                    }
-                    ui.add_space(theme::SPACE);
-                    egui::Grid::new("proxy_status_grid")
-                        .num_columns(2)
-                        .spacing([16.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Status");
-                            ui.label(self.status.label());
-                            ui.end_row();
-
-                            ui.label("Listener");
-                            ui.label(match self.status {
-                                ProxyStatus::Running { addr } => addr.to_string(),
-                                _ => format!("127.0.0.1:{}", fleasion_proxy::ENV_PROXY_PORT),
-                            });
-                            ui.end_row();
-
-                            ui.label("Routing mode");
-                            ui.label(proxy_mode_label(self.settings.proxy_mode()));
-                            ui.end_row();
-
-                            let roblox_using = self.roblox_is_using_proxy();
-                            ui.label("Roblox is using the proxy:");
-                            ui.label(if roblox_using { "yes" } else { "no" });
-                            ui.end_row();
-
-                            ui.label("Asset traffic reached proxy:");
-                            ui.label(if self.asset_traffic_seen { "yes" } else { "no" });
-                            ui.end_row();
-
-                            ui.label("CA directory");
-                            ui.label(proxy_ca_dir().display().to_string());
-                            ui.end_row();
-
-                            ui.label("Proxy features");
-                            ui.label(if self.proxy_features_enabled {
-                                "enabled"
-                            } else {
-                                "disabled"
-                            });
-                            ui.end_row();
-                        });
-                    if self.roblox_status.running && !self.roblox_is_using_proxy() {
-                        ui.add_space(6.0);
-                        ui.colored_label(
-                            theme::WARNING,
-                            "Quit Roblox and use Launch Roblox in Fleasion.",
-                        );
-                    }
-                    ui.add_space(theme::SPACE);
-                    ui.label(RichText::new("Intercepted hosts").strong());
-                    for host in fleasion_proxy::INTERCEPTED_HOSTS {
-                        ui.monospace(host);
                     }
                 });
             });
@@ -3754,11 +4088,16 @@ impl FleasionApp {
                 let enabled = self.proxy_features_enabled;
                 let gate = &mut self.replacer_gate;
                 let replacer = self.replacer.as_mut();
+                let mut clear_cache = false;
                 gate.show(ui, enabled, |ui| {
                     if let Some(replacer) = replacer {
-                        replacer.ui(ui);
+                        clear_cache =
+                            replacer.ui(ui) == crate::replacer::ReplacerAction::ClearCache;
                     }
                 });
+                if clear_cache {
+                    self.confirm_clear_cache = true;
+                }
             }
             DashboardTab::Scraper => {
                 if let Some(error) = &self.scraper_error {
@@ -3769,66 +4108,41 @@ impl FleasionApp {
                     );
                     return;
                 }
+                let mut clear_cache = false;
                 if let Some(scraper) = self.scraper.as_mut() {
-                    scraper.ui(ui);
+                    clear_cache = scraper.ui(ui) == crate::scraper::ScraperAction::ClearCache;
+                }
+                if clear_cache {
+                    self.confirm_clear_cache = true;
                 }
             }
             DashboardTab::Modifications => {
-                ui.heading(tab.label());
-                ui.label(
-                    RichText::new(format!(
-                        "FastFlags and file modifications are configured in {}.",
-                        settings_file().display()
-                    ))
-                    .weak(),
-                );
-                theme::section(ui, "FastFlags", |ui| {
-                    theme::empty_state(
-                        ui,
-                        "No FastFlags configured yet. Entries added to the custom flag list in \
-                         settings.json appear here.",
+                if let Some(error) = &self.modifications_error {
+                    ui.heading(tab.label());
+                    ui.colored_label(
+                        theme::ERROR,
+                        format!("Could not open the modifications store: {error}"),
                     );
-                });
-                theme::section(ui, "File modifications", |ui| {
-                    theme::empty_state(
-                        ui,
-                        "No file modifications configured yet. The modification editor arrives \
-                         with the Modifications tab port.",
-                    );
-                });
+                    return;
+                }
+                let mut action = ModificationsAction::None;
+                if let Some(view) = self.modifications.as_mut() {
+                    action = view.ui(ui, &mut self.settings);
+                }
+                if action == ModificationsAction::ClearCache {
+                    self.confirm_clear_cache = true;
+                }
             }
             DashboardTab::Miscellaneous => {
-                ui.heading(tab.label());
                 let enabled = self.proxy_features_enabled;
-                self.misc_gate.show(ui, enabled, |ui| {
-                    theme::section(ui, "Rejoin", |ui| {
-                        ui.label(RichText::new("Reserved-server and last-server rejoin.").weak());
-                    });
-                    theme::section(ui, "Subplace blacklist", |ui| {
-                        ui.label(RichText::new("Block or stall subplace teleports.").weak());
-                    });
-                    theme::section(ui, "Username spoofer", |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Rewrite display names and creator fields on gamejoin traffic.",
-                            )
-                            .weak(),
-                        );
-                    });
-                });
+                self.misc.ui(ui, &mut self.misc_gate, enabled);
             }
             DashboardTab::SubplaceJoiner => {
-                ui.heading(tab.label());
                 let enabled = self.proxy_features_enabled;
-                self.subplace_gate.show(ui, enabled, |ui| {
-                    theme::section(ui, "Places", |ui| {
-                        theme::empty_state(
-                            ui,
-                            "No places loaded yet. Search places, list their subplaces and join one \
-                             once the Subplace Joiner port lands.",
-                        );
-                    });
-                });
+                let action = self.subplace.ui(ui, &mut self.subplace_gate, enabled);
+                if action == TabAction::ClearCache {
+                    self.confirm_clear_cache = true;
+                }
             }
             DashboardTab::Settings => self.settings_ui(ui),
             DashboardTab::Proxy => self.proxy_tab(ui),
@@ -3837,8 +4151,472 @@ impl FleasionApp {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading(DashboardTab::Settings.label());
+        egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.language_settings(ui);
+                self.appearance_settings(ui);
+                self.proxy_settings(ui);
+                self.convenience_settings(ui);
+                self.roblox_login_settings(ui);
+                self.scraper_settings(ui);
+                self.scraped_games_settings(ui);
+                self.export_naming_settings(ui);
+                self.troubleshooting_settings(ui);
+            });
+    }
 
-        theme::section(ui, "General", |ui| {
+    /// Python's `Language` section. This build ships one language only.
+    fn language_settings(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Language", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Language");
+                egui::ComboBox::from_id_salt("settings_language")
+                    .selected_text("English")
+                    .show_ui(ui, |ui| {
+                        ui.label("English");
+                    })
+                    .response
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+            });
+            ui.label(
+                RichText::new(
+                    "English is used automatically if the saved language is invalid or \
+                     unavailable. The Qt build's translations are not available in this build.",
+                )
+                .weak(),
+            );
+        });
+    }
+
+    /// Python's `Appearance` section.
+    fn appearance_settings(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Appearance", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Style");
+                let style = self.settings.appearance_style();
+                for option in ["Fusion", "Glass"] {
+                    ui.add_enabled(false, egui::RadioButton::new(style == option, option))
+                        .on_disabled_hover_text(NOT_AVAILABLE);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Theme");
+                egui::ComboBox::from_id_salt("settings_theme")
+                    .selected_text(self.settings.color_mode())
+                    .show_ui(ui, |ui| {
+                        ui.label("Dark");
+                    })
+                    .response
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Accent color");
+                ui.add_enabled(false, egui::Button::new(self.settings.accent_color()))
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+            });
+            ui.label(
+                RichText::new(
+                    "The Qt build's style, theme, accent and glass options are not available in \
+                     this build: the dashboard uses one dark theme.",
+                )
+                .weak(),
+            );
+        });
+    }
+
+    /// Python's `Proxy` section.
+    fn proxy_settings(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Proxy", |ui| {
+            let mut features = self.settings.proxy_features_enabled();
+            if ui
+                .checkbox(&mut features, "⚠ Enable Proxy Features")
+                .changed()
+            {
+                match self.settings.set_proxy_features_enabled(features) {
+                    Ok(()) => self.push_log_tagged(
+                        Component::App,
+                        LogLevel::Info,
+                        format!(
+                            "Proxy features {}; restart Fleasion for it to take effect.",
+                            if features { "enabled" } else { "disabled" }
+                        ),
+                    ),
+                    Err(error) => {
+                        self.report_integration_failure("Settings not saved", error.to_string())
+                    }
+                }
+            }
+            ui.colored_label(
+                theme::WARNING,
+                RichText::new("DO NOT TOUCH UNLESS YOU KNOW WHAT YOU ARE DOING").strong(),
+            );
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Upstream Transport");
+                let current = self.settings.upstream_transport_mode();
+                let choices = [
+                    ("Auto", "auto"),
+                    ("Direct IP", "direct_ip"),
+                    ("System Proxy", "system_proxy"),
+                    ("Manual HTTP CONNECT", "http_connect"),
+                    ("Manual SOCKS5", "socks5"),
+                ];
+                let label = choices
+                    .iter()
+                    .find(|(_label, value)| *value == current)
+                    .map_or(current, |(label, _value)| *label);
+                egui::ComboBox::from_id_salt("settings_upstream")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (label, value) in choices {
+                            if ui.selectable_label(value == current, label).clicked() {
+                                if let Err(error) = self.settings.set_upstream_transport_mode(value)
+                                {
+                                    self.report_integration_failure(
+                                        "Settings not saved",
+                                        error.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    });
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Proxy Mode");
+                let current = self.settings.proxy_mode();
+                let label = match current {
+                    "hosts" => "Hosts File",
+                    "env" => "Roblox Env Proxy",
+                    other => other,
+                };
+                egui::ComboBox::from_id_salt("settings_proxy_mode")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (label, value) in [("Hosts File", "hosts"), ("Roblox Env Proxy", "env")]
+                        {
+                            if ui.selectable_label(value == current, label).clicked() {
+                                if let Err(error) = self.settings.set_proxy_mode(value) {
+                                    self.report_integration_failure(
+                                        "Settings not saved",
+                                        error.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    });
+            });
+
+            let mut wire = self.settings.wire_preserving_passthrough();
+            if ui
+                .checkbox(
+                    &mut wire,
+                    "Enable Wire-Preserving Passthrough (Advanced compatibility mode)",
+                )
+                .changed()
+            {
+                match self.settings.set_wire_preserving_passthrough(wire) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        self.report_integration_failure("Settings not saved", error.to_string())
+                    }
+                }
+            }
+
+            egui::Grid::new("settings_proxy_grid")
+                .num_columns(3)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("HTTP CONNECT");
+                    let mut host = self.settings.upstream_http_connect_host();
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut host)
+                            .hint_text("Host")
+                            .desired_width(200.0),
+                    )
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                    let mut port = self.settings.upstream_http_connect_port();
+                    ui.add_enabled(
+                        false,
+                        egui::DragValue::new(&mut port)
+                            .range(0..=65535)
+                            .prefix("Port "),
+                    )
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                    ui.end_row();
+
+                    ui.label("SOCKS5");
+                    let mut host = self.settings.upstream_socks5_host();
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut host)
+                            .hint_text("Host")
+                            .desired_width(200.0),
+                    )
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                    let mut port = self.settings.upstream_socks5_port();
+                    ui.add_enabled(
+                        false,
+                        egui::DragValue::new(&mut port)
+                            .range(0..=65535)
+                            .prefix("Port "),
+                    )
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                    ui.end_row();
+
+                    ui.label("Proxy Auth");
+                    let mut user = self.settings.upstream_http_connect_username();
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut user)
+                            .hint_text("HTTP user")
+                            .desired_width(200.0),
+                    )
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                    let mut password = self.settings.upstream_http_connect_password();
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut password)
+                            .hint_text("HTTP password")
+                            .desired_width(200.0)
+                            .password(true),
+                    )
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                    ui.end_row();
+
+                    ui.label("");
+                    let mut socks_user = self.settings.upstream_socks5_username();
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut socks_user)
+                            .hint_text("SOCKS user")
+                            .desired_width(200.0),
+                    )
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                    let mut socks_password = self.settings.upstream_socks5_password();
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut socks_password)
+                            .hint_text("SOCKS password")
+                            .desired_width(200.0)
+                            .password(true),
+                    )
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                    ui.end_row();
+
+                    ui.label("VPN Connection Limits");
+                    let mut asset = self.settings.vpn_compat_max_assetdelivery_connections();
+                    ui.add_enabled(
+                        false,
+                        egui::DragValue::new(&mut asset)
+                            .range(1..=128)
+                            .prefix("Asset "),
+                    )
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                    let mut cdn = self.settings.vpn_compat_max_cdn_connections();
+                    ui.add_enabled(
+                        false,
+                        egui::DragValue::new(&mut cdn).range(1..=256).prefix("CDN "),
+                    )
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                    ui.end_row();
+                });
+            ui.label(
+                RichText::new(
+                    "HTTP CONNECT, SOCKS5, proxy auth and the VPN connection limits are read from \
+                     settings.json; this build has no editor for them.",
+                )
+                .weak(),
+            );
+        });
+    }
+
+    /// Python's `Convenience` section.
+    fn convenience_settings(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Convenience", |ui| {
+            self.toggle_setting(
+                ui,
+                "Open Dashboard on Start",
+                ToggleSetting::OpenDashboard,
+                None,
+            );
+            self.toggle_setting(
+                ui,
+                "Auto-Clear Cache on Exit",
+                ToggleSetting::AutoClearCache,
+                None,
+            );
+            self.toggle_setting(
+                ui,
+                "Clear Cache on Launch",
+                ToggleSetting::ClearCacheOnLaunch,
+                None,
+            );
+            self.toggle_setting(
+                ui,
+                "Lock Roblox Files to Read-Only",
+                ToggleSetting::LockRobloxFiles,
+                Some("Stops Roblox from overwriting an active Fleasion modification"),
+            );
+            self.toggle_setting(
+                ui,
+                "Close Env-Proxied Roblox Player on Exit",
+                ToggleSetting::CloseEnvRoblox,
+                Some(
+                    "Roblox Player and supported Linux clients depend on this to release the proxy",
+                ),
+            );
+            let mut run_on_boot = self.settings.run_on_boot();
+            if ui.checkbox(&mut run_on_boot, "Run on Boot").changed() {
+                self.set_run_on_boot(run_on_boot);
+            }
+            let mut desktop = self.settings.desktop_integration();
+            if ui
+                .checkbox(
+                    &mut desktop,
+                    "Create desktop/start menu integration on boot",
+                )
+                .changed()
+            {
+                self.set_desktop_integration(desktop);
+            }
+            self.toggle_setting(
+                ui,
+                "Close Roblox on Open",
+                ToggleSetting::CloseScrapedGames,
+                None,
+            );
+            self.toggle_setting(ui, "Close to Tray", ToggleSetting::CloseToTray, None);
+            self.toggle_setting(ui, "Always on Top", ToggleSetting::AlwaysOnTop, None);
+        });
+    }
+
+    /// Python's macOS `Roblox Login` section.
+    fn roblox_login_settings(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Roblox Login", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Roblox is signed in through");
+                let current = self.settings.macos_auth_source();
+                egui::ComboBox::from_id_salt("settings_auth_source")
+                    .selected_text(current.clone())
+                    .show_ui(ui, |ui| {
+                        ui.label(&current);
+                    })
+                    .response
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+                ui.add_enabled(false, egui::Button::new("Import Token"))
+                    .on_disabled_hover_text(NOT_AVAILABLE);
+            });
+            ui.label(
+                RichText::new(
+                    "This build reads Roblox's own session; the cookie-source picker and manual \
+                     token import are not available.",
+                )
+                .weak(),
+            );
+        });
+    }
+
+    /// Python's `Scraper` section.
+    fn scraper_settings(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Scraper", |ui| {
+            let mut scraper = true;
+            ui.add_enabled(
+                false,
+                egui::Checkbox::new(&mut scraper, "Enable Cache Scraper"),
+            )
+            .on_disabled_hover_text(
+                "Capture follows the proxy master switch in this build; stop the proxy to \
+                     stop scraping.",
+            );
+            self.toggle_setting(ui, "Show Names", ToggleSetting::ShowNames, None);
+            self.toggle_setting(ui, "Show User ID", ToggleSetting::ShowCreatorId, None);
+        });
+    }
+
+    /// Python's `Scraped Games` section.
+    fn scraped_games_settings(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Scraped Games", |ui| {
+            self.toggle_setting(
+                ui,
+                "Show Replacer Notifications",
+                ToggleSetting::ShowReplacerNotifications,
+                None,
+            );
+            self.toggle_setting(
+                ui,
+                "Close Viewer on Replace",
+                ToggleSetting::CloseViewerOnReplace,
+                None,
+            );
+        });
+    }
+
+    /// Python's `Export Naming` section.
+    fn export_naming_settings(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Export Naming", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (option, label) in [("name", "Name"), ("id", "ID"), ("hash", "Hash")] {
+                    let mut enabled = self.settings.is_export_naming_enabled(option);
+                    if ui.checkbox(&mut enabled, label).changed() {
+                        if let Err(error) = self.settings.toggle_export_naming(option) {
+                            self.report_integration_failure(
+                                "Settings not saved",
+                                error.to_string(),
+                            );
+                        }
+                    }
+                }
+            });
+            ui.label(
+                RichText::new("Exported files are named from the parts that are ticked.").weak(),
+            );
+        });
+    }
+
+    /// Rust-only settings group: logging, TLS interception, paths and updates.
+    fn troubleshooting_settings(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Troubleshooting", |ui| {
+            let mut verbose = self.settings.verbose_logging();
+            if ui
+                .checkbox(&mut verbose, "Verbose logging (DEBUG details)")
+                .on_hover_text(
+                    "Adds DEBUG lines from the proxy, TLS and macOS layers; copies and the log \
+                     file always keep every level",
+                )
+                .changed()
+            {
+                match self.settings.set_verbose_logging(verbose) {
+                    Ok(()) => {
+                        fleasion_core::logging::set_verbose(verbose);
+                        self.push_log_tagged(
+                            Component::App,
+                            LogLevel::Info,
+                            format!(
+                                "Verbose logging {}.",
+                                if verbose { "enabled" } else { "disabled" }
+                            ),
+                        );
+                    }
+                    Err(error) => {
+                        self.report_integration_failure("Settings not saved", error.to_string())
+                    }
+                }
+            }
+            ui.label(
+                RichText::new(
+                    "Every line carries a timestamp with milliseconds, a level and a component \
+                     tag; cookies, tickets and tokens are redacted.",
+                )
+                .weak(),
+            );
+            ui.add_space(theme::SPACE);
+            ui.label(RichText::new("Intercept TLS version").strong());
+            self.intercept_tls_version_ui(ui);
+            ui.add_space(theme::SPACE);
             egui::Grid::new("settings_paths_grid")
                 .num_columns(2)
                 .spacing([16.0, 6.0])
@@ -3849,21 +4627,12 @@ impl FleasionApp {
                     ui.label("Config directory");
                     ui.label(config_dir().display().to_string());
                     ui.end_row();
-                    ui.label("Version");
-                    ui.label(format!(
-                        "{} {}",
-                        fleasion_core::APP_NAME,
-                        fleasion_core::APP_VERSION
-                    ));
+                    ui.label("Cache directory");
+                    ui.label(
+                        RichText::new(cache_dir(&config_dir()).display().to_string()).monospace(),
+                    );
                     ui.end_row();
                 });
-            ui.label(
-                RichText::new(
-                    "Settings are stored as one JSON file; changes are written as soon as you make them.",
-                )
-                .weak(),
-            );
-            ui.add_space(theme::SPACE);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Open configs folder").clicked() {
                     if let Err(error) =
@@ -3872,8 +4641,17 @@ impl FleasionApp {
                         self.report_integration_failure("Could not open the configs folder", error);
                     }
                 }
+                if ui.button("Open log folder").clicked() {
+                    if let Err(error) = integration::open_folder(&fleasion_core::paths::logs_dir())
+                    {
+                        self.report_integration_failure("Could not open the log folder", error);
+                    }
+                }
                 if ui.button("Check for updates").clicked() {
                     self.start_update_check(ui.ctx());
+                }
+                if ui.button("Clear cache…").clicked() {
+                    self.confirm_clear_cache = true;
                 }
             });
             if let Some(error) = &self.tray_error {
@@ -3884,141 +4662,36 @@ impl FleasionApp {
             }
         });
 
-        theme::section(ui, "Logging", |ui| {
-            let mut verbose = self.settings.verbose_logging();
-            if ui
-            .checkbox(&mut verbose, "Verbose logging (DEBUG details)")
-            .on_hover_text(
-                "Adds DEBUG lines from the proxy, TLS and macOS layers; copies and the log file always keep every level",
-            )
-            .changed()
-        {
-            match self.settings.set_verbose_logging(verbose) {
-                Ok(()) => {
-                    fleasion_core::logging::set_verbose(verbose);
-                    self.push_log_tagged(
-                        Component::App,
-                        LogLevel::Info,
-                        format!(
-                            "Verbose logging {}.",
-                            if verbose { "enabled" } else { "disabled" }
-                        ),
-                    );
-                }
-                Err(error) => {
-                    self.report_integration_failure("Settings not saved", error.to_string())
-                }
-            }
-        }
-            ui.label(
-            RichText::new(
-                "Every line carries a timestamp with milliseconds, a level and a component tag; cookies, tickets and tokens are redacted.",
-            )
-            .weak(),
-        );
-            ui.add_space(theme::SPACE);
-            if ui.button("Open log folder").clicked() {
-                if let Err(error) = integration::open_folder(&fleasion_core::paths::logs_dir()) {
-                    self.report_integration_failure("Could not open the log folder", error);
-                }
-            }
-        });
-
-        theme::section(ui, "Appearance", |ui| {
-            let mut close_to_tray = self.settings.close_to_tray();
-            if ui
-                .checkbox(&mut close_to_tray, "Close button hides to the tray")
-                .changed()
-            {
-                match self.settings.set_close_to_tray(close_to_tray) {
-                    Ok(()) => self.sync_tray_settings(),
-                    Err(error) => {
-                        self.report_integration_failure("Settings not saved", error.to_string())
-                    }
-                }
-            }
-            ui.label(
-                RichText::new("Closing the window keeps Fleasion running in the menu bar.").weak(),
-            );
-            let mut always_on_top = self.settings.always_on_top();
-            if ui.checkbox(&mut always_on_top, "Always on top").changed() {
-                match self.settings.set_always_on_top(always_on_top) {
-                    Ok(()) => {
-                        self.apply_always_on_top(ui.ctx());
-                        self.sync_tray_settings();
-                    }
-                    Err(error) => {
-                        self.report_integration_failure("Settings not saved", error.to_string())
-                    }
-                }
-            }
-            ui.label(RichText::new("Keeps the dashboard above other windows.").weak());
-            let mut open_on_launch = self.settings.open_dashboard_on_launch();
-            if ui
-                .checkbox(&mut open_on_launch, "Open dashboard on launch")
-                .changed()
-            {
-                match self.settings.set_open_dashboard_on_launch(open_on_launch) {
-                    Ok(()) => self.sync_tray_settings(),
-                    Err(error) => {
-                        self.report_integration_failure("Settings not saved", error.to_string())
-                    }
-                }
-            }
-            ui.label(
-                RichText::new("Shows the dashboard when Roblox is launched through Fleasion.")
-                    .weak(),
-            );
-            ui.add_space(theme::SPACE);
-            ui.label(RichText::new("Fleasion uses one dark theme; there is no light mode.").weak());
-        });
-
-        theme::section(ui, "Cache", |ui| {
-            ui.label("Cache directory");
-            ui.label(RichText::new(cache_dir(&config_dir()).display().to_string()).monospace());
-            ui.label(
-                RichText::new(
-                    "Assets, converted previews and the FastFlag catalog live here; clearing it only removes downloadable data.",
-                )
-                .weak(),
-            );
-            ui.add_space(theme::SPACE);
-            if ui.button("Clear cache…").clicked() {
-                self.confirm_clear_cache = true;
-            }
-        });
-
-        theme::section(ui, "Startup", |ui| {
-            let mut run_on_boot = self.settings.run_on_boot();
-            if ui
-                .checkbox(&mut run_on_boot, "Run on boot (macOS LaunchAgent)")
-                .changed()
-            {
-                self.set_run_on_boot(run_on_boot);
-            }
-            ui.label(
-                RichText::new(
-                    "The LaunchAgent starts Fleasion at login with no dashboard; the menu-bar icon opens it.",
-                )
-                .weak(),
-            );
-            let mut desktop = self.settings.desktop_integration();
-            if ui
-                .checkbox(
-                    &mut desktop,
-                    "Desktop integration (~/Applications/Fleasion.app)",
-                )
-                .changed()
-            {
-                self.set_desktop_integration(desktop);
-            }
-            ui.label(
-                RichText::new("Adds Fleasion to Spotlight and the Dock as a normal macOS app.")
-                    .weak(),
-            );
-        });
-
         self.hotkeys_ui(ui);
+    }
+
+    fn toggle_setting(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        setting: ToggleSetting,
+        tooltip: Option<&str>,
+    ) {
+        let mut value = setting.read(&self.settings);
+        let mut response = ui.checkbox(&mut value, label);
+        if let Some(tooltip) = tooltip {
+            response = response.on_hover_text(tooltip);
+        }
+        if !response.changed() {
+            return;
+        }
+        if let Err(error) = setting.write(&mut self.settings, value) {
+            self.report_integration_failure("Settings not saved", error.to_string());
+            return;
+        }
+        match setting {
+            ToggleSetting::CloseToTray | ToggleSetting::OpenDashboard => self.sync_tray_settings(),
+            ToggleSetting::AlwaysOnTop => {
+                self.apply_always_on_top(ui.ctx());
+                self.sync_tray_settings();
+            }
+            _ => {}
+        }
     }
 
     fn hotkeys_ui(&mut self, ui: &mut egui::Ui) {
@@ -4148,43 +4821,47 @@ impl FleasionApp {
 
         if self.show_about {
             let mut close = false;
-            egui::Window::new("About Fleasion")
+            egui::Window::new("About")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.heading(format!(
-                        "{} {}",
-                        fleasion_core::APP_NAME,
-                        fleasion_core::APP_VERSION
-                    ));
-                    ui.label("Roblox asset interceptor and replacer.");
-                    ui.label(env!("CARGO_PKG_REPOSITORY"));
-                    ui.label(format!("Discord: {}", tray::DISCORD_INVITE));
-                    ui.horizontal(|ui| {
-                        if ui.button("Open repository").clicked() {
-                            if let Err(error) = integration::open_url(env!("CARGO_PKG_REPOSITORY"))
+                    ui.vertical_centered(|ui| {
+                        ui.set_width(320.0);
+                        ui.label(RichText::new(fleasion_core::APP_NAME).strong().size(16.0));
+                        ui.label(
+                            RichText::new(format!("Version {}", fleasion_core::APP_VERSION))
+                                .weak()
+                                .size(9.0),
+                        );
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        ui.label("By: @8ar__, @dis_spencer, @1_v, @yeha.");
+                        ui.label("Logic: @blockce, @0100152000022000, @emk530");
+                        ui.label("Concept: @cro.p");
+                        ui.label(RichText::new("(Discord handles)").weak().size(8.0));
+                        ui.add_space(10.0);
+                        ui.label("Distributed at:");
+                        ui.hyperlink(env!("CARGO_PKG_REPOSITORY"));
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                            if ui
+                                .add(theme::secondary_button("Donate"))
+                                .on_hover_text("Rust-only: opens the project's donation page")
+                                .clicked()
                             {
-                                self.report_integration_failure(
-                                    "Could not open the repository",
-                                    error,
-                                );
+                                if let Err(error) = integration::open_url(tray::DONATE_URL) {
+                                    self.report_integration_failure(
+                                        "Could not open the donation page",
+                                        error,
+                                    );
+                                }
                             }
-                        }
-                        if ui.button("Copy Discord invite").clicked() {
-                            ui.ctx().copy_text(tray::DISCORD_INVITE.to_owned());
-                        }
-                        if ui.button("Donate").clicked() {
-                            if let Err(error) = integration::open_url(tray::DONATE_URL) {
-                                self.report_integration_failure(
-                                    "Could not open the donation page",
-                                    error,
-                                );
-                            }
-                        }
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
+                        });
                     });
                 });
             if close {
@@ -4287,7 +4964,10 @@ impl FleasionApp {
     /// Collapsible log header: chevron, title, live entry count and filters.
     fn log_header(&mut self, ui: &mut egui::Ui) {
         self.drain_logs();
-        ui.horizontal_centered(|ui| {
+        // One wrapped row: at the 860 px minimum width the filter, the search
+        // box and the checkboxes move to the next line instead of clipping.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let arrow = if self.log_collapsed { "▸" } else { "▾" };
             if ui
                 .add(egui::Button::new(arrow).frame(false))
@@ -4358,11 +5038,18 @@ impl FleasionApp {
             }
             ui.checkbox(&mut self.log_pause_autoscroll, "Pause auto-scroll");
         });
+        if !self.log_collapsed {
+            ui.separator();
+        }
     }
 
-    /// Everything under the log header: buttons, provenance and the row view.
-    fn log_body(&mut self, ui: &mut egui::Ui) {
+    /// Copy and save row under the header.
+    ///
+    /// It wraps instead of clipping, so every button stays reachable at the
+    /// 860x560 minimum window size.
+    fn log_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if ui
                 .button("Copy all logs")
                 .on_hover_text("Copy the whole session log to the clipboard")
@@ -4378,13 +5065,6 @@ impl FleasionApp {
                 self.copy_logs(false);
             }
             if ui
-                .button("Save to file")
-                .on_hover_text("Write the session log into your Application Support logs folder")
-                .clicked()
-            {
-                self.save_logs();
-            }
-            if ui
                 .add(theme::primary_button("Copy diagnostic report"))
                 .on_hover_text(
                     "Copy versions, macOS and Roblox details, proxy state, settings and the last 300 lines",
@@ -4392,6 +5072,13 @@ impl FleasionApp {
                 .clicked()
             {
                 self.copy_diagnostic_report();
+            }
+            if ui
+                .button("Save to file")
+                .on_hover_text("Write the session log into your Application Support logs folder")
+                .clicked()
+            {
+                self.save_logs();
             }
             if ui
                 .button("Clear view")
@@ -4404,26 +5091,35 @@ impl FleasionApp {
             }
             self.log_notice_ui(ui);
         });
+    }
+
+    /// Provenance line, then the virtualized rows filling the rest of the panel.
+    fn log_body(&mut self, ui: &mut egui::Ui) {
         let scan_status = self.security_scan.status_line();
-        if !scan_status.is_empty() {
-            ui.horizontal(|ui| {
-                if self.security_scan.is_running() {
-                    ui.spinner();
-                }
-                ui.label(RichText::new(scan_status).weak());
-            });
-        }
         let origin = match &self.log_path {
             Some(path) => format!(
-                "Writing every line to {} (newest 5 files kept)",
-                path.display()
+                "Writing every line to {} (newest {} files kept)",
+                path.display(),
+                logs::KEEP_FILES
             ),
             None => self
                 .log_error
                 .clone()
                 .unwrap_or_else(|| "No session log file is open".to_owned()),
         };
-        ui.label(RichText::new(origin).weak());
+        ui.horizontal(|ui| {
+            if self.security_scan.is_running() {
+                ui.spinner();
+            }
+            // One muted line, truncated rather than wrapped, so the rows keep
+            // the height; the full text is on hover.
+            ui.add(egui::Label::new(RichText::new(&origin).small().weak()).truncate())
+                .on_hover_text(&origin);
+            if !scan_status.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&scan_status).small().weak()).truncate())
+                    .on_hover_text(&scan_status);
+            }
+        });
         ui.separator();
         if self.log_filter_dirty || self.log_view_revision != self.log_revision {
             self.rebuild_log_view();
@@ -4686,31 +5382,48 @@ impl eframe::App for FleasionApp {
             }
         }
 
+        // Panel order is what keeps the log out of the page: the two top bars,
+        // then the log at the bottom, then the page filling whatever is left.
+        // The log is never a SidePanel, and the CentralPanel is always last.
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(48.0)
+            .exact_height(TOP_BAR_HEIGHT)
             .show(ctx, |ui| self.top_bar(ui));
 
+        let tab_bar_stacked = self.tab_bar_stacked(ctx);
         egui::TopBottomPanel::top("tab_bar")
-            .exact_height(36.0)
-            .show(ctx, |ui| self.tab_bar(ui));
+            .exact_height(if tab_bar_stacked {
+                TAB_BAR_HEIGHT + TAB_BUTTON_HEIGHT + 6.0
+            } else {
+                TAB_BAR_HEIGHT
+            })
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(TAB_BAR_SIDE_MARGIN as i8, 4)),
+            )
+            .show(ctx, |ui| self.tab_bar(ui, tab_bar_stacked));
 
+        // The log may be dragged taller, but never so tall that the page has no
+        // room left; at the minimum window height it keeps CONTENT_MIN_HEIGHT.
+        let log_max = log_max_height(ctx.screen_rect().height());
         if self.log_collapsed {
             egui::TopBottomPanel::bottom("dashboard_log")
-                .exact_height(32.0)
+                .exact_height(LOG_COLLAPSED_HEIGHT)
                 .show(ctx, |ui| self.log_header(ui));
         } else {
-            // A quarter of the window at first; the divider sets the height after.
-            let default_height = (ctx.screen_rect().height() * 0.25).max(120.0);
             egui::TopBottomPanel::bottom("dashboard_log")
                 .resizable(true)
-                .default_height(default_height)
-                .min_height(170.0)
+                .default_height(LOG_DEFAULT_HEIGHT)
+                .min_height(LOG_MIN_HEIGHT)
+                .max_height(log_max)
                 .show(ctx, |ui| {
                     self.log_header(ui);
+                    self.log_toolbar(ui);
                     self.log_body(ui);
                 });
         }
 
+        // Last, so it gets exactly the room the panels above left: the page can
+        // never draw under the log, and the log can never float over it.
         egui::CentralPanel::default().show(ctx, |ui| {
             self.failure_banner(ui);
             self.ca_failure_banner(ui);
@@ -4773,6 +5486,29 @@ mod tests {
         }
         .label()
         .contains("127.0.0.1:58443"));
+    }
+
+    #[test]
+    fn panels_keep_a_usable_size_at_every_window_height() {
+        for window in [560.0_f32, 720.0, 800.0, 1280.0] {
+            let log = log_max_height(window);
+            assert!(log >= LOG_MIN_HEIGHT, "{window}: log {log}");
+            let page = window - TOP_BAR_HEIGHT - TAB_BAR_HEIGHT - log;
+            assert!(
+                page >= CONTENT_MIN_HEIGHT,
+                "{window}: the page keeps only {page} px"
+            );
+            // The defaults fit at every size as well: the 220 px panel and the
+            // 32 px collapsed header both leave the page its room.
+            let default_page = window - TOP_BAR_HEIGHT - TAB_BAR_HEIGHT - LOG_DEFAULT_HEIGHT;
+            assert!(
+                default_page >= CONTENT_MIN_HEIGHT,
+                "{window}: the default log height leaves {default_page} px"
+            );
+            let collapsed_page = window - TOP_BAR_HEIGHT - TAB_BAR_HEIGHT - LOG_COLLAPSED_HEIGHT;
+            assert!(collapsed_page >= CONTENT_MIN_HEIGHT);
+        }
+        assert_eq!(log_max_height(560.0), 336.0);
     }
 
     #[test]

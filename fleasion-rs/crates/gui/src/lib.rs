@@ -16,6 +16,8 @@ pub mod gate;
 pub mod hotkeys;
 pub mod integration;
 pub mod logs;
+pub mod misc;
+pub mod modifications;
 pub mod proxy_worker;
 pub mod replacer;
 pub mod scraper;
@@ -65,15 +67,19 @@ impl DashboardTab {
     }
 
     /// Tabs in the order the dashboard shows them.
+    ///
+    /// This is Python's `ReplacerConfigWindow._setup_ui` order: Replacer is
+    /// built first and every other page is installed after it, Proxy before
+    /// Settings.
     #[must_use]
     pub fn all() -> [Self; 7] {
         [
             Self::Replacer,
             Self::Scraper,
-            Self::Proxy,
             Self::Modifications,
-            Self::Miscellaneous,
             Self::SubplaceJoiner,
+            Self::Miscellaneous,
+            Self::Proxy,
             Self::Settings,
         ]
     }
@@ -100,10 +106,10 @@ mod tests {
             [
                 "Replacer",
                 "Scraper",
-                "Proxy",
                 "Modifications",
-                "Miscellaneous",
                 "Subplace Joiner",
+                "Miscellaneous",
+                "Proxy",
                 "Settings",
             ]
         );
