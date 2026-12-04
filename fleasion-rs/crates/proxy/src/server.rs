@@ -47,6 +47,7 @@ use crate::client_settings_cache::{
 use crate::diag;
 use crate::error::ProxyError;
 use crate::observe;
+use crate::selftest::CONNECT_USER_AGENT;
 use crate::tls::InterceptTlsVersion;
 use crate::tls_policy::{InterceptTlsState, Rejection};
 use crate::{tls, ENV_PROXY_PORT, INTERCEPTED_HOSTS};
@@ -575,6 +576,14 @@ impl Context {
             });
             return plain(StatusCode::BAD_REQUEST, Some("Connection: close"));
         };
+        // The CA self-test checks the certificate and then leaves without a
+        // request; that looks exactly like a client that rejected the leaf, so
+        // the probe is flagged here and kept out of the TLS fallback counters.
+        let self_test_probe = request
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value == CONNECT_USER_AGENT);
         let on_upgrade = upgrade::on(&mut request);
         let intercepted = self.should_intercept(&target.host, target.port);
         fleasion_core::flog!(
@@ -603,7 +612,13 @@ impl Context {
             let peer_for_task = peer.clone();
             self.spawn_task(async move {
                 context
-                    .serve_intercepted(on_upgrade, target.host, target.port, peer_for_task)
+                    .serve_intercepted(
+                        on_upgrade,
+                        target.host,
+                        target.port,
+                        peer_for_task,
+                        self_test_probe,
+                    )
                     .await;
             })
             .await;
@@ -701,6 +716,7 @@ impl Context {
         host: String,
         port: u16,
         peer: String,
+        self_test_probe: bool,
     ) {
         let Ok(client) = on_upgrade.await else {
             fleasion_core::flog!(
@@ -834,28 +850,39 @@ impl Context {
         // the handshake and never writes a byte of plaintext. Count that per
         // host and, on the second one, serve the host with the other version.
         if observed.bytes_in() == 0 {
-            let switch_after = crate::tls_policy::SWITCH_AFTER_REJECTIONS;
-            match self.tls_state.note_rejected(&host_for_log, policy, negotiated) {
-                Rejection::Counted(count) => fleasion_core::flog!(
-                    warn,
+            if self_test_probe {
+                // Our own probe opens the tunnel, checks the certificate and
+                // leaves without a request; counting that would move a healthy
+                // host to the other TLS version on every run.
+                fleasion_core::flog!(
+                    debug,
                     Tls,
-                    "client rejected after handshake for {host_for_log}:{port} from {peer_for_log}: no request arrived; {} ({count} of {switch_after} on this host)",
-                    policy.label()
-                ),
-                Rejection::Switched(next) => fleasion_core::flog!(
-                    warn,
-                    Tls,
-                    "client rejected after handshake for {host_for_log}:{port} from {peer_for_log}: no request arrived; {} ({switch_after} of {switch_after} on this host); switching {host_for_log} to {} for the next connection",
-                    policy.label(),
-                    next.label()
-                ),
-                Rejection::Exhausted => fleasion_core::flog!(
-                    warn,
-                    Tls,
-                    "client rejected after handshake for {host_for_log}:{port} from {peer_for_log}: no request arrived; {} and the other version were both rejected by this client, keeping {}",
-                    policy.label(),
-                    policy.label()
-                ),
+                    "CA self-test probe for {host_for_log}:{port} from {peer_for_log} closed after the handshake without a request; not counted as a client rejection"
+                );
+            } else {
+                let switch_after = crate::tls_policy::SWITCH_AFTER_REJECTIONS;
+                match self.tls_state.note_rejected(&host_for_log, policy, negotiated) {
+                    Rejection::Counted(count) => fleasion_core::flog!(
+                        warn,
+                        Tls,
+                        "client rejected after handshake for {host_for_log}:{port} from {peer_for_log}: no request arrived; {} ({count} of {switch_after} on this host)",
+                        policy.label()
+                    ),
+                    Rejection::Switched(next) => fleasion_core::flog!(
+                        warn,
+                        Tls,
+                        "client rejected after handshake for {host_for_log}:{port} from {peer_for_log}: no request arrived; {} ({switch_after} of {switch_after} on this host); switching {host_for_log} to {} for the next connection",
+                        policy.label(),
+                        next.label()
+                    ),
+                    Rejection::Exhausted => fleasion_core::flog!(
+                        warn,
+                        Tls,
+                        "client rejected after handshake for {host_for_log}:{port} from {peer_for_log}: no request arrived; {} and the other version were both rejected by this client, keeping {}",
+                        policy.label(),
+                        policy.label()
+                    ),
+                }
             }
         }
 
@@ -1534,11 +1561,24 @@ mod tests {
     }
 
     async fn connect_through(proxy: SocketAddr, host: &str, port: u16) -> (TcpStream, String) {
+        connect_as(proxy, host, port, None).await
+    }
+
+    /// One `CONNECT`, optionally carrying a `User-Agent`.
+    async fn connect_as(
+        proxy: SocketAddr,
+        host: &str,
+        port: u16,
+        user_agent: Option<&str>,
+    ) -> (TcpStream, String) {
         let mut stream = TcpStream::connect(proxy).await.expect("connect proxy");
+        let mut request = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+        if let Some(user_agent) = user_agent {
+            request.push_str(&format!("User-Agent: {user_agent}\r\n"));
+        }
+        request.push_str("\r\n");
         stream
-            .write_all(
-                format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes(),
-            )
+            .write_all(request.as_bytes())
             .await
             .expect("write connect");
         let mut head = Vec::new();
@@ -1636,6 +1676,74 @@ mod tests {
             session.get_ref().1.protocol_version(),
             Some(rustls::ProtocolVersion::TLSv1_3),
             "the third connection is offered TLS 1.3"
+        );
+        drop(session);
+        proxy.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn ca_self_test_probes_are_not_counted_as_client_rejections() {
+        let (_ca_dir, ca) = test_ca();
+        let config = ProxyConfig {
+            intercept_tls_version: InterceptTlsVersion::Tls12Only,
+            ..test_config()
+        };
+        let proxy = start(Arc::clone(&ca), config).await.expect("start");
+        let addr = proxy.local_addr();
+        let host = "clientsettings.roblox.com";
+        let client = trusting_config(&ca);
+
+        // The self-test opens a tunnel with its own user agent, checks the
+        // certificate and leaves without a request. Three of those must say
+        // nothing about whether the client trusts us, so the host keeps the
+        // configured version instead of being switched after the second one.
+        for attempt in 1..=3 {
+            let (stream, head) = connect_as(addr, host, 443, Some(CONNECT_USER_AGENT)).await;
+            assert!(
+                head.starts_with("HTTP/1.1 200"),
+                "attempt {attempt}: {head}"
+            );
+            let connector = TlsConnector::from(Arc::clone(&client));
+            let name = ServerName::try_from(host.to_owned()).expect("server name");
+            let session = connector.connect(name, stream).await.expect("tls");
+            assert_eq!(
+                session.get_ref().1.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_2),
+                "attempt {attempt} still gets the configured version"
+            );
+            drop(session);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        // A client that leaves silently without that header still counts, so
+        // the fallback keeps working for the case it was written for.
+        for attempt in 1..=2 {
+            let (stream, head) = connect_through(addr, host, 443).await;
+            assert!(
+                head.starts_with("HTTP/1.1 200"),
+                "attempt {attempt}: {head}"
+            );
+            let connector = TlsConnector::from(Arc::clone(&client));
+            let name = ServerName::try_from(host.to_owned()).expect("server name");
+            let session = connector.connect(name, stream).await.expect("tls");
+            assert_eq!(
+                session.get_ref().1.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_2),
+                "attempt {attempt} uses the configured version"
+            );
+            drop(session);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        let (stream, head) = connect_through(addr, host, 443).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let connector = TlsConnector::from(client);
+        let name = ServerName::try_from(host.to_owned()).expect("server name");
+        let session = connector.connect(name, stream).await.expect("tls");
+        assert_eq!(
+            session.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3),
+            "two real silent clients still switch the host"
         );
         drop(session);
         proxy.shutdown().await.expect("shutdown");

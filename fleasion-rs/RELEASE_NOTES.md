@@ -1,4 +1,21 @@
-# Fleasion Rust v0.1.13
+# Fleasion Rust v0.1.14
+
+## What's new in 0.1.14
+
+- **The CA self-test no longer switches a healthy host off TLS 1.3.** The
+  per-host TLS fallback treats a connection that completes the handshake and
+  then closes without a single byte of plaintext as the client rejecting the
+  certificate. The self-test does exactly that on purpose: it opens a `CONNECT`
+  tunnel, checks the leaf the proxy presents and leaves without sending a
+  request. Two of those per host were enough to pin all eight intercepted hosts
+  to `TLS 1.2 only` on every run, so the log looked like Roblox had rejected
+  eight certificates when nothing had rejected anything. The probe now sends
+  `User-Agent: Fleasion self-test` (exported as
+  `selftest::CONNECT_USER_AGENT`), and an intercepted session carrying that
+  header is logged as a probe instead of being counted. A real client that
+  leaves silently still counts, so the fallback keeps working for the case it
+  was written for. Covered by a new loopback test: three probes leave the host
+  on its configured version, and two genuine silent clients still switch it.
 
 ## What's new in 0.1.13
 

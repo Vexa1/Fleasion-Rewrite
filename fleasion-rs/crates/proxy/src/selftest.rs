@@ -34,6 +34,13 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Largest HTTP response head the probe reads before giving up.
 const HEAD_LIMIT: usize = 16 * 1024;
 
+/// `User-Agent` the probe sends on its `CONNECT` request.
+///
+/// The proxy serves the probe like any other client, but a probe closes its
+/// tunnel right after the handshake on purpose, so the proxy has to be able to
+/// tell it apart from a client that rejected the certificate.
+pub const CONNECT_USER_AGENT: &str = "Fleasion self-test";
+
 /// Result of a successful probe, including the timing of every step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeReport {
@@ -242,7 +249,7 @@ fn probe(
     // Step 2: the proxy's CONNECT tunnel, exactly as Roblox asks for it.
     let started = Instant::now();
     let request = format!(
-        "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nUser-Agent: Fleasion self-test\r\nProxy-Connection: keep-alive\r\n\r\n"
+        "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nUser-Agent: {CONNECT_USER_AGENT}\r\nProxy-Connection: keep-alive\r\n\r\n"
     );
     socket
         .write_all(request.as_bytes())
