@@ -4,7 +4,7 @@ Automated test-and-fix loop for `fleasion-rs/`: one command runs every check the
 machine can run, the loop fixes what it reports, and a GitHub Actions job on
 `macos-15-intel` runs the same checks with darwin test binaries.
 
-- Commit under test: `4c73ef6` (on `main`)
+- Commit under test: `36d17ee` (on `main`)
 - Build host for the local run: Linux x86_64, Rust 1.100.1
 - Shipping target: `x86_64-apple-darwin`, `MACOSX_DEPLOYMENT_TARGET=10.15`
 - Last updated: 2026-12-04
@@ -43,6 +43,9 @@ that the host can actually execute.
 
 ## Results
 
+Run on `36d17ee`: <https://github.com/Vexa1/Fleasion-Rewrite/actions/runs/47337881343>
+— both jobs, `Linux build host` and `macOS Intel (real darwin tests)`, are green.
+
 ### Linux build host (this VM), all six stages PASS
 
 | Stage | Result | Time |
@@ -51,8 +54,8 @@ that the host can actually execute.
 | `fmt` | PASS | 0 s |
 | `clippy` | PASS (0 warnings, `-D warnings`) | 3 s |
 | `check` | PASS | 4 s |
-| `test` | PASS — 649 passed, 0 failed, 1 ignored | 109 s |
-| `ui` | PASS — 4 headless tests | 12 s |
+| `test` | PASS — 650 passed, 0 failed, 1 ignored | 35 s |
+| `ui` | PASS — 5 headless tests | 11 s |
 
 The one ignored test is the `logging::flog` documentation example, which was
 already `ignore`d before this work. `cargo test --workspace` also compiles and
@@ -99,6 +102,32 @@ deep path (`.../a-deep-install-location-with-a-long-name`), which is now the
 permanent test fixture, and the per-tab test asserts that no page is ever
 painted wider than the window.
 
+The fixes then ran on the runner (`36d17ee`), and every stage passes there:
+
+| Stage | Result | Time |
+| --- | --- | --- |
+| `version` | PASS | 0 s |
+| `fmt` | PASS | 2 s |
+| `clippy` | PASS (0 warnings, `-D warnings`, darwin target) | 209 s |
+| `check` | PASS (darwin target) | 20 s |
+| `test` | PASS — 650 passed, 0 failed, 1 ignored, darwin binaries | 764 s |
+| `ui` | PASS — 5 headless tests, darwin binaries | 148 s |
+
+That is the same 650/0/1 the Linux VM reports, on real macOS test binaries: the
+platform-specific code (`platform_macos`, the keychain, `security(1)` argument
+building, the AppleBlox discovery paths, the certificate reset's command lines)
+is compiled and its tests executed. The one ignored test is the same
+pre-existing `logging::flog` doctest.
+
+The measured frame on the runner at 860x560 is
+`(0,0)-(860,48)`, `(0,48)-(860,84)`, `(0,340)-(860,560)`, `(0,84)-(860,340)` —
+identical to Linux, so the tab strip no longer grows on macOS and the page is
+the same size on both. The macOS dump counts 57 text runs (two more than Linux:
+`Certificate checks: not run` and its `▾`) and reports one run whose bounds
+exceed its clip rectangle at 860x560 and two at 1100x720; the clipping test
+asserts the two top bars only, where nothing is clipped at 860, 1024 or
+1280 px. Those runs were not identified, and nothing here says they are fine.
+
 ### Not verifiable in this environment
 
 - **Anything drawn on a display.** There is no display, no GPU and no window
@@ -115,7 +144,7 @@ painted wider than the window.
 
 `crates/gui/src/app.rs` now has `FleasionApp::with_context`, and
 `eframe::App::update` is split into `poll` and `draw`, so a bare `egui::Context`
-draws the real dashboard. Four tests in `mod headless_ui` run frames at exact
+draws the real dashboard. Five tests in `mod headless_ui` run frames at exact
 window sizes and inspect `FullOutput::shapes`:
 
 1. `log_panel_is_a_full_width_bar_at_the_bottom` — every `panel_fill` rectangle
@@ -124,15 +153,18 @@ window sizes and inspect `FullOutput::shapes`:
    the page above it keeps at least `CONTENT_MIN_HEIGHT`. Checked at
    860x560, 1024x640, 1100x720 and 1440x900.
 2. `every_tab_draws_its_content_at_the_minimum_size` — each of the seven tabs
-   draws at least eight text runs at 860x560 and draws a marker unique to it
-   (`Replacement Profiles:`, `Total:`, `Fast Flags`, `Recent PlaceIDs`,
-   `Reserved Server Rejoin`, `Routing`, `Language`). This is the test that a
-   blank Miscellaneous tab fails.
-3. `the_top_bars_never_clip_their_text` — no text in the status bar, the tab
-   strip or its second line is cut by its clip rectangle at 860, 1024 and
+   draws at least eight text runs at 860x560, at least four of them inside the
+   page (between the tab strip and the log bar, whose heights are read from the
+   painted panels), and no panel wider than the window. This is the test that a
+   blank Miscellaneous tab fails, and it does not depend on how tall the page
+   happens to be: egui culls the rows that fall below the fold.
+3. `the_top_bars_never_clip_their_text` — no text in the status bar or the tab
+   strip (one row or two) is cut by its clip rectangle at 860, 1024 and
    1280 px wide.
 4. `report_frame_measurements` — no assertions; prints the measurements quoted
    below so a run can be read without a screen.
+5. `raw_frame_dump` — also diagnostic: the whole bar band, and the text runs of
+   each tab in the page, so a failing run can be read from the log alone.
 
 Measured frame at the 860x560 minimum (55 text runs, 0 clipped):
 
@@ -158,15 +190,41 @@ was run against them:
   "a panel is 220 px wide, not the whole window";
 - `DashboardTab::Miscellaneous => {}` (the blank tab) →
   `every_tab_draws_its_content_at_the_minimum_size` fails on
-  `Miscellaneous does not draw "Reserved Server Rejoin"`.
+  `Miscellaneous drew 0 text run(s) in the page (strip ends 84, log starts
+  340)`.
 
 Both mutations were reverted (`git diff` showed only the intended changes
 afterwards); the committed tree passes.
 
 ## What the loop changed
 
-Findings the harness reported, and the fix for each:
+Findings the harness reported, and the fix for each. The first two only the
+macOS runner could see, because the code they are in is compiled only there:
 
+- **The tab strip was taller than its clip on macOS** and the certificate
+  summary was drawn past the right edge. `tab_bar_stacked` measured a sample
+  summary string before the panel existed; at 1024 px it decided one line
+  fitted, but the real text (`Certificate checks: not run`) was placed at
+  x=1004..1159 and clipped at 1024, and at 860 px the panel painted 94 px while
+  its clip stayed 66. The strip is now one `horizontal_wrapped` row that sizes
+  to its content: the summary wraps when it does not fit and the panel grows to
+  hold it. `log_max_height` measures what the two top bars left
+  (`ctx.available_rect()`) instead of assuming a one-row strip, so the log can
+  never be dragged tall enough to squeeze the page.
+- **A page could be painted wider than the window.** `ui.label` widens its
+  parent with no limit, and the Replacer's `Configs: <path>` footer and the
+  Proxy tab's `CA directory` row passed whole paths: at 860 px the page was
+  1079 px wide and its right side was clipped. Paths now go through
+  `theme::path_label`, which truncates to the width it is given and shows the
+  full path on hover (CA directory, settings file, config and cache
+  directories). The headless home is a deliberately deep path so this is drawn
+  on every run, and the per-tab test fails any page wider than the window.
+- `every_tab_draws_its_content_at_the_minimum_size` asked for a label far down
+  each page, which egui culls once it falls below the fold; on macOS the
+  two-row strip left 30 px less page and the assertion failed on a correct tab.
+  It counts page text runs now (see above) and the old marker list is gone.
+  This is the only assertion in this work that was changed rather than made to
+  pass, and it still fails the blank-tab mutation.
 - `cargo fmt` reformatted the new test module and a few touched files.
 - `clippy -D warnings` on the shipping target reported 31+ findings: twenty
   machine-applied fixes (redundant closures, `needless_return`,
