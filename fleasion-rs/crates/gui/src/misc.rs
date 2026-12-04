@@ -320,20 +320,11 @@ impl MiscState {
 }
 
 /// Subplace Joiner tab state.
+#[derive(Default)]
 pub struct SubplaceState {
     place_id: String,
     filter: String,
     sort: usize,
-}
-
-impl Default for SubplaceState {
-    fn default() -> Self {
-        Self {
-            place_id: String::new(),
-            filter: String::new(),
-            sort: 0,
-        }
-    }
 }
 
 const SORT_OPTIONS: [&str; 6] = [

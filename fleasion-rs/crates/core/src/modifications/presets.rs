@@ -526,7 +526,7 @@ mod tests {
 
         let stash = dir.path().join("ModOriginals");
         let outcome = write_client_app_settings(
-            &[resources.clone()],
+            std::slice::from_ref(&resources),
             &stash,
             &settings(&[("grey_sky", json!(true))]),
         );
@@ -535,7 +535,7 @@ mod tests {
         let written = fs::read_to_string(resources.join(CLIENT_SETTINGS_REL)).unwrap();
         assert!(written.contains("FFlagDebugSkyGray"));
 
-        let restored = restore_client_app_settings(&[resources.clone()], &stash);
+        let restored = restore_client_app_settings(std::slice::from_ref(&resources), &stash);
         assert_eq!(restored, 1);
         assert_eq!(
             fs::read_to_string(resources.join(CLIENT_SETTINGS_REL)).unwrap(),
@@ -555,7 +555,7 @@ mod tests {
             &settings(&[("grey_sky", json!(true))]),
         );
         assert!(resources.join(CLIENT_SETTINGS_REL).is_file());
-        let _ = restore_client_app_settings(&[resources.clone()], &stash);
+        let _ = restore_client_app_settings(std::slice::from_ref(&resources), &stash);
         assert!(!resources.join(CLIENT_SETTINGS_REL).exists());
     }
 

@@ -500,7 +500,7 @@ impl ProfilePictureSpoofer {
         }
         let value: Value = serde_json::from_slice(response_body).ok()?;
         let mut payload = value.as_object()?.clone();
-        if self.rewrite_payload(&mut payload, path, batch, request_body) <= 0 {
+        if self.rewrite_payload(&mut payload, path, batch, request_body) == 0 {
             return None;
         }
         serde_json::to_vec(&Value::Object(payload)).ok()

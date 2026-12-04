@@ -275,9 +275,7 @@ fn read_token(path: &Path) -> io::Result<String> {
 }
 
 fn preface() -> String {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>"
-    )
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>".to_string()
 }
 
 fn xml_escape(value: &str) -> String {
@@ -1966,7 +1964,7 @@ mod tests {
         assert_eq!(first["patched"][0]["status"], "patched");
         let text = fs::read_to_string(resources.join("ssl/cacert.pem")).unwrap();
         assert!(text.contains("BEGIN CERTIFICATE"));
-        assert!(text.contains(&ca_pem.trim()));
+        assert!(text.contains(ca_pem.trim()));
 
         let second = patch_ca(&ca_pem, &installs, &log);
         assert_eq!(second["skipped"][0]["status"], "already_current");

@@ -340,7 +340,7 @@ fn parse_attributes(body: &str) -> Vec<(String, String)> {
         };
         chars.next();
         let mut value = String::new();
-        while let Some(character) = chars.next() {
+        for character in chars.by_ref() {
             if character == quote {
                 break;
             }
@@ -676,7 +676,7 @@ pub fn find_all_user_roblox_dirs() -> Vec<PathBuf> {
         if roblox.exists() {
             return vec![roblox];
         }
-        return Vec::new();
+        Vec::new()
     }
     #[cfg(target_os = "windows")]
     {

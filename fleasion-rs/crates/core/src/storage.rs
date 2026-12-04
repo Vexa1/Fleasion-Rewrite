@@ -152,11 +152,13 @@ fn decode_text(raw: &[u8], encoding: &str) -> Option<String> {
 }
 
 fn decode_utf16(raw: &[u8], little_endian: bool) -> Option<String> {
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return None;
     }
     let units: Vec<u16> = raw
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             if little_endian {
                 u16::from_le_bytes([pair[0], pair[1]])
@@ -169,11 +171,11 @@ fn decode_utf16(raw: &[u8], little_endian: bool) -> Option<String> {
 }
 
 fn decode_utf32(raw: &[u8], little_endian: bool) -> Option<String> {
-    if raw.len() % 4 != 0 {
+    if !raw.len().is_multiple_of(4) {
         return None;
     }
     let mut text = String::with_capacity(raw.len() / 2);
-    for chunk in raw.chunks_exact(4) {
+    for chunk in raw.as_chunks::<4>().0 {
         let code = if little_endian {
             u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
         } else {
@@ -203,7 +205,7 @@ pub fn write_json(path: &Path, value: &Value) -> Result<(), StorageError> {
         }
     }
 
-    let mut bytes = serde_json::to_vec_pretty(value)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
     let temporary = temporary_path(path);
     {
         let mut file = OpenOptions::new()
@@ -211,7 +213,7 @@ pub fn write_json(path: &Path, value: &Value) -> Result<(), StorageError> {
             .create_new(true)
             .mode(0o600)
             .open(&temporary)?;
-        file.write_all(&mut bytes)?;
+        file.write_all(&bytes)?;
         file.flush()?;
         file.sync_all()?;
     }
@@ -489,7 +491,7 @@ mod tests {
 
         let rewritten = std::fs::read(&path).expect("reread");
         assert_eq!(rewritten.first(), Some(&b'{'));
-        assert!(decode_json_bytes(&rewritten).expect("utf8 now").recovered == false);
+        assert!(!decode_json_bytes(&rewritten).expect("utf8 now").recovered);
     }
 
     #[test]

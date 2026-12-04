@@ -1506,26 +1506,28 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
 
-        let events = events.lock().expect("events");
-        assert!(events.iter().any(|event| matches!(
-            event,
-            ProxyLogEvent::Connect {
-                host,
-                port: 443,
-                intercepted: true
-            } if host == "assetdelivery.roblox.com"
-        )));
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, ProxyLogEvent::AssetTraffic)));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            ProxyLogEvent::AssetBatch {
-                count: Some(2),
-                path,
-                ..
-            } if path == "/v1/assets/batch"
-        )));
+        {
+            let events = events.lock().expect("events");
+            assert!(events.iter().any(|event| matches!(
+                event,
+                ProxyLogEvent::Connect {
+                    host,
+                    port: 443,
+                    intercepted: true
+                } if host == "assetdelivery.roblox.com"
+            )));
+            assert!(events
+                .iter()
+                .any(|event| matches!(event, ProxyLogEvent::AssetTraffic)));
+            assert!(events.iter().any(|event| matches!(
+                event,
+                ProxyLogEvent::AssetBatch {
+                    count: Some(2),
+                    path,
+                    ..
+                } if path == "/v1/assets/batch"
+            )));
+        }
 
         proxy.shutdown().await.expect("shutdown");
     }
@@ -1546,18 +1548,20 @@ mod tests {
         let (_stream, head) = connect_through(proxy.local_addr(), "127.0.0.1", closed.port()).await;
         assert!(head.starts_with("HTTP/1.1 502"), "unexpected reply: {head}");
 
-        let events = events.lock().expect("events");
-        assert!(events.iter().any(|event| matches!(
-            event,
-            ProxyLogEvent::Connect {
-                host,
-                intercepted: false,
-                ..
-            } if host == "127.0.0.1"
-        )));
-        assert!(events
+        {
+            let events = events.lock().expect("events");
+            assert!(events.iter().any(|event| matches!(
+                event,
+                ProxyLogEvent::Connect {
+                    host,
+                    intercepted: false,
+                    ..
+                } if host == "127.0.0.1"
+            )));
+            assert!(events
             .iter()
             .any(|event| matches!(event, ProxyLogEvent::UpstreamError { host, .. } if host == "127.0.0.1")));
+        }
 
         proxy.shutdown().await.expect("shutdown");
     }

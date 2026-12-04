@@ -121,7 +121,7 @@ impl InterceptTlsState {
             return Rejection::Exhausted;
         }
 
-        let next = used.alternate().or_else(|| match negotiated {
+        let next = used.alternate().or(match negotiated {
             Some(ProtocolVersion::TLSv1_2) => Some(InterceptTlsVersion::Tls13Only),
             Some(ProtocolVersion::TLSv1_3) => Some(InterceptTlsVersion::Tls12Only),
             _ => None,

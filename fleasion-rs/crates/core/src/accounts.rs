@@ -212,10 +212,10 @@ impl FernetKey {
 
         let iv = &signed[9..25];
         let ciphertext = &signed[25..];
-        let mut buffer = ciphertext.to_vec();
+        let buffer = ciphertext.to_vec();
         let plaintext = cbc::Decryptor::<aes::Aes128>::new_from_slices(self.encryption_key(), iv)
             .map_err(|_| AccountsError::InvalidKey)?
-            .decrypt_padded_vec_mut::<Pkcs7>(&mut buffer)
+            .decrypt_padded_vec_mut::<Pkcs7>(&buffer)
             .map_err(|_| AccountsError::InvalidToken)?;
         String::from_utf8(plaintext).map_err(|_| AccountsError::InvalidToken)
     }
@@ -1214,11 +1214,12 @@ fn form_encode(value: &str) -> String {
 pub fn launch_place_candidates(link: &str, subplace: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut places = Vec::new();
-    for value in [parse_game_link(link).0, parse_game_link(subplace).0] {
-        if let Some(place) = value {
-            if seen.insert(place.clone()) {
-                places.push(place);
-            }
+    for place in [parse_game_link(link).0, parse_game_link(subplace).0]
+        .into_iter()
+        .flatten()
+    {
+        if seen.insert(place.clone()) {
+            places.push(place);
         }
     }
     places
@@ -1494,7 +1495,7 @@ mod tests {
         let ids = LaunchIds::generate().unwrap();
         assert!((10_000_000_000..100_000_000_000).contains(&ids.tracker_id));
         assert!(is_uuid(&ids.join_attempt_id));
-        assert_eq!(is_uuid("not-a-uuid"), false);
+        assert!(!is_uuid("not-a-uuid"));
     }
 
     #[test]

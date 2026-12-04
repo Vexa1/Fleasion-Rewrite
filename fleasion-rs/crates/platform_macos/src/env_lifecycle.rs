@@ -245,7 +245,7 @@ impl EnvProxyLauncher {
             return false;
         };
         let intentional =
-            started_at <= observed_at && finished_at.map_or(true, |end| observed_at <= end);
+            started_at <= observed_at && finished_at.is_none_or(|end| observed_at <= end);
         if intentional {
             state.intentional = None;
         }

@@ -709,13 +709,15 @@ fn text_regions(file: &mut File, size: u64) -> Result<Vec<Region>, String> {
                     commands[at + 48..at + 52].try_into().unwrap(),
                 ));
                 let section_size = u64_at(&commands, at + 40);
-                if segment == "__TEXT" && matches!(section.as_str(), "__cstring" | "__const") {
-                    if offset < size && section_size > 0 {
-                        sections.push(Region {
-                            offset,
-                            size: section_size.min(size - offset),
-                        });
-                    }
+                if segment == "__TEXT"
+                    && matches!(section.as_str(), "__cstring" | "__const")
+                    && offset < size
+                    && section_size > 0
+                {
+                    sections.push(Region {
+                        offset,
+                        size: section_size.min(size - offset),
+                    });
                 }
             }
         }
@@ -783,7 +785,7 @@ impl<'a> Collector<'a> {
                     // A hit that ends inside the carried bytes was already counted
                     let absolute = base.saturating_add(at as u64);
                     if at + needle.len() > overlap
-                        && self.last_abs[index].map_or(true, |last| absolute > last)
+                        && self.last_abs[index].is_none_or(|last| absolute > last)
                     {
                         if self.samples[index].len() < SAMPLES_PER_LITERAL {
                             let begin = at.saturating_sub(CONTEXT_BYTES);

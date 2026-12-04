@@ -1102,13 +1102,11 @@ fn elf_records(data: &[u8]) -> ScanResult<Vec<StaticRecord>> {
             "Android packed FastFlag metadata not found",
         ));
     };
-    if reloc_size > MAX_RELOC_BYTES || reloc_size < 4 {
+    if !(4..=MAX_RELOC_BYTES).contains(&reloc_size) {
         return Err(StaticScanError::new(
             "Unsupported Android relocation encoding",
         ));
     }
-    let reloc_offset = usize::try_from(reloc_offset)
-        .map_err(|_| StaticScanError::new("Invalid Android relocation offset"))?;
     let reloc_end = reloc_offset.saturating_add(reloc_size as usize);
     if reloc_end > data.len() || data.get(reloc_offset..reloc_offset + 4) != Some(b"APS2") {
         return Err(StaticScanError::new(

@@ -476,7 +476,7 @@ pub fn resolve_duplicates(
     let mut kept = Vec::new();
     let mut conflicts = Vec::new();
     for ((_, _), mut group) in grouped {
-        group.sort_by(|left, right| left.0.key().cmp(&right.0.key()));
+        group.sort_by_key(|left| left.0.key());
         let (target, binding) = group.remove(0);
         kept.push((target, binding));
         conflicts.extend(
@@ -485,7 +485,7 @@ pub fn resolve_duplicates(
                 .map(|(target, _)| format!("{} shares a hotkey", target.key())),
         );
     }
-    kept.sort_by(|left, right| left.0.key().cmp(&right.0.key()));
+    kept.sort_by_key(|left| left.0.key());
     (kept, conflicts)
 }
 
@@ -581,7 +581,7 @@ impl HotkeyController {
     pub fn last_error(&self) -> Option<&str> {
         #[cfg(target_os = "macos")]
         {
-            return self.last_error.as_deref();
+            self.last_error.as_deref()
         }
         #[cfg(not(target_os = "macos"))]
         {

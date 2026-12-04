@@ -235,13 +235,12 @@ mod tests {
         fs::write(roblox.join("rbx-storage.db-wal"), b"wal").unwrap();
         fs::write(roblox.join("rbx-storage.db-shm"), b"shm").unwrap();
 
-        let paths = RobloxCachePaths::new(
+        RobloxCachePaths::new(
             roblox.join("rbx-storage.db"),
             dir.join("Library/RobloxPCGDK/rbx-storage.db"),
             roblox.join("rbx-storage"),
             cache.clone(),
-        );
-        paths
+        )
     }
 
     #[test]

@@ -132,17 +132,12 @@ pub struct RuleRow {
 }
 
 /// Flatten profiles and groups for display, preserving unknown entries.
-pub fn flatten_rows(
-    entries: &[Value],
-    depth: usize,
-    prefix: &mut Vec<usize>,
-    rows: &mut Vec<RuleRow>,
-) {
+pub fn flatten_rows(entries: &[Value], depth: usize, prefix: &[usize], rows: &mut Vec<RuleRow>) {
     for (index, entry) in entries.iter().enumerate() {
         let Some(rule) = entry.as_object() else {
             continue;
         };
-        let mut path = prefix.clone();
+        let mut path = prefix.to_vec();
         path.push(index);
         if rule.get("type").and_then(Value::as_str) == Some("group") {
             let children = rule
@@ -168,8 +163,7 @@ pub fn flatten_rows(
                 mode: "group".to_owned(),
                 replacement: profile_count_label(child_profiles),
             });
-            let mut child_prefix = path;
-            flatten_rows(&children, depth + 1, &mut child_prefix, rows);
+            flatten_rows(&children, depth + 1, &path, rows);
         } else {
             let modes = mode_of(rule);
             rows.push(RuleRow {
@@ -1542,7 +1536,7 @@ impl ReplacerState {
     /// Rebuild the flattened, sorted rows. Rebuilds only on a change.
     fn rebuild_rows(&mut self) {
         let mut rows = Vec::new();
-        flatten_rows(&self.rules, 0, &mut Vec::new(), &mut rows);
+        flatten_rows(&self.rules, 0, &[], &mut rows);
         let order = sorted_row_order(&rows, self.sort_column, self.sort_ascending);
         let mut sorted = Vec::with_capacity(order.len());
         for index in order {
@@ -1739,7 +1733,7 @@ impl ReplacerState {
                     .on_hover_text("Open the configs folder in Finder")
                     .clicked()
                 {
-                    if let Err(error) = crate::integration::open_folder(&self.manager.configs_dir())
+                    if let Err(error) = crate::integration::open_folder(self.manager.configs_dir())
                     {
                         self.set_notice(true, error);
                     }
@@ -1862,7 +1856,7 @@ mod tests {
             }),
         ];
         let mut rows = Vec::new();
-        flatten_rows(&rules, 0, &mut Vec::new(), &mut rows);
+        flatten_rows(&rules, 0, &[], &mut rows);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].path, vec![1]);
         assert!(rows[1].is_group);
@@ -1886,7 +1880,7 @@ mod tests {
             rule(ReplacementMode::Id(7), &[5]),
         ];
         let mut rows = Vec::new();
-        flatten_rows(&rules, 0, &mut Vec::new(), &mut rows);
+        flatten_rows(&rules, 0, &[], &mut rows);
         let order = sorted_row_order(&rows, 1, true);
         assert_eq!(order.len(), 5);
         assert!(rows[order[0]].is_group, "Folder sorts before Test");

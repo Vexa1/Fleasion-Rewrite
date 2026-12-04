@@ -112,9 +112,7 @@ impl Trial {
     /// Whether Roblox will read this trial's flag from the local file.
     #[must_use]
     pub fn is_allowlisted(&self) -> bool {
-        self.flag
-            .as_deref()
-            .is_none_or(|flag| is_local_allowlisted(flag))
+        self.flag.as_deref().is_none_or(is_local_allowlisted)
     }
 }
 

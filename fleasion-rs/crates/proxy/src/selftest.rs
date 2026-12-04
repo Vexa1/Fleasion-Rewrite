@@ -378,7 +378,7 @@ pub fn pem_certificates(text: &str) -> Vec<Vec<u8>> {
             break;
         };
         let end = begin + length + "-----END CERTIFICATE-----".len();
-        if let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(text[begin..end].as_bytes()) {
+        if let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(&text.as_bytes()[begin..end]) {
             certificates.push(pem.contents);
         }
         search_from = end;

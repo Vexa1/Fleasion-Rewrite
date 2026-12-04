@@ -1,0 +1,72 @@
+name: Rust Verify
+
+# The macOS test machine for the Rust port: every stage in
+# fleasion-rs/scripts/verify.sh runs here, so the darwin test binaries execute
+# on a real x86_64 Mac instead of only being compiled on Linux.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'fleasion-rs/**'
+      - '.github/workflows/rust-verify.yml'
+  pull_request:
+    paths:
+      - 'fleasion-rs/**'
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux build host (fmt, clippy, check, tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install clippy and the macOS target
+        run: |
+          rustup component add clippy
+          rustup target add x86_64-apple-darwin
+
+      - name: Verify
+        run: bash fleasion-rs/scripts/verify.sh
+
+      - name: Upload verification logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-verify-linux
+          path: fleasion-rs/target/verify
+          if-no-files-found: ignore
+          archive: false
+
+  macos:
+    name: macOS Intel (real darwin tests)
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '10.15'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install clippy and the Linux target
+        run: |
+          rustup component add clippy
+          rustup target add x86_64-unknown-linux-gnu
+
+      - name: Verify
+        run: bash fleasion-rs/scripts/verify.sh
+
+      - name: Upload verification logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-verify-macos
+          path: fleasion-rs/target/verify
+          if-no-files-found: ignore
+          archive: false

@@ -12,7 +12,7 @@ default-members = ["crates/fleasion"]
 [workspace.package]
 version = "0.1.10"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 authors = ["Fleasion contributors", "Fleasion Rust port"]
 repository = "https://github.com/Vexa1/Fleasion-Rewrite"
 

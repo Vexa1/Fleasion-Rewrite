@@ -505,9 +505,7 @@ impl CertificateAuthority {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path
-                .extension()
-                .map_or(true, |extension| extension != "crt")
+            if path.extension().is_none_or(|extension| extension != "crt")
                 || path == self.certificate_path()
             {
                 continue;
@@ -1270,7 +1268,7 @@ fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, String> {
     for extension in cert.extensions() {
         match extension.parsed_extension() {
             ParsedExtension::SubjectKeyIdentifier(identifier) => {
-                key_id = identifier.0.iter().copied().collect();
+                key_id = identifier.0.to_vec();
             }
             ParsedExtension::AuthorityKeyIdentifier(identifier) => {
                 if let Some(bytes) = &identifier.key_identifier {
@@ -1319,7 +1317,7 @@ pub fn describe_certificate(der: &[u8]) -> Vec<String> {
     let algorithm_oid = cert.signature_algorithm.algorithm.to_id_string();
     let key_oid = cert.public_key().algorithm.algorithm.to_id_string();
     let key_bits =
-        RsaPublicKey::from_public_key_der(&cert.public_key().raw).map_or(0, |key| key.n().bits());
+        RsaPublicKey::from_public_key_der(cert.public_key().raw).map_or(0, |key| key.n().bits());
     let public_key = if key_bits > 0 {
         format!("RSA {key_bits} bits")
     } else {
@@ -1890,14 +1888,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let ca = open_ca(dir.path());
         assert_eq!(
-            decode_pem(&ca.certificate_pem()).expect("pem"),
+            decode_pem(ca.certificate_pem()).expect("pem"),
             ca.certificate_der()
         );
         assert!(ca.certificate_pem().ends_with('\n'));
 
         let leaf = ca.leaf_for_host("gamejoin.roblox.com").expect("leaf");
         assert_eq!(
-            decode_pem(&leaf.certificate_pem()).expect("pem"),
+            decode_pem(leaf.certificate_pem()).expect("pem"),
             leaf.certificate_der()
         );
         assert!(!leaf.private_key_der().is_empty());

@@ -114,7 +114,7 @@ impl TrayUi {
     pub fn new(settings: &Settings, configs: &[(String, bool)]) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
-            return macos::TrayInner::new(settings, configs).map(|inner| Self { inner });
+            macos::TrayInner::new(settings, configs).map(|inner| Self { inner })
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -128,7 +128,7 @@ impl TrayUi {
     pub fn action_for(&self, id: &str) -> Option<TrayAction> {
         #[cfg(target_os = "macos")]
         {
-            return self.inner.action_for(id);
+            self.inner.action_for(id)
         }
         #[cfg(not(target_os = "macos"))]
         {

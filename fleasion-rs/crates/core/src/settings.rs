@@ -464,7 +464,7 @@ impl Settings {
     /// Language code.
     #[must_use]
     pub fn language(&self) -> String {
-        appearance::normalize_language(&str_value(self.get("language"), "en"))
+        appearance::normalize_language(str_value(self.get("language"), "en"))
     }
 
     /// Persist a language code.
@@ -1201,7 +1201,7 @@ fn normalize_folders(value: Option<&Value>) -> JsonObject {
                 continue;
             };
             let name = raw_name.trim().to_owned();
-            if name.is_empty() || assigned.iter().any(|seen| *seen == name) {
+            if name.is_empty() || assigned.contains(&name) {
                 continue;
             }
             assigned.push(name.clone());
@@ -1504,7 +1504,7 @@ mod tests {
         let path = sample(dir.path().join("settings.json"), "garbage");
         Settings::reset(&path).expect("reset");
         let reloaded = Settings::open(path).expect("reload").settings;
-        assert!(reloaded.proxy_features_enabled() == false || cfg!(not(target_os = "macos")));
+        assert!(!reloaded.proxy_features_enabled() || cfg!(not(target_os = "macos")));
     }
 
     #[test]

@@ -259,7 +259,7 @@ impl UsernameSpoofer {
         let payload = value.as_object()?.clone();
         let mut object = Value::Object(payload);
         let changed = set_game_creator_fields(&mut object, user_id);
-        if changed <= 0 {
+        if changed == 0 {
             return None;
         }
         to_compact_json(&object)

@@ -216,7 +216,6 @@ pub fn section<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui
 }
 
 /// Accent button for the one main action of a view.
-#[must_use]
 pub fn primary_button(text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.into()).strong().color(Color32::WHITE))
         .fill(ACCENT)
@@ -224,7 +223,6 @@ pub fn primary_button(text: impl Into<String>) -> egui::Button<'static> {
 }
 
 /// Neutral button for secondary actions.
-#[must_use]
 pub fn secondary_button(text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.into()).color(TEXT))
         .fill(BUTTON_FILL)
@@ -232,7 +230,6 @@ pub fn secondary_button(text: impl Into<String>) -> egui::Button<'static> {
 }
 
 /// Red button for destructive actions.
-#[must_use]
 pub fn danger_button(text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.into()).color(ERROR_TEXT))
         .fill(ERROR_BG)

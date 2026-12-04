@@ -351,7 +351,7 @@ pub fn installed_binary(
     if !pin.available() {
         return None;
     }
-    let arch = arch.map_or_else(|| host_arch().ok(), |value| Some(value))?;
+    let arch = arch.map_or_else(|| host_arch().ok(), Some)?;
     let root = install_root(pin, config_root);
     validated_manifest(&root, pin, arch).ok()
 }
@@ -1075,11 +1075,11 @@ impl MemoryChannel {
 
 fn hex_decode(value: &str) -> Option<Vec<u8>> {
     let bytes = value.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut output = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
         output.push(u8::try_from(high * 16 + low).ok()?);

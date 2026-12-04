@@ -90,11 +90,9 @@ pub fn appleblox_mod_backup_resource_dirs() -> Vec<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(crate::appleblox_data_dir);
-    let backup = if data_dir == crate::appleblox_data_dir() {
-        data_dir.join("cache").join("mods").join("Resources")
-    } else {
-        data_dir.join("cache").join("mods").join("Resources")
-    };
+    // `data_dir` is already the override when one is set, so the snapshot is
+    // always its `cache/mods/Resources` child.
+    let backup = data_dir.join("cache").join("mods").join("Resources");
     if is_roblox_resources_dir(&backup) {
         vec![backup]
     } else {
@@ -107,10 +105,9 @@ pub fn appleblox_mod_backup_resource_dirs() -> Vec<PathBuf> {
 pub fn froststrap_mod_backup_resource_dirs() -> Vec<PathBuf> {
     let root = crate::froststrap_versions_dir()
         .parent()
-        .map_or_else(
-            || crate::froststrap_versions_dir(),
-            |parent| parent.to_path_buf(),
-        )
+        .map_or_else(crate::froststrap_versions_dir, |parent| {
+            parent.to_path_buf()
+        })
         .join("ModBackup");
     let Ok(entries) = fs::read_dir(&root) else {
         return Vec::new();
@@ -591,7 +588,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let resources = install(dir.path(), "Roblox.app", ROBLOX_PROCESS);
         let store = RobloxDirStore::at_file(dir.path().join("roblox_dirs.json"));
-        store.save(&[resources.clone()]).expect("save");
+        store.save(std::slice::from_ref(&resources)).expect("save");
 
         let merged = find_managed_resource_dirs_with(&store);
         assert!(merged.iter().any(|path| path == &resources));

@@ -859,7 +859,7 @@ fn newest_log(folder: &Path, accept: impl Fn(&str) -> bool) -> Option<PathBuf> {
             continue;
         }
         let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if best.as_ref().map_or(true, |(newest, _)| modified > *newest) {
+        if best.as_ref().is_none_or(|(newest, _)| modified > *newest) {
             best = Some((modified, entry.path()));
         }
     }

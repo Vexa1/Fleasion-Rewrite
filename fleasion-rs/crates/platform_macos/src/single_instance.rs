@@ -682,10 +682,7 @@ pub fn write_restart_marker(dir: &Path, token: &str, phase: &str, value: u32) ->
     let Ok(mut file) = created else {
         return false;
     };
-    if file.write_all(value.to_string().as_bytes()).is_err() || file.sync_all().is_err() {
-        return false;
-    }
-    true
+    !(file.write_all(value.to_string().as_bytes()).is_err() || file.sync_all().is_err())
 }
 
 /// Read a marker's positive integer value.
@@ -1191,12 +1188,9 @@ mod tests {
 
         assert!(write_restart_marker(dir.path(), &token, "abort", 7));
         cleanup_restart_handoff(dir.path(), &token, true);
-        assert!(
-            restart_handoff_path(dir.path(), &token, "prepared")
-                .unwrap()
-                .exists()
-                == false
-        );
+        assert!(!restart_handoff_path(dir.path(), &token, "prepared")
+            .unwrap()
+            .exists());
         assert!(restart_handoff_path(dir.path(), &token, "abort")
             .unwrap()
             .exists());

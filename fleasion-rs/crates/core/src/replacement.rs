@@ -311,7 +311,7 @@ pub fn animation_type_keys() -> BTreeSet<i64> {
         "moodanimation",
     ]
     .into_iter()
-    .filter_map(|name| asset_type_id(name))
+    .filter_map(asset_type_id)
     .collect()
 }
 
@@ -874,12 +874,12 @@ mod tests {
         assert_eq!(config_asset_parts("/stick.obj"), None);
         assert_eq!(config_asset_parts("stick.obj"), None);
         assert_eq!(config_asset_parts("//server/share.obj"), None);
-        let deepest = format!("/{}", vec!["a"; 11].join("/"));
+        let deepest = format!("/{}", ["a"; 11].join("/"));
         assert!(
             config_asset_parts(&deepest).is_some(),
             "ten folders are allowed"
         );
-        let too_deep = format!("/{}", vec!["a"; 12].join("/"));
+        let too_deep = format!("/{}", ["a"; 12].join("/"));
         assert_eq!(config_asset_parts(&too_deep), None);
     }
 

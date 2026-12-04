@@ -489,17 +489,31 @@ fn system_report_lines() -> Vec<String> {
     )]
 }
 
-/// One block a person can read without anything else attached
-fn diagnostic_report(
-    system_lines: &[String],
-    roblox_lines: &[String],
-    security_lines: &[String],
-    experiment_lines: &[String],
-    proxy_line: &str,
-    routing: &str,
-    settings_json: &str,
-    log_text: &str,
-) -> String {
+/// Everything a diagnostic report is assembled from.
+#[derive(Clone, Copy)]
+struct DiagnosticInputs<'a> {
+    system_lines: &'a [String],
+    roblox_lines: &'a [String],
+    security_lines: &'a [String],
+    experiment_lines: &'a [String],
+    proxy_line: &'a str,
+    routing: &'a str,
+    settings_json: &'a str,
+    log_text: &'a str,
+}
+
+/// One block a person can read without anything else attached.
+fn diagnostic_report(input: &DiagnosticInputs<'_>) -> String {
+    let DiagnosticInputs {
+        system_lines,
+        roblox_lines,
+        security_lines,
+        experiment_lines,
+        proxy_line,
+        routing,
+        settings_json,
+        log_text,
+    } = *input;
     let generated = fleasion_core::logging::utc_parts(std::time::SystemTime::now()).format_ms();
     let profile = if cfg!(debug_assertions) {
         "debug"
@@ -779,7 +793,17 @@ impl FleasionApp {
     /// Build the dashboard, load settings and spawn the proxy worker.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
-        theme::install(&cc.egui_ctx);
+        Self::with_context(&cc.egui_ctx, start_hidden)
+    }
+
+    /// Build the dashboard around an existing egui context.
+    ///
+    /// [`Self::new`] needs eframe's creation context only for its `egui_ctx`;
+    /// taking the context directly lets the headless layout tests in this file
+    /// drive the real dashboard without a window, a GPU or a display.
+    #[must_use]
+    pub fn with_context(ctx: &egui::Context, start_hidden: bool) -> Self {
+        theme::install(ctx);
         let mut logs = VecDeque::new();
         let log_sink = logs::LogSink::open(&fleasion_core::paths::session_logs_dir());
         let log_path = log_sink.path().map(std::path::Path::to_path_buf);
@@ -797,7 +821,7 @@ impl FleasionApp {
         let log_buffer: Arc<Mutex<VecDeque<LogEntry>>> = Arc::new(Mutex::new(VecDeque::new()));
         let logger = {
             let buffer = Arc::clone(&log_buffer);
-            let repaint = cc.egui_ctx.clone();
+            let repaint = ctx.clone();
             let mut sink = log_sink;
             fleasion_core::logging::spawn_consumer(true, move |record| {
                 sink.write_record(&record);
@@ -815,8 +839,8 @@ impl FleasionApp {
         };
         fleasion_core::logging::install(logger);
         let (events_tx, events_rx) = std::sync::mpsc::channel();
-        tray::install_handlers(events_tx.clone(), cc.egui_ctx.clone());
-        hotkeys::install_handler(events_tx.clone(), cc.egui_ctx.clone());
+        tray::install_handlers(events_tx.clone(), ctx.clone());
+        hotkeys::install_handler(events_tx.clone(), ctx.clone());
         let settings = match Settings::open(settings_file()) {
             Ok(loaded) => loaded.settings,
             Err(error) => {
@@ -958,7 +982,7 @@ impl FleasionApp {
             #[cfg(target_os = "macos")]
             launch_settings_guard: None,
             #[cfg(target_os = "macos")]
-            app_ctx: cc.egui_ctx.clone(),
+            app_ctx: ctx.clone(),
             #[cfg(target_os = "macos")]
             roblox_ca_watcher: None,
             #[cfg(target_os = "macos")]
@@ -1142,16 +1166,17 @@ impl FleasionApp {
         // Never waits for the scan: it is the cached or partial result
         let security_lines = self.security_scan.report_lines();
         let experiment_lines = self.experiments.report_lines();
-        let report = diagnostic_report(
-            &system_lines,
-            &roblox_lines,
-            &security_lines,
-            &experiment_lines,
-            &proxy_line,
-            &routing,
-            &settings_json,
-            &self.full_log_text(),
-        );
+        let log_text = self.full_log_text();
+        let report = diagnostic_report(&DiagnosticInputs {
+            system_lines: &system_lines,
+            roblox_lines: &roblox_lines,
+            security_lines: &security_lines,
+            experiment_lines: &experiment_lines,
+            proxy_line: &proxy_line,
+            routing: &routing,
+            settings_json: &settings_json,
+            log_text: &log_text,
+        });
         let lines = report.lines().count();
         match clipboard::copy(&report) {
             Ok(method) => {
@@ -1690,7 +1715,7 @@ impl FleasionApp {
             InterceptTlsVersion::from_key(self.settings.intercept_tls_version());
         self.push_log(
             LogLevel::Info,
-            &format!(
+            format!(
                 "Intercepted connections use {}.",
                 intercept_tls_version.label()
             ),
@@ -3536,7 +3561,7 @@ impl FleasionApp {
             if let Err(error) = self.settings.set_intercept_tls_version(&selected) {
                 self.push_log(
                     LogLevel::Warn,
-                    &format!("Could not save the intercept TLS version: {error}"),
+                    format!("Could not save the intercept TLS version: {error}"),
                 );
             }
         }
@@ -5299,6 +5324,15 @@ impl eframe::App for FleasionApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        self.draw(ctx);
+    }
+}
+
+impl FleasionApp {
+    /// Everything that happens before a frame is drawn: drain the worker and
+    /// the log, run the deferred start-up work and remember the window.
+    fn poll(&mut self, ctx: &egui::Context) {
         self.drain_logs();
         for event in self.worker.poll() {
             self.handle_event(event);
@@ -5371,7 +5405,7 @@ impl eframe::App for FleasionApp {
 
         // Remembered for the next start; only a real move or resize updates it.
         if let Some(geometry) = viewport_geometry(ctx) {
-            let moved = self.window_rect.map_or(true, |old| {
+            let moved = self.window_rect.is_none_or(|old| {
                 (old[0] - geometry[0]).abs() > 0.5
                     || (old[1] - geometry[1]).abs() > 0.5
                     || (old[2] - geometry[2]).abs() > 0.5
@@ -5381,7 +5415,14 @@ impl eframe::App for FleasionApp {
                 self.window_rect = Some(geometry);
             }
         }
+    }
 
+    /// Draw the whole dashboard for one frame: the two top bars, the log at the
+    /// bottom and the tab page in whatever room is left.
+    ///
+    /// Split out of [`eframe::App::update`] so a test can draw a frame on a
+    /// headless [`egui::Context`] without an `eframe::Frame`.
+    fn draw(&mut self, ctx: &egui::Context) {
         // Panel order is what keeps the log out of the page: the two top bars,
         // then the log at the bottom, then the page filling whatever is left.
         // The log is never a SidePanel, and the CentralPanel is always last.
@@ -5562,16 +5603,16 @@ mod tests {
             "1. DFFlagHttpUseEmbeddedCaCerts=True -> TLS verification failed: no request"
                 .to_owned(),
         ];
-        let report = diagnostic_report(
-            &system,
-            &roblox_log,
-            &security,
-            &experiments,
-            "running on 127.0.0.1:51234",
-            "Env Proxy (env)",
-            "{\n  \"proxy_mode\": \"env\"\n}",
-            &log_text,
-        );
+        let report = diagnostic_report(&DiagnosticInputs {
+            system_lines: &system,
+            roblox_lines: &roblox_log,
+            security_lines: &security,
+            experiment_lines: &experiments,
+            proxy_line: "running on 127.0.0.1:51234",
+            routing: "Env Proxy (env)",
+            settings_json: "{\n  \"proxy_mode\": \"env\"\n}",
+            log_text: &log_text,
+        });
 
         let headers = [
             "Fleasion diagnostic report",
@@ -5632,5 +5673,301 @@ mod tests {
             reloaded.get("verbose_logging"),
             Some(&serde_json::json!(false))
         );
+    }
+}
+
+/// Headless layout tests: the real dashboard, drawn on a bare `egui::Context`.
+///
+/// The build VM has no display and no GPU, so this is how the frame itself is
+/// checked: egui runs the dashboard without a window, and the shapes it emits
+/// are measured instead of looked at. They cover the two layout failures seen
+/// on a real Mac — the log panel drawing as a narrow strip down the left edge
+/// instead of a bar across the bottom, and a tab drawing nothing at all — plus
+/// the 860x560 minimum the WebView-free window is designed around.
+#[cfg(test)]
+mod headless_ui {
+    use super::*;
+
+    /// The tests share the process-wide logger and env, so they take turns.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        match SERIAL.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// A dashboard on a headless context, at whatever size a frame asks for.
+    struct Headless {
+        app: Box<FleasionApp>,
+        ctx: egui::Context,
+    }
+
+    impl Headless {
+        /// Build one dashboard with its settings, configs and cache in a
+        /// throw-away home directory, so a test run never touches a profile.
+        fn new(name: &str) -> Self {
+            let home = std::env::temp_dir().join(format!(
+                "fleasion-headless-ui-{}-{name}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&home).expect("headless home");
+            std::env::set_var(fleasion_core::USER_HOME_ENV, &home);
+            let ctx = egui::Context::default();
+            let mut app = Box::new(FleasionApp::with_context(&ctx, false));
+            // A running dashboard always has rows in the log, and the panel sizes
+            // to its content, so seed the same rows here: the frame being measured
+            // must not depend on which test installed the process-wide logger
+            // first (only that one keeps the live buffer).
+            for index in 0..40 {
+                app.logs.push_back(LogEntry::new(
+                    LogLevel::Info,
+                    format!("headless log line {index}"),
+                ));
+            }
+            app.log_revision = 1;
+            Self { app, ctx }
+        }
+
+        /// Draw exactly one frame at this window size.
+        fn frame(&mut self, width: f32, height: f32) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            self.ctx.run(input, |ctx| app.draw(ctx))
+        }
+    }
+
+    /// Painted rectangles that use exactly this fill, as panel backgrounds do.
+    fn filled_rects(output: &egui::FullOutput, fill: Color32) -> Vec<egui::Rect> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One drawn text run: where it landed, what clipped it and what it says.
+    struct TextRun {
+        rect: egui::Rect,
+        clip: egui::Rect,
+        text: String,
+    }
+
+    fn text_runs(output: &egui::FullOutput) -> Vec<TextRun> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                Some(TextRun {
+                    rect: egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    clip: clipped.clip_rect,
+                    text: text.galley.text().to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    fn tallest(mut rects: Vec<egui::Rect>) -> Option<egui::Rect> {
+        rects.sort_by(|a, b| b.height().total_cmp(&a.height()));
+        rects.into_iter().next()
+    }
+
+    #[test]
+    fn log_panel_is_a_full_width_bar_at_the_bottom() {
+        let _guard = serial();
+        let mut headless = Headless::new("log");
+        for (width, height) in [
+            (860.0_f32, 560.0_f32),
+            (1024.0, 640.0),
+            (1100.0, 720.0),
+            (1440.0, 900.0),
+        ] {
+            let output = headless.frame(width, height);
+            let panels = filled_rects(&output, theme::BACKGROUND);
+            assert!(
+                panels.len() >= 3,
+                "{width}x{height}: only {} panel(s) were painted",
+                panels.len()
+            );
+            // A panel is never narrower than the window: the log is a bottom
+            // bar, so a strip down the left edge cannot be one of these.
+            for rect in &panels {
+                assert!(
+                    (rect.width() - width).abs() <= 1.0,
+                    "{width}x{height}: a panel is {} px wide, not the whole window ({rect:?})",
+                    rect.width()
+                );
+            }
+            let log = panels
+                .iter()
+                .copied()
+                .find(|rect| (rect.bottom() - height).abs() <= 1.0 && rect.height() > 1.0)
+                .unwrap_or_else(|| {
+                    panic!("{width}x{height}: nothing is painted against the bottom edge")
+                });
+            // With rows in it the bar keeps its designed height, and never more
+            // than the room the page can spare.
+            assert!(
+                (log.height() - LOG_DEFAULT_HEIGHT).abs() <= 1.0,
+                "{width}x{height}: the log bar is {} px tall, not {LOG_DEFAULT_HEIGHT}",
+                log.height()
+            );
+            assert!(
+                log.height() <= log_max_height(height) + 1.0,
+                "{width}x{height}: the log takes {} px and leaves the page nothing",
+                log.height()
+            );
+            // The page is the tallest panel above the log, and it keeps its room.
+            let page = tallest(
+                panels
+                    .iter()
+                    .copied()
+                    .filter(|rect| {
+                        rect.top() > TOP_BAR_HEIGHT
+                            && rect.height() > 1.0
+                            && rect.bottom() <= log.top() + 1.0
+                    })
+                    .collect(),
+            )
+            .unwrap_or_else(|| panic!("{width}x{height}: no page between the bars and the log"));
+            assert!(
+                page.height() >= CONTENT_MIN_HEIGHT - 1.0,
+                "{width}x{height}: the page keeps only {} px above the log",
+                page.height()
+            );
+            // The log bar draws its header, so it is not an empty strip either.
+            let runs = text_runs(&output);
+            assert!(
+                runs.iter().any(|run| run.text == "Log"),
+                "{width}x{height}: the log bar has no header"
+            );
+        }
+    }
+
+    #[test]
+    fn every_tab_draws_its_content_at_the_minimum_size() {
+        let _guard = serial();
+        let mut headless = Headless::new("tabs");
+        let expected = [
+            (DashboardTab::Replacer, "Replacement Profiles:"),
+            (DashboardTab::Scraper, "Total:"),
+            (DashboardTab::Modifications, "Fast Flags"),
+            (DashboardTab::SubplaceJoiner, "Recent PlaceIDs"),
+            (DashboardTab::Miscellaneous, "Reserved Server Rejoin"),
+            (DashboardTab::Proxy, "Routing"),
+            (DashboardTab::Settings, "Language"),
+        ];
+        for (tab, marker) in expected {
+            headless.app.tab = tab;
+            let output = headless.frame(860.0, 560.0);
+            let runs = text_runs(&output);
+            assert!(
+                runs.len() >= 8,
+                "{} drew only {} text run(s) at 860x560; the tab is blank",
+                tab.label(),
+                runs.len()
+            );
+            assert!(
+                runs.iter().any(|run| run.text.contains(marker)),
+                "{} does not draw {marker:?}; it drew {:?}",
+                tab.label(),
+                runs.iter()
+                    .take(24)
+                    .map(|run| &run.text)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn the_top_bars_never_clip_their_text() {
+        let _guard = serial();
+        let mut headless = Headless::new("bars");
+        for width in [860.0_f32, 1024.0, 1280.0] {
+            let output = headless.frame(width, 560.0);
+            let bar_bottom = TOP_BAR_HEIGHT + TAB_BAR_HEIGHT + TAB_BUTTON_HEIGHT + 6.0;
+            let mut checked = 0;
+            for run in text_runs(&output) {
+                if run.rect.top() < 0.5 || run.rect.bottom() > bar_bottom + 0.5 {
+                    continue;
+                }
+                checked += 1;
+                assert!(
+                    run.clip.contains_rect(run.rect.expand(0.5)),
+                    "{width}x560: {:?} at {:?} is clipped to {:?}",
+                    run.text,
+                    run.rect,
+                    run.clip
+                );
+            }
+            assert!(
+                checked >= 8,
+                "{width}x560: only {checked} text run(s) in the top bars"
+            );
+        }
+    }
+
+    /// Not an assertion: prints the measured frame so a run can be read.
+    #[test]
+    fn report_frame_measurements() {
+        let _guard = serial();
+        let mut headless = Headless::new("report");
+        for (width, height) in [(860.0_f32, 560.0_f32), (1100.0, 720.0)] {
+            let output = headless.frame(width, height);
+            let panels: Vec<String> = filled_rects(&output, theme::BACKGROUND)
+                .iter()
+                .map(|rect| {
+                    format!(
+                        "({:.0},{:.0})-({:.0},{:.0})",
+                        rect.left(),
+                        rect.top(),
+                        rect.right(),
+                        rect.bottom()
+                    )
+                })
+                .collect();
+            let runs = text_runs(&output);
+            let clipped = runs
+                .iter()
+                .filter(|run| !run.clip.contains_rect(run.rect.expand(0.5)))
+                .count();
+            eprintln!(
+                "{width}x{height}: panels {panels:?}; {} text runs, {clipped} clipped",
+                runs.len()
+            );
+        }
+        for tab in DashboardTab::all() {
+            headless.app.tab = tab;
+            let output = headless.frame(860.0, 560.0);
+            let runs = text_runs(&output);
+            let page_bottom = filled_rects(&output, theme::BACKGROUND)
+                .iter()
+                .copied()
+                .filter(|rect| rect.bottom() < 560.0)
+                .map(|rect| rect.bottom())
+                .fold(0.0_f32, f32::max);
+            let in_page = runs
+                .iter()
+                .filter(|run| run.rect.top() >= page_bottom)
+                .count();
+            eprintln!(
+                "{:<16} {} text runs ({} below the bars)",
+                tab.label(),
+                runs.len(),
+                in_page
+            );
+        }
     }
 }

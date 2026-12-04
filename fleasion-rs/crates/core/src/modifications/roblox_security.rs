@@ -174,7 +174,7 @@ pub fn candidate_names(bytes: &[u8]) -> BTreeSet<String> {
         match (is_name, start) {
             (true, None) => start = Some(index),
             (false, Some(begin)) => {
-                if let Some(name) = std::str::from_utf8(&bytes[begin..index]).ok() {
+                if let Ok(name) = std::str::from_utf8(&bytes[begin..index]) {
                     if (name.starts_with("DFFlag") || name.starts_with("FFlag"))
                         && name.len() >= 8
                         && name.len() <= 96
