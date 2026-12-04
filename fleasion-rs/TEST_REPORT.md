@@ -54,8 +54,8 @@ Run on `36d17ee`: <https://github.com/Vexa1/Fleasion-Rewrite/actions/runs/473378
 | `fmt` | PASS | 0 s |
 | `clippy` | PASS (0 warnings, `-D warnings`) | 3 s |
 | `check` | PASS | 4 s |
-| `test` | PASS — 650 passed, 0 failed, 1 ignored | 35 s |
-| `ui` | PASS — 5 headless tests | 11 s |
+| `test` | PASS — 652 passed, 0 failed, 1 ignored | 26 s |
+| `ui` | PASS — 5 headless tests | 0 s |
 
 The one ignored test is the `logging::flog` documentation example, which was
 already `ignore`d before this work. `cargo test --workspace` also compiles and
@@ -113,7 +113,8 @@ The fixes then ran on the runner (`36d17ee`), and every stage passes there:
 | `test` | PASS — 650 passed, 0 failed, 1 ignored, darwin binaries | 764 s |
 | `ui` | PASS — 5 headless tests, darwin binaries | 148 s |
 
-That is the same 650/0/1 the Linux VM reports, on real macOS test binaries: the
+That is the same 650/0/1 the Linux VM reported at the time, on real macOS test
+binaries: the
 platform-specific code (`platform_macos`, the keychain, `security(1)` argument
 building, the AppleBlox discovery paths, the certificate reset's command lines)
 is compiled and its tests executed. The one ignored test is the same
@@ -219,6 +220,25 @@ macOS runner could see, because the code they are in is compiled only there:
   full path on hover (CA directory, settings file, config and cache
   directories). The headless home is a deliberately deep path so this is drawn
   on every run, and the per-tab test fails any page wider than the window.
+- **The helper's control socket could throw away its own reply.** A later
+  run failed `root_helper::tests::control_rejects_a_wrong_token` with
+  `Os { code: 54, kind: ConnectionReset }` on a test that had passed before: the
+  helper writes the reply and drops the socket immediately, and a socket closed
+  while it still holds unread data is reset, which discards the reply (`code 54`
+  is `ECONNRESET`; a second run of the same commit passed). The fix is in the
+  protocol, not the test: the helper now flushes the reply, half-closes, and
+  drains what the client still had in flight before the socket goes, and the
+  client half-closes after the request and retries once when a connection is
+  reset before any byte of the reply arrives. Two tests cover it —
+  `control_reply_is_delivered_and_the_close_is_clean` sends 64 wrong-token
+  requests and reads each reply to EOF, and `control_client_retries_a_lost_reply`
+  serves the first connection no reply at all and requires the second to
+  arrive. Disabling the retry makes the second test fail
+  (`a reply after one retry: "control read failed: the helper closed without a
+  reply"`), so it guards the behaviour it names. Whether the reset seen on the
+  runner is exactly the close race described here was not proven: what the log
+  shows is the client-side `ECONNRESET`, and the close semantics are what the
+  fix changes.
 - `every_tab_draws_its_content_at_the_minimum_size` asked for a label far down
   each page, which egui culls once it falls below the fold; on macOS the
   two-row strip left 30 px less page and the assertion failed on a correct tab.
@@ -254,7 +274,9 @@ macOS runner could see, because the code they are in is compiled only there:
   this lockfile. No dependency was upgraded.
 
 No test was deleted, skipped, weakened or marked `ignore`; no lint suppression
-was added; no assertion was relaxed to make a stage pass.
+was added; no assertion was relaxed to make a stage pass. The per-tab assertion
+described above is the one that changed, and it still fails the blank-tab
+mutation.
 
 ## Known unresolved bug, deliberately untouched
 

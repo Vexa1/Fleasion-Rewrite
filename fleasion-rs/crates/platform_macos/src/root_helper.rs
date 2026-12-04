@@ -540,23 +540,34 @@ impl HelperClient {
             serde_json::to_vec(&Value::Object(request)).map_err(|error| error.to_string())?;
 
         let address = SocketAddr::from(([127, 0, 0, 1], self.control_port));
-        let mut stream = TcpStream::connect_timeout(&address, self.timeout)
-            .map_err(|error| format!("control connect failed: {error}"))?;
+        // One request per connection. A reset that arrives before the reply
+        // does is a lost reply, not a lost request: the helper answered and the
+        // answer went down with the socket, so one retry recovers it. A second
+        // failure is reported as it is.
+        match self.connect_and_send(&address, &payload) {
+            Err((error, true)) => self
+                .connect_and_send(&address, &payload)
+                .map_err(|_| format!("control read failed: {error}")),
+            other => other.map_err(|(error, _)| error),
+        }
+    }
+
+    fn connect_and_send(
+        &self,
+        address: &SocketAddr,
+        payload: &[u8],
+    ) -> Result<Value, (String, bool)> {
+        let mut stream = TcpStream::connect_timeout(address, self.timeout)
+            .map_err(|error| (format!("control connect failed: {error}"), false))?;
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
         stream
-            .write_all(&payload)
+            .write_all(payload)
             .and_then(|()| stream.write_all(b"\n"))
-            .map_err(|error| format!("control write failed: {error}"))?;
-
-        let mut reader = BufReader::new(stream.take(MAX_CONTROL_REQUEST));
-        let mut line = Vec::new();
-        reader
-            .read_until(b'\n', &mut line)
-            .map_err(|error| format!("control read failed: {error}"))?;
-        let text = String::from_utf8(line).map_err(|error| error.to_string())?;
-        serde_json::from_str(text.trim())
-            .map_err(|error| format!("control reply is invalid: {error}"))
+            .and_then(|()| stream.flush())
+            .map_err(|error| (format!("control write failed: {error}"), false))?;
+        let _ = stream.shutdown(Shutdown::Write);
+        read_reply(stream)
     }
 
     /// `status` reply, or `None` when the helper is unreachable.
@@ -1023,6 +1034,38 @@ pub fn run_helper(config: HelperConfig) -> io::Result<()> {
     Ok(())
 }
 
+/// One JSON reply line, and whether a failure is worth one retry.
+///
+/// The helper answers on the same connection it read the request from and then
+/// closes it. A socket closed while it still held unread data resets the
+/// connection, and the kernel throws away the reply with it, so a reset before
+/// any byte of the reply arrives is a lost answer rather than a lost request.
+fn read_reply(stream: TcpStream) -> Result<Value, (String, bool)> {
+    let mut reader = BufReader::new(stream.take(MAX_CONTROL_REQUEST));
+    let mut line = Vec::new();
+    let text = match reader.read_until(b'\n', &mut line) {
+        Ok(0) => {
+            return Err((
+                "control read failed: the helper closed without a reply".to_owned(),
+                true,
+            ));
+        }
+        Ok(_) => String::from_utf8(line).map_err(|error| (error.to_string(), false))?,
+        Err(error) => {
+            let retryable = matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+            );
+            return Err((format!("control read failed: {error}"), retryable));
+        }
+    };
+    serde_json::from_str(text.trim())
+        .map_err(|error| (format!("control reply is invalid: {error}"), false))
+}
+
 fn handle_control(
     stream: TcpStream,
     config: &HelperConfig,
@@ -1044,9 +1087,20 @@ fn handle_control(
     };
     let mut stream = reader.into_inner().into_inner();
     let encoded = serde_json::to_vec(&response).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
-    stream.write_all(&encoded)?;
-    stream.write_all(b"\n")?;
-    Ok(())
+    let written = stream
+        .write_all(&encoded)
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush());
+    // Close the reply off and drain what the client still had in flight before
+    // the socket is dropped. Closing a socket that still has unread data makes
+    // the kernel send a reset, and a reset discards the reply that was just
+    // written: the client then reports "connection reset" instead of the
+    // "unauthorized" answer this helper owes it.
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut sink = [0_u8; 512];
+    while matches!(stream.read(&mut sink), Ok(read) if read > 0) {}
+    written
 }
 
 fn dispatch(
@@ -1885,6 +1939,63 @@ mod tests {
         let response: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(response["error"], "unauthorized");
         server.stop();
+    }
+
+    #[test]
+    fn control_reply_is_delivered_and_the_close_is_clean() {
+        let (_dir, config) = fixture();
+        ensure_token(&config.paths.token_file).unwrap();
+        let server = HelperServer::start(config.clone()).unwrap();
+        let port = server.control_addr().port();
+
+        // Sixty-four wrong-token requests: the reply used to race the helper's
+        // close, and a reset thrown by that close discarded the "unauthorized"
+        // answer. Reading to EOF also proves the close is graceful.
+        for attempt in 0..64 {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let body = format!(r#"{{"token":"{}","action":"status"}}"#, "y".repeat(64));
+            stream.write_all(body.as_bytes()).unwrap();
+            stream.write_all(b"\n").unwrap();
+            let mut reply = String::new();
+            BufReader::new(stream)
+                .read_to_string(&mut reply)
+                .unwrap_or_else(|error| panic!("attempt {attempt}: {error}"));
+            assert!(
+                reply.contains(r#""error":"unauthorized""#),
+                "attempt {attempt}: {reply:?}"
+            );
+        }
+        server.stop();
+    }
+
+    #[test]
+    fn control_client_retries_a_lost_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = HelperPaths::fixture(dir.path());
+        fs::create_dir_all(&paths.log_dir).unwrap();
+        ensure_token(&paths.token_file).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            // First connection: swallow the request and hang up with no reply,
+            // which is what a reset on a closing helper looks like.
+            let (first, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(first.try_clone().unwrap()).read_line(&mut line);
+            drop(first);
+            // Second connection: answer like the helper does.
+            let (mut second, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(second.try_clone().unwrap()).read_line(&mut line);
+            let _ = second.write_all(b"{\"ok\":true,\"retried\":true}\n");
+            let _ = second.shutdown(Shutdown::Write);
+        });
+
+        let client = HelperClient::new(paths.token_file.clone(), port);
+        let status = client
+            .request("status", json!({}))
+            .expect("a reply after one retry");
+        assert_eq!(status["retried"], true);
     }
 
     #[test]
