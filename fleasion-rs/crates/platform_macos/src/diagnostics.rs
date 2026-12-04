@@ -34,6 +34,38 @@ pub const CA_AUDIT_HEADER: &str = "CA audit";
 pub const SYSTEM_REPORT_HEADER: &str = "System report";
 /// Header printed before the Roblox log block.
 pub const ROBLOX_LOG_HEADER: &str = "Roblox Player log";
+/// Header printed before the Roblox certificate-flag block.
+pub const ROBLOX_SECURITY_HEADER: &str = "Roblox certificate flags";
+
+/// The installed Player executable whose FastFlags are inspected.
+#[must_use]
+pub fn roblox_player_executable() -> Option<PathBuf> {
+    let path = PathBuf::from(crate::direct_launch::ROBLOX_PLAYER_BINARY);
+    path.is_file().then_some(path)
+}
+
+/// Certificate/TLS FastFlags and literals in the installed Player.
+///
+/// The static decoder reads a few hundred megabytes, so the block is produced
+/// once per process and then reused by the log and the copied report.
+pub fn roblox_security_lines() -> Vec<String> {
+    static LINES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LINES
+        .get_or_init(|| {
+            let Some(executable) = roblox_player_executable() else {
+                let line = format!(
+                    "No Roblox Player was found at {}.",
+                    crate::direct_launch::ROBLOX_PLAYER_BINARY
+                );
+                flog!(warn, Cert, "Roblox certificate scan: {line}");
+                return vec![line];
+            };
+            let scan = fleasion_core::modifications::roblox_security::scan(&executable);
+            scan.log();
+            scan.report_lines()
+        })
+        .clone()
+}
 
 /// How many `pgrep` lines the system report keeps.
 pub const PROCESS_LINE_LIMIT: usize = 20;

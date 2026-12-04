@@ -210,6 +210,15 @@ impl LogEntry {
 fn log_ca_audit() {
     let lines = fleasion_platform_macos::diagnostics::ca_audit();
     fleasion_core::flog!(debug, Cert, "CA audit returned {} line(s)", lines.len());
+    // The certificate/TLS FastFlags of the installed build, so the verbose log
+    // and the copied report answer "which knobs does this client have"
+    let security = roblox_security_lines();
+    fleasion_core::flog!(
+        debug,
+        Cert,
+        "Roblox certificate scan returned {} line(s)",
+        security.len()
+    );
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -226,6 +235,17 @@ fn roblox_log_lines() -> Vec<String> {
 #[cfg(not(target_os = "macos"))]
 fn roblox_log_lines() -> Vec<String> {
     vec!["Roblox logs are only read on macOS.".to_owned()]
+}
+
+/// Certificate/TLS FastFlags and literals of the installed Player, for the report
+#[cfg(target_os = "macos")]
+fn roblox_security_lines() -> Vec<String> {
+    fleasion_platform_macos::diagnostics::roblox_security_lines()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn roblox_security_lines() -> Vec<String> {
+    vec!["The Roblox FastFlag scan is only available in the macOS build.".to_owned()]
 }
 
 /// System facts for the diagnostic report
@@ -247,6 +267,7 @@ fn system_report_lines() -> Vec<String> {
 fn diagnostic_report(
     system_lines: &[String],
     roblox_lines: &[String],
+    security_lines: &[String],
     proxy_line: &str,
     routing: &str,
     settings_json: &str,
@@ -282,6 +303,10 @@ fn diagnostic_report(
         report.push_str("  (no Roblox log was found)\n");
     }
     for line in roblox_lines {
+        report.push_str(&format!("  {line}\n"));
+    }
+    report.push_str("\nRoblox certificate flags\n");
+    for line in security_lines {
         report.push_str(&format!("  {line}\n"));
     }
     report.push_str("\nSettings (redacted)\n");
@@ -794,9 +819,11 @@ impl FleasionApp {
         };
         let system_lines = system_report_lines();
         let roblox_lines = roblox_log_lines();
+        let security_lines = roblox_security_lines();
         let report = diagnostic_report(
             &system_lines,
             &roblox_lines,
+            &security_lines,
             &proxy_line,
             &routing,
             &settings_json,
@@ -3932,9 +3959,14 @@ mod tests {
             "Folder: /Users/me/Library/Logs/Roblox".to_owned(),
             "Error fetch flag exception: HttpError: TlsVerificationFail".to_owned(),
         ];
+        let security = vec![
+            "Player: /Applications/Roblox.app/Contents/MacOS/RobloxPlayer".to_owned(),
+            "  DFFlagHttpUseEmbeddedCaCerts: present in this binary".to_owned(),
+        ];
         let report = diagnostic_report(
             &system,
             &roblox_log,
+            &security,
             "running on 127.0.0.1:51234",
             "Env Proxy (env)",
             "{\n  \"proxy_mode\": \"env\"\n}",
@@ -3947,6 +3979,7 @@ mod tests {
             "System\n",
             "Proxy\n",
             "Roblox Player log\n",
+            "Roblox certificate flags\n",
             "Settings (redacted)",
             "Recent log (last 300 lines)",
         ];

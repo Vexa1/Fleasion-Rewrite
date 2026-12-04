@@ -15,6 +15,7 @@ pub mod fflag_static;
 pub mod font_utils;
 pub mod global_settings;
 pub mod presets;
+pub mod roblox_security;
 pub mod stash;
 
 use std::collections::BTreeSet;

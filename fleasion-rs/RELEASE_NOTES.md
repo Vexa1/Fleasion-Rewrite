@@ -1,4 +1,30 @@
-# Fleasion Rust v0.1.5
+# Fleasion Rust v0.1.6
+
+## What's new in 0.1.6
+
+This release makes the diagnostics say what this Player build actually contains,
+and keeps every generated certificate inside its issuer's validity window.
+
+- **The report now lists the Player's certificate FastFlags.** At start-up the
+  app scans the installed
+  `/Applications/Roblox.app/Contents/MacOS/RobloxPlayer` with the ported Mach-O
+  static decoder and keeps every registration whose name contains `Cert`, `Ca`,
+  `Tls`, `Ssl`, `Pin`, `Verify`, `Curl`, `Embedded`, `Trust` or `Http`. It states
+  whether `DFFlagHttpUseEmbeddedCaCerts` exists in that build, and searches the
+  same bytes for `cacert.pem`, `ssl/`, `pinned`, `PINNEDPUBLICKEY`, `pin-sha256`
+  and similar, with hit counts and short contexts. The full list goes to the
+  verbose log; the new "Roblox certificate flags" section carries it into
+  "Copy diagnostic report".
+- **A root is backdated a day and leaves stay inside it.** The CA's `notBefore`
+  is now one day in the past instead of five minutes, and each leaf's validity
+  is clamped to the CA's window, so a leaf can neither start before its issuer
+  nor outlive it. Apple's 398-day rule is still respected (leaves ask for 397).
+- **Splice routing is not ported.** The pinned Rosemary runtime declares macOS
+  26.5 for its own binary and 12.0 for MoltenVK, so Python's managed
+  Rosemary-plus-splice path cannot load on macOS 10.15.8. `ROUTING2.md` records
+  the parsed evidence and the options that remain; no FastFlag was changed and
+  no pinning experiment was possible, because the Player binary is not present
+  on the build host.
 
 ## What's new in 0.1.5
 

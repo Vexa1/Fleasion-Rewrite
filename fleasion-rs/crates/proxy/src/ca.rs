@@ -16,10 +16,10 @@
 //!   `cryptography`'s `TraditionalOpenSSL` format writes.
 //! * `CN=Fleasion Proxy CA, O=Fleasion`, critical `basicConstraints`,
 //!   critical `keyUsage`, a SHA-1 subject key identifier over the DER-encoded
-//!   SubjectPublicKeyInfo, 3650 CA days and a five-minute backdated CA
-//!   `notBefore`.
-//! * Leaves whose validity is at most 397 days: one day of backdating plus 396
-//!   days ahead. Apple's TLS policy, which Roblox's Security framework applies,
+//!   SubjectPublicKeyInfo, 3650 CA days and a one-day-backdated CA `notBefore`.
+//! * Leaves whose validity is at most 397 days and always sits inside the CA's
+//!   own window: a leaf starts one day back but never before the CA, and never
+//!   ends after the CA. Apple's TLS policy, which Roblox's Security framework applies,
 //!   rejects a server certificate whose `notAfter - notBefore` exceeds 398 days,
 //!   so the span is kept a day under that limit. Python's 825-day leaves are
 //!   what this replaces.
@@ -88,8 +88,11 @@ pub const LEAF_CERT_VALIDITY_DAYS: i64 = 397;
 pub const LEAF_NOT_VALID_BEFORE_DAYS: i64 = 1;
 /// A leaf with less time than this left is regenerated.
 pub const LEAF_MIN_REMAINING_DAYS: i64 = 7;
-/// The CA starts slightly in the past so a slow clock cannot reject it.
-pub const NOT_VALID_BEFORE_SKEW_MINUTES: i64 = 5;
+/// How far in the past a CA starts, in days.
+///
+/// A root is backdated by the same day a leaf is, so a fresh leaf still starts
+/// on or after the CA's own `notBefore` instead of outside it.
+pub const CA_NOT_VALID_BEFORE_DAYS: i64 = 1;
 /// Key size for the CA and every leaf, matching Python's `rsa.generate_private_key`.
 pub const RSA_KEY_BITS: usize = 2048;
 
@@ -263,6 +266,10 @@ pub struct CertificateAuthority {
     ca_public_key_fingerprint: String,
     /// SHA-256 of the private key's public half, encoded the same way.
     signing_key_fingerprint: String,
+    /// The CA's own `notBefore`, in unix seconds.
+    valid_from: i64,
+    /// The CA's own `notAfter`, in unix seconds.
+    valid_until: i64,
     leaves: Mutex<HashMap<String, Arc<HostCertificate>>>,
 }
 
@@ -361,6 +368,18 @@ impl CertificateAuthority {
     #[must_use]
     pub fn signing_key_fingerprint(&self) -> &str {
         &self.signing_key_fingerprint
+    }
+
+    /// The CA's own `notBefore`, in unix seconds.
+    #[must_use]
+    pub fn valid_from(&self) -> i64 {
+        self.valid_from
+    }
+
+    /// The CA's own `notAfter`, in unix seconds.
+    #[must_use]
+    pub fn valid_until(&self) -> i64 {
+        self.valid_until
     }
 
     /// Whether the certificate and the private key carry the same public key.
@@ -708,6 +727,8 @@ impl CertificateAuthority {
             fingerprint: ca_fingerprint_value,
             ca_public_key_fingerprint: fingerprint_sha256_der(&parsed.spki_der),
             signing_key_fingerprint: fingerprint_sha256_der(&key_spki),
+            valid_from: parsed.not_before,
+            valid_until: parsed.not_after,
             leaves: Mutex::new(HashMap::new()),
         }))
     }
@@ -730,8 +751,12 @@ impl CertificateAuthority {
             name.push(DnType::OrganizationName, CA_ORGANIZATION);
             name
         };
-        params.not_before = now - Duration::minutes(NOT_VALID_BEFORE_SKEW_MINUTES);
-        params.not_after = now + Duration::days(CA_VALIDITY_DAYS);
+        // One day back, like a leaf: the CA must start no later than the leaf
+        // it signs, and a clock that is behind must not reject the root either.
+        let ca_not_before = now - Duration::days(CA_NOT_VALID_BEFORE_DAYS);
+        let ca_not_after = now + Duration::days(CA_VALIDITY_DAYS);
+        params.not_before = ca_not_before;
+        params.not_after = ca_not_after;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.serial_number = Some(random_serial());
         params.key_identifier_method =
@@ -778,6 +803,8 @@ impl CertificateAuthority {
             fingerprint: ca_fingerprint_value,
             ca_public_key_fingerprint: fingerprint_sha256_der(&parsed.spki_der),
             signing_key_fingerprint: fingerprint_sha256_der(&private_spki(&private)),
+            valid_from: ca_not_before.unix_timestamp(),
+            valid_until: ca_not_after.unix_timestamp(),
             leaves: Mutex::new(HashMap::new()),
         })
     }
@@ -898,10 +925,38 @@ impl CertificateAuthority {
             name
         };
         // One day back so a slow client clock accepts a fresh leaf, and a span
-        // of 397 days so the platform's 398-day limit is never reached
-        let not_before = now - Duration::days(LEAF_NOT_VALID_BEFORE_DAYS);
+        // of 397 days so the platform's 398-day limit is never reached. Both
+        // ends are clamped to the CA's own window: a leaf that starts before
+        // its issuer or outlives it is rejected by strict validators.
+        let desired_start = now - Duration::days(LEAF_NOT_VALID_BEFORE_DAYS);
+        let not_before = if desired_start.unix_timestamp() < self.valid_from {
+            OffsetDateTime::from_unix_timestamp(self.valid_from).unwrap_or(desired_start)
+        } else {
+            desired_start
+        };
+        let desired_end = not_before + Duration::days(LEAF_CERT_VALIDITY_DAYS);
+        let not_after = if desired_end.unix_timestamp() > self.valid_until {
+            OffsetDateTime::from_unix_timestamp(self.valid_until).unwrap_or(desired_end)
+        } else {
+            desired_end
+        };
+        if not_after <= not_before {
+            return Err(CaError::Certificate(format!(
+                "CA {} expires at {} and cannot issue a leaf for {host}",
+                self.fingerprint, self.valid_until
+            )));
+        }
+        fleasion_core::flog!(
+            debug,
+            Cert,
+            "Leaf window for {host}: {} to {} UTC, inside CA {} to {} UTC",
+            not_before.unix_timestamp(),
+            not_after.unix_timestamp(),
+            self.valid_from,
+            self.valid_until
+        );
         params.not_before = not_before;
-        params.not_after = not_before + Duration::days(LEAF_CERT_VALIDITY_DAYS);
+        params.not_after = not_after;
         // `ExplicitNoCa` makes rcgen emit `basicConstraints: CA=false` plus a
         // subject key identifier, matching the Python leaf certificates.
         params.is_ca = IsCa::ExplicitNoCa;
@@ -1717,6 +1772,32 @@ mod tests {
         let wildcard_parsed = parsed(&wildcard);
         assert_eq!(wildcard_parsed.dns_names, vec!["*.rbxcdn.com"]);
         assert!(wildcard_parsed.server_auth);
+    }
+
+    #[test]
+    fn leaf_validity_sits_inside_the_ca_window() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = open_ca(dir.path());
+        let now = current_unix_timestamp();
+        let ca_parsed = parse_certificate(ca.certificate_der()).expect("CA parses");
+        let ca_backdate = now - ca_parsed.not_before;
+        assert!(
+            (86_400 - 10..=86_400 + 60).contains(&ca_backdate),
+            "the CA must start one day in the past, not {ca_backdate} s"
+        );
+        assert_eq!(ca.valid_from(), ca_parsed.not_before);
+        assert_eq!(ca.valid_until(), ca_parsed.not_after);
+        for host in ["apis.roblox.com", "127.0.0.1"] {
+            let leaf = parsed(&ca.leaf_for_host(host).expect("leaf"));
+            assert!(
+                leaf.not_before >= ca_parsed.not_before,
+                "{host} starts before the CA"
+            );
+            assert!(
+                leaf.not_after <= ca_parsed.not_after,
+                "{host} outlives the CA"
+            );
+        }
     }
 
     #[test]
