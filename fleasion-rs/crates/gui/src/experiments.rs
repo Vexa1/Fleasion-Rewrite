@@ -434,8 +434,12 @@ impl Experiments {
 
 /// File handling and the launch loop, one trial at a time.
 mod runner {
-    use super::{core, ExperimentRequest, Run, Shared, Trial, REWRITE_INTERVAL, WAIT};
+    #[cfg(target_os = "macos")]
+    use super::{core, Run, Trial, REWRITE_INTERVAL, WAIT};
+    use super::{ExperimentRequest, Shared};
+    #[cfg(target_os = "macos")]
     use std::path::PathBuf;
+    #[cfg(target_os = "macos")]
     use std::time::Instant;
 
     /// One settings file before the trial touched it.

@@ -12,6 +12,50 @@ machine can run, the loop fixes what it reports, and a GitHub Actions job on
 Everything below is either a quoted result of a command that ran, or is labelled
 **not verified**.
 
+## Stage 1: Baseline
+
+Run on 2026-12-04 against the tree at `37bc3f9` (Linux x86_64 build host, Rust
+1.100.1, `MACOSX_DEPLOYMENT_TARGET=10.15`). Each command below was run in
+`fleasion-rs/`; the exit status and the counts are quoted from its output.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| fmt | `cargo fmt --all -- --check` | PASS, exit 0 |
+| clippy | `cargo clippy --workspace --all-targets --target x86_64-apple-darwin -- -D warnings` | PASS, exit 0, no warnings |
+| check (shipping) | `cargo check --workspace --all-targets --target x86_64-apple-darwin` | PASS, exit 0, no warnings |
+| check (runnable) | `cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu` | PASS, exit 0, no warnings |
+| test | `cargo test --workspace --target x86_64-unknown-linux-gnu` | PASS, exit 0 — **652 passed, 0 failed, 1 ignored** |
+
+The test total is the sum of the ten test binaries: 6 + 204 + 65 + 185 + 192
+unit/integration tests plus four binaries holding only a doctest target, whose
+one test is the pre-existing `ignore`d `logging::flog` example.
+
+### Fixed in this stage
+
+`cargo check` on the Linux target reported four warnings that the darwin clippy
+run cannot see, because they live in code compiled only off macOS. None needed
+a suppression; each was removed at its cause:
+
+- `crates/gui/src/experiments.rs`: the `runner` module imported `core`, `Run`,
+  `Trial`, `REWRITE_INTERVAL`, `WAIT`, `std::path::PathBuf` and
+  `std::time::Instant`, all of which only the `#[cfg(target_os = "macos")]`
+  functions in that module use (`Snapshot`, `run_one`, `flag_set`, `write_set`,
+  `snapshot`, `restore`). The imports are now `#[cfg(target_os = "macos")]`
+  themselves; `ExperimentRequest` and `Shared`, which `run_all` uses on every
+  platform, stay unconditional.
+- `crates/gui/src/app.rs`: the non-macOS stubs `run_ca_self_test` and
+  `start_launch_settings_guard` were unreachable — their only callers are
+  inside the `#[cfg(target_os = "macos")] launch_roblox_via_env_proxy` — so they
+  were deleted. `certificate_checks` is now compiled only for macOS, where the
+  only caller (`tab_bar`) and the report it draws exist; its non-macOS
+  early-return body is gone. `start_ca_self_test`'s non-macOS stub stays: the
+  reset-CA and settings paths call it on every platform.
+
+After those edits: `cargo fmt --all` realigned the new `cfg` imports
+(0 diff), darwin clippy and both `cargo check` targets report no warnings, and
+the full suite still passes 652/0/1. No test, assertion, lint or `ignore` was
+touched.
+
 ## Running it
 
 ```bash

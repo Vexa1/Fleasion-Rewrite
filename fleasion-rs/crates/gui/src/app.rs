@@ -1218,17 +1218,29 @@ impl FleasionApp {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 
-    /// Response rewriter that merges custom FastFlags into ClientSettings.
+    /// The custom-FastFlag modifier shared by the response rewriter and the
+    /// proxy's ClientSettings snapshot cache.
     ///
     /// Python's `CustomFflagModifier` always merges (its `is_enabled()` is
-    /// always true), so this is registered on every start; it reloads the saved
+    /// always true), so it is created on every start; it reloads the saved
     /// flags whenever `settings.json` changes, and always adds
     /// `DFIntSecondsBetweenDynamicVariableReloading=0`.
-    fn client_settings_interceptor(&self) -> Option<Arc<dyn fleasion_proxy::ResponseInterceptor>> {
+    fn client_settings_modifier(
+        &self,
+    ) -> Arc<fleasion_proxy::addons::custom_fflags::CustomFflagModifier> {
         use fleasion_proxy::addons::custom_fflags::{CustomFflagConfig, CustomFflagModifier};
         let config = CustomFflagConfig::from_settings(&self.settings);
-        let modifier =
-            CustomFflagModifier::with_settings_path(config, fleasion_core::paths::settings_file());
+        Arc::new(CustomFflagModifier::with_settings_path(
+            config,
+            fleasion_core::paths::settings_file(),
+        ))
+    }
+
+    /// Response rewriter that merges custom FastFlags into ClientSettings.
+    fn client_settings_interceptor(
+        modifier: Arc<fleasion_proxy::addons::custom_fflags::CustomFflagModifier>,
+    ) -> Option<Arc<dyn fleasion_proxy::ResponseInterceptor>> {
+        use fleasion_proxy::addons::custom_fflags::CustomFflagModifier;
         Some(Arc::new(
             move |context: &fleasion_proxy::ResponseContext<'_>, body: Vec<u8>| {
                 if !CustomFflagModifier::handles_path(context.path) {
@@ -1664,11 +1676,6 @@ impl FleasionApp {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn run_ca_self_test(&mut self, _addr: std::net::SocketAddr) -> bool {
-        true
-    }
-
-    #[cfg(not(target_os = "macos"))]
     fn start_ca_self_test(&mut self, _addr: std::net::SocketAddr) {}
 
     fn start_proxy(&mut self) {
@@ -1710,7 +1717,8 @@ impl FleasionApp {
                 proxy_mode_label(self.settings.proxy_mode())
             ),
         );
-        let interceptor = self.client_settings_interceptor();
+        let custom_fflags = self.client_settings_modifier();
+        let interceptor = Self::client_settings_interceptor(Arc::clone(&custom_fflags));
         let intercept_tls_version =
             InterceptTlsVersion::from_key(self.settings.intercept_tls_version());
         self.push_log(
@@ -1720,7 +1728,10 @@ impl FleasionApp {
                 intercept_tls_version.label()
             ),
         );
-        if !self.worker.start(interceptor, intercept_tls_version) {
+        if !self
+            .worker
+            .start(interceptor, Some(custom_fflags), intercept_tls_version)
+        {
             self.status = ProxyStatus::Failed;
             self.failure = Some(ProxyFailure {
                 summary: "The background proxy runtime is not available.".to_owned(),
@@ -2293,9 +2304,6 @@ impl FleasionApp {
         self.launch_settings_guard =
             Some(fleasion_platform_macos::LaunchSettingsGuard::start(patcher));
     }
-
-    #[cfg(not(target_os = "macos"))]
-    fn start_launch_settings_guard(&mut self) {}
 
     /// Launch the Player through the Env Proxy (`open --env … -a <bundle>`).
     ///
@@ -3203,51 +3211,46 @@ impl FleasionApp {
 
     /// Compact certificate-check line: `8/8 hosts OK` or `2 failed`.
     ///
-    /// Clicking it opens the full host table; nothing here runs a check.
+    /// Clicking it opens the full host table; nothing here runs a check. The
+    /// summary only exists on macOS, where the checks run, so the whole line is
+    /// compiled only there.
+    #[cfg(target_os = "macos")]
     fn certificate_checks(&mut self, ui: &mut egui::Ui) {
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = ui;
+        let Some(report) = self.ca_self_test.as_ref() else {
+            ui.label(RichText::new("Certificate checks: not run").weak());
             return;
-        }
-        #[cfg(target_os = "macos")]
+        };
+        let total = report.hosts.len();
+        let failed = report.hosts.iter().filter(|check| check.failed()).count();
+        let (text, fill, text_color) = if report.error.is_some() {
+            (
+                "Certificate checks: unavailable".to_owned(),
+                theme::MUTED_BG,
+                theme::MUTED_TEXT,
+            )
+        } else if failed == 0 {
+            (
+                format!("Certificate checks: {total}/{total} hosts OK"),
+                theme::SUCCESS_BG,
+                theme::SUCCESS_TEXT,
+            )
+        } else {
+            (
+                format!("Certificate checks: {failed} failed"),
+                theme::ERROR_BG,
+                theme::ERROR_TEXT,
+            )
+        };
+        let response = theme::pill(ui, fill, |ui| {
+            ui.label(RichText::new(text).color(text_color).strong());
+        })
+        .response
+        .interact(egui::Sense::click());
+        if response
+            .on_hover_text("Open the full per-host certificate table")
+            .clicked()
         {
-            let Some(report) = self.ca_self_test.as_ref() else {
-                ui.label(RichText::new("Certificate checks: not run").weak());
-                return;
-            };
-            let total = report.hosts.len();
-            let failed = report.hosts.iter().filter(|check| check.failed()).count();
-            let (text, fill, text_color) = if report.error.is_some() {
-                (
-                    "Certificate checks: unavailable".to_owned(),
-                    theme::MUTED_BG,
-                    theme::MUTED_TEXT,
-                )
-            } else if failed == 0 {
-                (
-                    format!("Certificate checks: {total}/{total} hosts OK"),
-                    theme::SUCCESS_BG,
-                    theme::SUCCESS_TEXT,
-                )
-            } else {
-                (
-                    format!("Certificate checks: {failed} failed"),
-                    theme::ERROR_BG,
-                    theme::ERROR_TEXT,
-                )
-            };
-            let response = theme::pill(ui, fill, |ui| {
-                ui.label(RichText::new(text).color(text_color).strong());
-            })
-            .response
-            .interact(egui::Sense::click());
-            if response
-                .on_hover_text("Open the full per-host certificate table")
-                .clicked()
-            {
-                self.ca_checks_open = !self.ca_checks_open;
-            }
+            self.ca_checks_open = !self.ca_checks_open;
         }
     }
 
@@ -3584,6 +3587,13 @@ impl FleasionApp {
     fn proxy_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading(DashboardTab::Proxy.label());
         ui.label(RichText::new("Everything Roblox sends through the Fleasion Env Proxy.").weak());
+        // Measured from the pinned runtime archive: `bin/rosemary` is
+        // LC_VERSION_MIN_MACOSX 10.12, but its bundled libMoltenVK is
+        // LC_BUILD_VERSION minos 12.0, so the managed path needs 12.0.
+        ui.label(
+            RichText::new("Roblox interception through Rosemary requires macOS 12.0 or later.")
+                .weak(),
+        );
         theme::section(ui, "Routing", |ui| {
             self.routing_mode_ui(ui);
         });

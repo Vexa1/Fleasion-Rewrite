@@ -13,6 +13,7 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use fleasion_proxy::addons::custom_fflags::CustomFflagModifier;
 use fleasion_proxy::ca::CertificateAuthority;
 use fleasion_proxy::{
     default_bind_addr, start, InterceptTlsVersion, ProxyConfig, ProxyLogEvent, ProxyObserver,
@@ -30,6 +31,8 @@ pub enum ProxyCommand {
         ca_dir: Option<PathBuf>,
         /// Response body rewriter (the custom-FastFlag ClientSettings merge).
         interceptor: Option<Arc<dyn ResponseInterceptor>>,
+        /// ClientSettings modifier driving the proxy-local snapshot cache.
+        custom_fflags: Option<Arc<CustomFflagModifier>>,
         /// Client-facing TLS version policy for intercepted connections.
         intercept_tls_version: InterceptTlsVersion,
     },
@@ -48,12 +51,14 @@ impl std::fmt::Debug for ProxyCommand {
                 bind_addr,
                 ca_dir,
                 interceptor,
+                custom_fflags,
                 intercept_tls_version,
             } => formatter
                 .debug_struct("Start")
                 .field("bind_addr", bind_addr)
                 .field("ca_dir", ca_dir)
                 .field("has_interceptor", &interceptor.is_some())
+                .field("has_custom_fflags", &custom_fflags.is_some())
                 .field("intercept_tls_version", intercept_tls_version)
                 .finish(),
             Self::ReloadCa => formatter.write_str("ReloadCa"),
@@ -180,6 +185,7 @@ impl ProxyWorker {
                                 bind_addr,
                                 ca_dir,
                                 interceptor,
+                                custom_fflags,
                                 intercept_tls_version,
                             } => {
                                 if running.is_some() {
@@ -221,6 +227,7 @@ impl ProxyWorker {
                                 let config = ProxyConfig {
                                     bind_addr,
                                     interceptor,
+                                    custom_fflags,
                                     observer: Some(observer),
                                     intercept_tls_version,
                                     ..ProxyConfig::default()
@@ -321,12 +328,14 @@ impl ProxyWorker {
     pub fn start(
         &self,
         interceptor: Option<Arc<dyn ResponseInterceptor>>,
+        custom_fflags: Option<Arc<CustomFflagModifier>>,
         intercept_tls_version: InterceptTlsVersion,
     ) -> bool {
         self.send(ProxyCommand::Start {
             bind_addr: default_bind_addr(),
             ca_dir: None,
             interceptor,
+            custom_fflags,
             intercept_tls_version,
         })
     }
@@ -396,6 +405,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().expect("addr"),
             ca_dir: Some(dir.path().join("proxy_ca")),
             interceptor: None,
+            custom_fflags: None,
             intercept_tls_version: InterceptTlsVersion::default(),
         }));
 
@@ -422,6 +432,7 @@ mod tests {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
             ca_dir: Some(dir.path().join("proxy_ca")),
             interceptor: None,
+            custom_fflags: None,
             intercept_tls_version: InterceptTlsVersion::default(),
         }));
         let event = wait_for(&worker, |event| matches!(event, ProxyEvent::Failed { .. }))

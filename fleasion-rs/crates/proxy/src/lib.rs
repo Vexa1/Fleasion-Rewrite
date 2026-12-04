@@ -16,6 +16,7 @@ pub mod addons;
 pub mod auto_replace;
 pub mod body_codec;
 pub mod ca;
+pub mod client_settings_cache;
 pub mod diag;
 pub mod error;
 pub mod observe;
@@ -68,6 +69,10 @@ pub const INTERCEPTED_HOSTS: [&str; 8] = [
     "clientsettings.roblox.com",
     "clientsettingscdn.roblox.com",
 ];
+
+/// Hosts that serve Player ClientSettings documents.
+pub const CLIENT_SETTINGS_HOSTS: [&str; 2] =
+    ["clientsettings.roblox.com", "clientsettingscdn.roblox.com"];
 
 /// Assets hosts used for the CDN download path.
 pub const CDN_HOSTS: [&str; 2] = ["fts.rbxcdn.com", "contentdelivery.roblox.com"];

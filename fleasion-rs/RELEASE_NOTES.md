@@ -1,4 +1,28 @@
-# Fleasion Rust v0.1.10
+# Fleasion Rust v0.1.11
+
+## What changed from the new upstream commits
+
+- **Unchanged ClientSettings polls are held instead of answered instantly.**
+  Ported from upstream `f61d405`. The proxy now keeps a bounded local snapshot
+  of the two `clientsettings` hosts (8 variants, 8 MiB, revalidated every
+  120 s), answers a matching `If-None-Match`/`If-Modified-Since` locally with
+  `304`, and holds an unchanged cached reply for up to 4.5 s, waking when the
+  FastFlag set or the delivery generation changes. Roblox polls every frame
+  because Fleasion always sends `DFIntSecondsBetweenDynamicVariableReloading=0`,
+  so this removes thousands of upstream requests per minute. First fetches,
+  stale validators and changed overrides are still answered immediately, and a
+  query-string or `Origin`/`Cookie` variant is never served another's body.
+- **Rosemary is not enabled on this Mac.** Upstream now ships a verified,
+  task-inspectable Rosemary runtime built for macOS 10.12+ instead of 26.5.
+  Measured from the pinned archive: `bin/rosemary` is
+  `LC_VERSION_MIN_MACOSX 10.12.0`, but the bundled `libMoltenVK.dylib` is
+  `LC_BUILD_VERSION minos 12.0.0`, which cannot load on 10.15.8, and native
+  Metal passthrough is still called incomplete for Intel. The Proxy tab now
+  says "Roblox interception through Rosemary requires macOS 12.0 or later" and
+  no Rosemary installer, launcher or updater code was added.
+- **The unresolved `TlsVerificationFail` is not affected.** The hold runs only
+  after a complete request has been parsed, so it cannot change a connection
+  Roblox closes right after the handshake.
 
 ## What's new in 0.1.10
 

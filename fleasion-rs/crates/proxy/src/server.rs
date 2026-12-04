@@ -37,8 +37,13 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::addons::custom_fflags::CustomFflagModifier;
 use crate::body_codec::Encoding;
 use crate::ca::CertificateAuthority;
+use crate::client_settings_cache::{
+    hold_unchanged, make_local_headers, may_cache, validator_matches, CacheKey, HoldOutcome,
+    LocalCache, Snapshot, HOLD_POLL, MAX_HOLD,
+};
 use crate::diag;
 use crate::error::ProxyError;
 use crate::observe;
@@ -210,6 +215,11 @@ pub struct ProxyConfig {
     pub interceptor: Option<Arc<dyn ResponseInterceptor>>,
     /// Optional traffic observer for logging and dashboard status.
     pub observer: Option<Arc<dyn ProxyObserver>>,
+    /// Custom FastFlag modifier whose ClientSettings replies are served from
+    /// the local snapshot cache and long-polled. `None` forwards every poll.
+    pub custom_fflags: Option<Arc<CustomFflagModifier>>,
+    /// Longest a cached, unchanged ClientSettings reply may be held.
+    pub client_settings_hold: Duration,
     /// Test/tooling override for the upstream connection.
     pub upstream_override: Option<UpstreamOverride>,
     /// Maximum request or response body the proxy will buffer, in bytes.
@@ -238,6 +248,8 @@ impl Default for ProxyConfig {
                 .collect(),
             interceptor: None,
             observer: None,
+            custom_fflags: None,
+            client_settings_hold: MAX_HOLD,
             upstream_override: None,
             max_body_bytes: 64 * 1024 * 1024,
             connect_timeout: Duration::from_secs(10),
@@ -255,6 +267,8 @@ impl std::fmt::Debug for ProxyConfig {
             .field("intercepted_hosts", &self.intercepted_hosts)
             .field("interceptor", &self.interceptor.is_some())
             .field("observer", &self.observer.is_some())
+            .field("custom_fflags", &self.custom_fflags.is_some())
+            .field("client_settings_hold", &self.client_settings_hold)
             .field("upstream_override", &self.upstream_override)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("connect_timeout", &self.connect_timeout)
@@ -364,6 +378,7 @@ pub async fn start(
         config: Arc::new(config),
         client_config,
         tasks: Arc::clone(&tasks),
+        client_settings_cache: Arc::new(LocalCache::default()),
     };
 
     let accept = tokio::spawn(async move {
@@ -422,6 +437,7 @@ struct Context {
     client_config: Arc<rustls::ClientConfig>,
     tls_state: Arc<InterceptTlsState>,
     tasks: Arc<Mutex<JoinSet<()>>>,
+    client_settings_cache: Arc<LocalCache>,
 }
 
 impl Context {
@@ -429,6 +445,75 @@ impl Context {
         if let Some(observer) = &self.config.observer {
             observer.event(event);
         }
+    }
+
+    /// The ClientSettings modifier and cache key for a request, when the local
+    /// snapshot should answer it.
+    fn client_settings_target(
+        &self,
+        host: &str,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<(Arc<CustomFflagModifier>, CacheKey)> {
+        let modifier = Arc::clone(self.config.custom_fflags.as_ref()?);
+        if !crate::CLIENT_SETTINGS_HOSTS.contains(&host) || !CustomFflagModifier::handles_path(path)
+        {
+            return None;
+        }
+        let key = CacheKey::new(host, path, method, headers, body)?;
+        Some((modifier, key))
+    }
+
+    /// Re-merge a cached document for a changed flag set.
+    ///
+    /// Returns `None` when the cached body cannot be decoded or the merge does
+    /// not carry every active flag; the caller then fetches upstream instead.
+    fn render_snapshot(
+        modifier: &CustomFflagModifier,
+        key: &CacheKey,
+        snapshot: &Snapshot,
+        desired: &[(String, String)],
+    ) -> Option<Snapshot> {
+        let encoding = snapshot
+            .headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .and_then(Encoding::from_content_encoding);
+        let plain = match encoding {
+            Some(encoding) => encoding.decode(&snapshot.upstream_body).ok()?,
+            None => snapshot.upstream_body.clone(),
+        };
+        let merge = modifier.merge_response(key.path(), plain.clone());
+        if merge.delivered_signature.as_deref() != Some(desired) {
+            return None;
+        }
+        let body = if merge.body == plain {
+            snapshot.delivered_body.clone()
+        } else {
+            match encoding {
+                Some(encoding) => encoding.encode(&merge.body).ok()?,
+                None => merge.body,
+            }
+        };
+        let (etag, delivered_headers) = make_local_headers(
+            &body,
+            encoding.map(Encoding::content_encoding),
+            &snapshot.headers,
+        );
+        Some(Snapshot {
+            status: snapshot.status,
+            headers: snapshot.headers.clone(),
+            upstream_body: snapshot.upstream_body.clone(),
+            delivered_headers,
+            delivered_body: body,
+            etag,
+            signature: desired.to_vec(),
+            generation: snapshot.generation,
+            checked_at: snapshot.checked_at,
+            upstream_304: snapshot.upstream_304.clone(),
+        })
     }
 
     async fn spawn_task<F>(&self, task: F)
@@ -860,6 +945,82 @@ impl Context {
             .parse()
             .map_err(|error: http::uri::InvalidUri| ProxyError::Http(error.to_string()))?;
 
+        // ClientSettings polls are answered from the local snapshot whenever
+        // Roblox's request validates the cached representation or carries no
+        // validator at all; only a stale validator, a first fetch, a changed
+        // override or the end of a hold reaches the upstream.
+        let mut settings_target =
+            self.client_settings_target(host, &method, &path, &headers, &body);
+        let mut force_refresh = false;
+        if let Some((modifier, key)) = settings_target.clone() {
+            let generation = modifier.delivery_generation();
+            let need_signed_304 = headers.contains_key(header::IF_MODIFIED_SINCE)
+                && !headers.contains_key(header::IF_NONE_MATCH);
+            if self
+                .client_settings_cache
+                .should_fetch(&key, generation, need_signed_304)
+            {
+                self.client_settings_cache.note_fetch_attempt(&key);
+            } else if let Some(mut snapshot) = self.client_settings_cache.snapshot(&key, generation)
+            {
+                let desired = fleasion_core::fflags::flag_signature(&modifier.runtime_flags());
+                let mut changed = false;
+                if desired != snapshot.signature {
+                    match Self::render_snapshot(&modifier, &key, &snapshot, &desired) {
+                        Some(updated) => {
+                            snapshot = updated;
+                            changed = true;
+                        }
+                        None => {
+                            // The cached document could not be re-rendered for
+                            // the new flags; fetch a fresh one instead.
+                            force_refresh = true;
+                        }
+                    }
+                }
+                if !force_refresh {
+                    let has_validator = headers.contains_key(header::IF_NONE_MATCH)
+                        || headers.contains_key(header::IF_MODIFIED_SINCE);
+                    let matches = validator_matches(&snapshot, &headers);
+                    if hold_unchanged(changed, has_validator, matches) {
+                        let outcome = hold_for_change(
+                            &modifier,
+                            &snapshot.signature,
+                            generation,
+                            self.config.client_settings_hold,
+                        )
+                        .await;
+                        if outcome != HoldOutcome::Expired {
+                            force_refresh = true;
+                        }
+                    }
+                    if !force_refresh {
+                        let (status, out_headers, out_body) =
+                            snapshot.local_reply(&headers, changed);
+                        fleasion_core::flog!(
+                            info,
+                            Proxy,
+                            "{peer} {method} {host}{} -> {status} from the local ClientSettings snapshot in {} ms",
+                            diag::redacted_path(&path),
+                            diag::millis(started.elapsed())
+                        );
+                        return Ok(local_response(status, out_headers, out_body));
+                    }
+                }
+            }
+        }
+        if force_refresh {
+            // A fresh representation must not be answered with a 304.
+            headers.remove(header::IF_NONE_MATCH);
+            headers.remove(header::IF_MODIFIED_SINCE);
+            if let Some((_, key)) = &settings_target {
+                self.client_settings_cache.note_fetch_attempt(key);
+            }
+        }
+        if force_refresh {
+            settings_target = None;
+        }
+
         let mut upstream_request = Request::new(Full::new(Bytes::from(body)));
         *upstream_request.method_mut() = method.clone();
         *upstream_request.uri_mut() = uri;
@@ -905,6 +1066,7 @@ impl Context {
         } else {
             headers.remove(header::CONTENT_LENGTH);
         }
+        let upstream_body = body.clone();
         let body = self.rewrite_body(host, &method, &path, &headers, body);
 
         fleasion_core::flog!(
@@ -916,6 +1078,36 @@ impl Context {
             diag::millis(started.elapsed()),
             body.len()
         );
+        if let Some((modifier, key)) = settings_target {
+            let generation = modifier.delivery_generation();
+            if parts.status == StatusCode::NOT_MODIFIED {
+                self.client_settings_cache.note_not_modified(
+                    &key,
+                    generation,
+                    Some(headers.clone()),
+                );
+            } else if may_cache(parts.status, &headers, &body) {
+                let encoding = headers
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|value| value.to_str().ok());
+                let (etag, delivered_headers) = make_local_headers(&body, encoding, &headers);
+                self.client_settings_cache.store(
+                    key,
+                    Snapshot {
+                        status: parts.status,
+                        headers: headers.clone(),
+                        upstream_body,
+                        delivered_headers,
+                        delivered_body: body.clone(),
+                        etag,
+                        signature: fleasion_core::fflags::flag_signature(&modifier.runtime_flags()),
+                        generation,
+                        checked_at: Instant::now(),
+                        upstream_304: None,
+                    },
+                );
+            }
+        }
         let mut response = Response::new(Full::new(Bytes::from(body)));
         *response.status_mut() = parts.status;
         *response.version_mut() = Version::HTTP_11;
@@ -1104,6 +1296,38 @@ fn timed_out(what: &str) -> ProxyError {
         std::io::ErrorKind::TimedOut,
         format!("timed out connecting to {what}"),
     ))
+}
+
+/// Build a locally generated response.
+fn local_response(status: StatusCode, headers: HeaderMap, body: Vec<u8>) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = status;
+    *response.version_mut() = Version::HTTP_11;
+    *response.headers_mut() = headers;
+    response
+}
+
+/// Wait for the flag set, the delivery generation or the hold window.
+async fn hold_for_change(
+    modifier: &CustomFflagModifier,
+    signature: &[(String, String)],
+    generation: u64,
+    max_hold: Duration,
+) -> HoldOutcome {
+    let deadline = Instant::now() + max_hold.min(MAX_HOLD);
+    loop {
+        if modifier.delivery_generation() != generation {
+            return HoldOutcome::Restarted;
+        }
+        if fleasion_core::fflags::flag_signature(&modifier.runtime_flags()) != signature {
+            return HoldOutcome::Changed;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return HoldOutcome::Expired;
+        }
+        tokio::time::sleep(HOLD_POLL.min(deadline - now)).await;
+    }
 }
 
 async fn send<S>(stream: S, request: Request<Full<Bytes>>) -> Result<Response<Incoming>, ProxyError>
@@ -1616,6 +1840,140 @@ mod tests {
             );
             proxy.shutdown().await.expect("shutdown");
         }
+    }
+
+    /// One GET through a fresh CONNECT tunnel, with extra request headers.
+    async fn tls_get(
+        proxy: SocketAddr,
+        config: Arc<rustls::ClientConfig>,
+        host: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let (stream, _) = connect_through(proxy, host, 443).await;
+        let connector = TlsConnector::from(config);
+        let name = ServerName::try_from(host.to_owned()).expect("server name");
+        let session = connector.connect(name, stream).await.expect("tls");
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(session))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header(header::HOST, host);
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(Full::new(Bytes::new())).expect("request");
+        let response = sender.send_request(request).await.expect("response");
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.expect("body").to_bytes().to_vec();
+        (parts.status, parts.headers, body)
+    }
+
+    #[tokio::test]
+    async fn cached_client_settings_polls_are_held_and_answered_locally() {
+        use crate::addons::custom_fflags::{CustomFflagConfig, CustomFflagModifier};
+
+        let (_dir, ca) = test_ca();
+        let upstream_body = br#"{"applicationSettings":{"FFlagUpstream":"True"}}"#.to_vec();
+        let (upstream, seen) = spawn_http_upstream(
+            StatusCode::OK,
+            vec![
+                ("content-type", "application/json".to_owned()),
+                ("cache-control", "public".to_owned()),
+            ],
+            upstream_body,
+        )
+        .await;
+
+        let mut flags = serde_json::Map::new();
+        flags.insert(
+            "FFlagCustom".to_owned(),
+            serde_json::Value::String("True".to_owned()),
+        );
+        let modifier = Arc::new(CustomFflagModifier::new(CustomFflagConfig {
+            enabled: true,
+            flags,
+            ..CustomFflagConfig::default()
+        }));
+        let merge = Arc::clone(&modifier);
+        let interceptor: Arc<dyn ResponseInterceptor> =
+            Arc::new(move |context: &ResponseContext<'_>, body: Vec<u8>| {
+                if !CustomFflagModifier::handles_path(context.path) {
+                    return None;
+                }
+                let merged = merge.merge_response(context.path, body.clone());
+                merged.modified(&body).then_some(merged.body)
+            });
+
+        let mut config = test_config();
+        config.upstream_override = Some(UpstreamOverride {
+            addr: upstream,
+            plaintext: true,
+        });
+        config.interceptor = Some(interceptor);
+        config.custom_fflags = Some(Arc::clone(&modifier));
+        config.client_settings_hold = Duration::from_millis(120);
+        let proxy = start(Arc::clone(&ca), config).await.expect("start");
+        let client = trusting_config(&ca);
+        let host = "clientsettingscdn.roblox.com";
+        let path = "/v2/settings/application/PCDesktopClient";
+
+        // The first fetch reaches Roblox and delivers the merged flags.
+        let (status, _, body) =
+            tls_get(proxy.local_addr(), Arc::clone(&client), host, path, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("FFlagCustom"), "merged body: {text}");
+        assert!(text.contains("DFIntSecondsBetweenDynamicVariableReloading"));
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+
+        // An unconditional poll is held for the full window and answered from
+        // the snapshot: no second upstream request.
+        let started = Instant::now();
+        let (status, headers, held_body) =
+            tls_get(proxy.local_addr(), Arc::clone(&client), host, path, &[]).await;
+        let elapsed = started.elapsed();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(held_body, body);
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "unconditional poll was not held: {elapsed:?}"
+        );
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+        let etag = headers.get(header::ETAG).expect("local etag").clone();
+
+        // A matching validator is still long-polled, then answered with 304.
+        let started = Instant::now();
+        let (status, _, not_modified) = tls_get(
+            proxy.local_addr(),
+            Arc::clone(&client),
+            host,
+            path,
+            &[("if-none-match", etag.to_str().expect("etag"))],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(not_modified.is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+
+        // A stale validator gets the cached body immediately, never a 304.
+        let (status, _, stale_body) = tls_get(
+            proxy.local_addr(),
+            Arc::clone(&client),
+            host,
+            path,
+            &[("if-none-match", "\"stale\"")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stale_body, body);
+        assert_eq!(seen.lock().expect("lock").len(), 1);
     }
 
     #[tokio::test]
