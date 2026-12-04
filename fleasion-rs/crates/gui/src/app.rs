@@ -5798,8 +5798,11 @@ mod headless_ui {
             let panels = filled_rects(&output, theme::BACKGROUND);
             assert!(
                 panels.len() >= 3,
-                "{width}x{height}: only {} panel(s) were painted",
-                panels.len()
+                "{width}x{height}: only {} panel(s) were painted; {} shapes, panel_fill {:?}, rects {:?}",
+                panels.len(),
+                output.shapes.len(),
+                headless.ctx.style().visuals.panel_fill,
+                filled_rects(&output, headless.ctx.style().visuals.panel_fill)
             );
             // A panel is never narrower than the window: the log is a bottom
             // bar, so a strip down the left edge cannot be one of these.
@@ -5875,9 +5878,13 @@ mod headless_ui {
             let runs = text_runs(&output);
             assert!(
                 runs.len() >= 8,
-                "{} drew only {} text run(s) at 860x560; the tab is blank",
+                "{} drew only {} text run(s) at 860x560; the tab is blank (drew {:?})",
                 tab.label(),
-                runs.len()
+                runs.len(),
+                runs.iter()
+                    .take(24)
+                    .map(|run| &run.text)
+                    .collect::<Vec<_>>()
             );
             assert!(
                 runs.iter().any(|run| run.text.contains(marker)),
@@ -5915,6 +5922,60 @@ mod headless_ui {
             assert!(
                 checked >= 8,
                 "{width}x560: only {checked} text run(s) in the top bars"
+            );
+        }
+    }
+
+    /// Not an assertion: prints everything the shape-based tests look at, so a
+    /// platform that disagrees with them can be diagnosed from one run.
+    #[test]
+    fn raw_frame_dump() {
+        let _guard = serial();
+        let mut headless = Headless::new("dump");
+        let output = headless.frame(860.0, 560.0);
+        let ctx = headless.ctx.clone();
+        eprintln!(
+            "context: ppp {:?} (output {:?}), zoom {:?}, screen {:?}, available {:?}, \
+             preferred theme {:?}, theme {:?}, fallback {:?}, panel_fill {:?}, window_fill {:?}",
+            ctx.pixels_per_point(),
+            output.pixels_per_point,
+            ctx.zoom_factor(),
+            ctx.screen_rect(),
+            ctx.available_rect(),
+            ctx.options(|options| options.theme_preference),
+            ctx.options(|options| options.fallback_theme),
+            ctx.theme(),
+            ctx.style().visuals.panel_fill,
+            ctx.style().visuals.window_fill,
+        );
+        let mut kinds: std::collections::BTreeMap<&'static str, usize> = Default::default();
+        let mut fills: std::collections::BTreeMap<String, (usize, egui::Rect)> = Default::default();
+        for clipped in &output.shapes {
+            let kind = match &clipped.shape {
+                egui::Shape::Rect(_) => "rect",
+                egui::Shape::Text(_) => "text",
+                egui::Shape::LineSegment { .. } => "line",
+                egui::Shape::Circle(_) => "circle",
+                egui::Shape::Mesh(_) => "mesh",
+                egui::Shape::Vec(_) => "vec",
+                _ => "other",
+            };
+            *kinds.entry(kind).or_default() += 1;
+            if let egui::Shape::Rect(rect) = &clipped.shape {
+                let entry = fills
+                    .entry(format!("{:?}", rect.fill))
+                    .or_insert((0, rect.rect));
+                entry.0 += 1;
+            }
+        }
+        eprintln!("{} shapes: {kinds:?}", output.shapes.len());
+        for (fill, (count, first)) in fills {
+            eprintln!("  fill {fill} x{count}, first {first:?}");
+        }
+        for run in text_runs(&output).iter().take(40) {
+            eprintln!(
+                "  text {:?} at {:?} clip {:?}",
+                run.text, run.rect, run.clip
             );
         }
     }

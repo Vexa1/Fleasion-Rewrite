@@ -126,7 +126,7 @@ run() {
         printf '%s\tFAIL\t%s\t%s\n' "$stage" "$elapsed" "$*" >>"$out/summary.tsv"
         failures=$((failures + 1))
         # The first useful error, so the failure reads without opening the log.
-        grep -E '^(error|error\[|warning: unused|test .*FAILED|thread .* panicked)' "$log" | head -n 12 | sed 's/^/    /'
+        grep -A4 -E '^(error|error\[|test .*FAILED|thread .* panicked)' "$log" | head -n 40 | sed 's/^/    /'
     fi
 }
 

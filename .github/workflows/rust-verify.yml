@@ -42,7 +42,6 @@ jobs:
           name: rust-verify-linux
           path: fleasion-rs/target/verify
           if-no-files-found: ignore
-          archive: false
 
   macos:
     name: macOS Intel (real darwin tests)
@@ -69,4 +68,3 @@ jobs:
           name: rust-verify-macos
           path: fleasion-rs/target/verify
           if-no-files-found: ignore
-          archive: false
