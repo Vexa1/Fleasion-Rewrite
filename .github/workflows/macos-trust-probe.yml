@@ -61,14 +61,6 @@ jobs:
           UV_NO_PROGRESS: '1'
         run: uv sync --locked --group dev -q
 
-      # The probe runs first so its Darwin evidence lands even when a test fails
-      - name: Probe certificate trust, delivery and the Player binary
-        env:
-          PROBE_OUTPUT: probe-output
-        run: |
-          set -euo pipefail
-          uv run python .github/scripts/macos_trust_probe.py
-
       - name: Launch the shipping Player under each proxy variant
         if: always()
         env:
@@ -76,6 +68,14 @@ jobs:
         run: |
           set -euo pipefail
           uv run python .github/scripts/macos_player_launch.py
+
+      # The probe reports the certificate and delivery evidence for the same revision
+      - name: Probe certificate trust, delivery and the Player binary
+        env:
+          PROBE_OUTPUT: probe-output
+        run: |
+          set -euo pipefail
+          uv run python .github/scripts/macos_trust_probe.py
 
       - name: Run the Darwin trust and launcher tests per file
         if: always()
