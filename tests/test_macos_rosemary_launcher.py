@@ -298,17 +298,70 @@ def test_macos_automatic_ticket_reissued_after_native_update(
     assert events.index('native-upgrade') < events.index('managed-launch', events.index('managed-launch') + 1)
 
 
-def test_macos_automatic_ticket_failure_does_not_launch_guest(
+def _record_managed_launch(
+    monkeypatch: pytest.MonkeyPatch, commands: list[list[str]]
+) -> None:
+    class Session:
+        running = True
+        process = SimpleNamespace(pid=2146)
+
+    def spawn(command: list[str], *, env: dict[str, str]) -> Session:
+        assert env['ROSEMARY_OBJC'] == 'builtin'
+        assert env['ROSEMARY_METAL_BACKEND'] == 'native'
+        commands.append(command)
+        return Session()
+
+    monkeypatch.setattr(launcher.macos_rosemary_memory, 'launch_managed_process', spawn)
+
+
+def test_macos_automatic_ticket_failure_launches_guest_without_a_ticket(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _app, events, proxy, config = _managed_fixture(monkeypatch, tmp_path)
+    _app, _events, proxy, config = _managed_fixture(monkeypatch, tmp_path)
     config.proxy_features_enabled = False
     config.macos_auth_source = 'Chrome'
+    monkeypatch.setattr(launcher, '_check_managed_session', lambda *_args: False)
     monkeypatch.setattr(launcher.roblox_auth, 'get_roblosecurity', lambda **_kw: 'synthetic-cookie')
     monkeypatch.setattr(launcher.roblox_client_ticket, 'get_auth_ticket', lambda _cookie: None)
-    with pytest.raises(launcher.ManagedLaunchError, match='authentication ticket'):
-        launcher.launch_managed(cast('object', config), cast('object', proxy))
-    assert 'managed-launch' not in events
+    commands: list[list[str]] = []
+    _record_managed_launch(monkeypatch, commands)
+
+    assert launcher.launch_managed(cast('object', config), cast('object', proxy)).running
+
+    assert len(commands) == 1
+    assert commands[0][1:3] == ['run', '--native']
+    assert '-protocolString' not in commands[0]
+
+
+def test_macos_keychain_browser_without_a_cookie_still_launches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Chrome and Safari keep their cookies in the keychain, which the automatic
+    # ticket path refuses to read, so no cookie at all is a normal outcome
+    _app, _events, proxy, config = _managed_fixture(monkeypatch, tmp_path)
+    config.proxy_features_enabled = False
+    config.macos_auth_source = 'Chrome'
+    monkeypatch.setattr(launcher, '_check_managed_session', lambda *_args: False)
+    keychain_reads: list[bool] = []
+
+    def probe(*, include_keychain_browsers: bool) -> str | None:
+        keychain_reads.append(include_keychain_browsers)
+        return None
+
+    monkeypatch.setattr(launcher.roblox_auth, 'get_roblosecurity', probe)
+    monkeypatch.setattr(
+        launcher.roblox_client_ticket,
+        'get_auth_ticket',
+        lambda _cookie: pytest.fail('No ticket can be requested without a cookie'),
+    )
+    commands: list[list[str]] = []
+    _record_managed_launch(monkeypatch, commands)
+
+    assert launcher.launch_managed(cast('object', config), cast('object', proxy)).running
+
+    assert keychain_reads == [False]
+    assert len(commands) == 1
+    assert '-protocolString' not in commands[0]
 
 
 def test_macos_existing_browser_launch_ticket_is_preserved(

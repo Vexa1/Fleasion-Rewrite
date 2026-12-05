@@ -517,6 +517,34 @@ def _watch_macos_hosts_session(
     ).start()
 
 
+def _player_ticket_launch_uri() -> str | None:
+    """Build a Player ticket launch, or None so the Player can sign in itself"""
+    cookie = roblox_auth.get_roblosecurity(include_keychain_browsers=False)
+    if not cookie:
+        # Chrome and Safari keep their cookies in the keychain, which this path
+        # deliberately does not read, so a selected browser may have no cookie
+        log_buffer.log(
+            'Launcher',
+            'No readable browser session for a Player ticket; launching Roblox to sign in',
+        )
+        return None
+    ticket = roblox_client_ticket.get_auth_ticket(cookie)
+    if not ticket:
+        log_buffer.log(
+            'Launcher',
+            'Roblox issued no Player authentication ticket; launching Roblox to sign in',
+        )
+        return None
+    try:
+        return roblox_client_ticket.build_auth_ticket_app_uri(ticket)
+    except ValueError:
+        log_buffer.log(
+            'Launcher',
+            'Roblox supplied an invalid Player authentication ticket; launching to sign in',
+        )
+        return None
+
+
 def launch_managed(
     config_manager: ConfigManager,
     proxy_master: ProxyMaster | None,
@@ -605,19 +633,9 @@ def launch_managed(
                 # Do not place a web browser cookie into the Player's cookie jar
                 if announce:
                     announce('Authenticating Roblox Player with the selected browser session...')
-                cookie = roblox_auth.get_roblosecurity(include_keychain_browsers=False)
-                if not cookie:
-                    msg = 'Could not retrieve the selected Roblox browser session for launch'
-                    raise ManagedLaunchError(msg)
-                ticket = roblox_client_ticket.get_auth_ticket(cookie)
-                if not ticket:
-                    msg = 'Roblox did not issue an authentication ticket for the managed Player'
-                    raise ManagedLaunchError(msg)
-                try:
-                    launch_uri = roblox_client_ticket.build_auth_ticket_app_uri(ticket)
-                except ValueError as exc:
-                    msg = 'Roblox supplied an invalid authentication ticket'
-                    raise ManagedLaunchError(msg) from exc
+                # A missing or unusable ticket is not fatal: launch anyway and let
+                # the Player show its own sign-in instead of refusing to start
+                launch_uri = _player_ticket_launch_uri()
             elif attempt and refresh_launch_uri is not None:
                 launch_uri = refresh_launch_uri()
                 _validate_launch_uri(launch_uri)
