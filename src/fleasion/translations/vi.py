@@ -111,6 +111,7 @@ VIETNAMESE: dict[str, str] = {
     'macos_rosemary.read_countdown': 'TÔI ĐÃ ĐỌC NỘI DUNG TRÊN ({seconds}giây)',
     'macos_rosemary.consent_title': 'Tải Rosemary',
     'macos_rosemary.consent_message': 'Cho phép Fleasion tải Rosemary để chạy Roblox?',
+    'macos_rosemary.ticket_less_notice': 'Roblox đang khởi động mà không có tài khoản. Hãy đăng nhập trong Roblox hoặc chọn trình duyệt mà Fleasion có thể đọc để đăng nhập tự động.',
     'macos_rosemary.progress_downloading': 'Đang tải Rosemary…',
     'macos_rosemary.progress_verifying': 'Đang xác minh Rosemary…',
     'macos_rosemary.not_available': 'Chưa có bản phát hành Rosemary cố định, đã xác minh, hỗ trợ truy cập bộ nhớ cho Fleasion. Việc cài đặt bị vô hiệu hóa cho đến khi các bản dựng macOS được xác minh.',

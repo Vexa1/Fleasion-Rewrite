@@ -517,32 +517,20 @@ def _watch_macos_hosts_session(
     ).start()
 
 
-def _player_ticket_launch_uri() -> str | None:
-    """Build a Player ticket launch, or None so the Player can sign in itself"""
+def _player_ticket_launch_uri() -> tuple[str | None, str | None]:
+    """Return a Player ticket launch URI, plus why None was returned"""
     cookie = roblox_auth.get_roblosecurity(include_keychain_browsers=False)
     if not cookie:
         # Chrome and Safari keep their cookies in the keychain, which this path
         # deliberately does not read, so a selected browser may have no cookie
-        log_buffer.log(
-            'Launcher',
-            'No readable browser session for a Player ticket; launching Roblox to sign in',
-        )
-        return None
+        return None, 'No readable browser session for a Player ticket'
     ticket = roblox_client_ticket.get_auth_ticket(cookie)
     if not ticket:
-        log_buffer.log(
-            'Launcher',
-            'Roblox issued no Player authentication ticket; launching Roblox to sign in',
-        )
-        return None
+        return None, 'Roblox issued no Player authentication ticket'
     try:
-        return roblox_client_ticket.build_auth_ticket_app_uri(ticket)
+        return roblox_client_ticket.build_auth_ticket_app_uri(ticket), None
     except ValueError:
-        log_buffer.log(
-            'Launcher',
-            'Roblox supplied an invalid Player authentication ticket; launching to sign in',
-        )
-        return None
+        return None, 'Roblox supplied an invalid Player authentication ticket'
 
 
 def launch_managed(
@@ -550,6 +538,7 @@ def launch_managed(
     proxy_master: ProxyMaster | None,
     *,
     announce: Callable[[str], None] | None = None,
+    notice: Callable[[str], None] | None = None,
     launch_uri: str | None = None,
     refresh_launch_uri: Callable[[], str] | None = None,
     download_progress: Callable[[int, int | None], None] | None = None,
@@ -635,7 +624,14 @@ def launch_managed(
                     announce('Authenticating Roblox Player with the selected browser session...')
                 # A missing or unusable ticket is not fatal: launch anyway and let
                 # the Player show its own sign-in instead of refusing to start
-                launch_uri = _player_ticket_launch_uri()
+                launch_uri, ticket_issue = _player_ticket_launch_uri()
+                if ticket_issue is not None:
+                    message = f'{ticket_issue}; Roblox is starting without an account'
+                    log_buffer.log('Launcher', message)
+                    if announce:
+                        announce(message)
+                    if notice is not None:
+                        notice(message)
             elif attempt and refresh_launch_uri is not None:
                 launch_uri = refresh_launch_uri()
                 _validate_launch_uri(launch_uri)

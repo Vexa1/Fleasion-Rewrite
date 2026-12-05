@@ -111,6 +111,7 @@ ENGLISH: dict[str, str] = {
     'macos_rosemary.read_countdown': 'I READ THE ABOVE ({seconds}s)',
     'macos_rosemary.consent_title': 'Download Rosemary',
     'macos_rosemary.consent_message': 'Let Fleasion download Rosemary to run Roblox?',
+    'macos_rosemary.ticket_less_notice': 'Roblox is starting without an account. Sign in inside Roblox, or pick a browser Fleasion can read to log in automatically.',
     'macos_rosemary.progress_downloading': 'Downloading Rosemary…',
     'macos_rosemary.progress_verifying': 'Verifying Rosemary…',
     'macos_rosemary.not_available': 'A valid pinned upstream Rosemary build for macOS is not available right now. Please try again later.',

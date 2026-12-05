@@ -111,6 +111,7 @@ FILIPINO: dict[str, str] = {
     'macos_rosemary.read_countdown': 'NABASA KO ANG NASA ITAAS ({seconds}s)',
     'macos_rosemary.consent_title': 'I-download ang Rosemary',
     'macos_rosemary.consent_message': 'Payagan ang Fleasion na i-download ang Rosemary upang patakbuhin ang Roblox?',
+    'macos_rosemary.ticket_less_notice': 'Magsisimula ang Roblox nang walang account. Mag-sign in sa loob ng Roblox, o pumili ng browser na kayang basahin ng Fleasion para awtomatikong mag-sign in.',
     'macos_rosemary.progress_downloading': 'Dina-download ang Rosemary…',
     'macos_rosemary.progress_verifying': 'Vine-verify ang Rosemary…',
     'macos_rosemary.not_available': 'Wala pang beripikadong naka-pin na Rosemary release na sumusuporta sa memory access ng Fleasion. Naka-disable ang pag-install hanggang ma-verify ang mga macOS build.',

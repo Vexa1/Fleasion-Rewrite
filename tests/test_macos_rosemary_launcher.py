@@ -324,13 +324,19 @@ def test_macos_automatic_ticket_failure_launches_guest_without_a_ticket(
     monkeypatch.setattr(launcher.roblox_auth, 'get_roblosecurity', lambda **_kw: 'synthetic-cookie')
     monkeypatch.setattr(launcher.roblox_client_ticket, 'get_auth_ticket', lambda _cookie: None)
     commands: list[list[str]] = []
+    notices: list[str] = []
     _record_managed_launch(monkeypatch, commands)
 
-    assert launcher.launch_managed(cast('object', config), cast('object', proxy)).running
+    assert launcher.launch_managed(
+        cast('object', config), cast('object', proxy), notice=notices.append
+    ).running
 
     assert len(commands) == 1
     assert commands[0][1:3] == ['run', '--native']
     assert '-protocolString' not in commands[0]
+    assert len(notices) == 1
+    assert 'authentication ticket' in notices[0]
+    assert 'without an account' in notices[0]
 
 
 def test_macos_keychain_browser_without_a_cookie_still_launches(
@@ -355,13 +361,18 @@ def test_macos_keychain_browser_without_a_cookie_still_launches(
         lambda _cookie: pytest.fail('No ticket can be requested without a cookie'),
     )
     commands: list[list[str]] = []
+    notices: list[str] = []
     _record_managed_launch(monkeypatch, commands)
 
-    assert launcher.launch_managed(cast('object', config), cast('object', proxy)).running
+    assert launcher.launch_managed(
+        cast('object', config), cast('object', proxy), notice=notices.append
+    ).running
 
     assert keychain_reads == [False]
     assert len(commands) == 1
     assert '-protocolString' not in commands[0]
+    assert len(notices) == 1
+    assert 'No readable browser session' in notices[0]
 
 
 def test_macos_existing_browser_launch_ticket_is_preserved(

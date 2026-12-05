@@ -113,6 +113,7 @@ ARABIC: dict[str, str] = {
     'macos_rosemary.read_countdown': 'قرأت ما سبق ({seconds} ث)',
     'macos_rosemary.consent_title': 'تنزيل Rosemary',
     'macos_rosemary.consent_message': 'هل تسمح لـ Fleasion بتنزيل Rosemary لتشغيل Roblox؟',
+    'macos_rosemary.ticket_less_notice': 'سيبدأ Roblox بدون حساب. سجّل الدخول داخل Roblox، أو اختر متصفحًا يستطيع Fleasion قراءته لتسجيل الدخول تلقائيًا.',
     'macos_rosemary.progress_downloading': 'جارٍ تنزيل Rosemary…',
     'macos_rosemary.progress_verifying': 'جارٍ التحقق من Rosemary…',
     'macos_rosemary.not_available': 'لم يتوفر بعد إصدار Rosemary مثبّت ومتحقق منه يدعم قراءة الذاكرة لـ Fleasion. التثبيت معطّل حتى تنجح عمليات بناء macOS والتحقق منها.',

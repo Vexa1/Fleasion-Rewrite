@@ -111,6 +111,7 @@ TURKISH: dict[str, str] = {
     'macos_rosemary.read_countdown': 'YUKARIDAKİLERİ OKUDUM ({seconds}sn)',
     'macos_rosemary.consent_title': 'Rosemary’yi indir',
     'macos_rosemary.consent_message': 'Fleasion, Roblox’u çalıştırmak için Rosemary’yi indirsin mi?',
+    'macos_rosemary.ticket_less_notice': 'Roblox hesapsız başlıyor. Roblox içinde oturum açın veya otomatik giriş için Fleasion’ın okuyabildiği bir tarayıcı seçin.',
     'macos_rosemary.progress_downloading': 'Rosemary indiriliyor…',
     'macos_rosemary.progress_verifying': 'Rosemary doğrulanıyor…',
     'macos_rosemary.not_available': 'Fleasion bellek erişimini destekleyen doğrulanmış, sabitlenmiş bir Rosemary sürümü henüz mevcut değil. macOS derlemeleri doğrulanana kadar kurulum devre dışıdır.',

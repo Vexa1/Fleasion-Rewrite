@@ -111,6 +111,7 @@ DUTCH: dict[str, str] = {
     'macos_rosemary.read_countdown': 'IK HEB HET BOVENSTAANDE GELEZEN ({seconds}s)',
     'macos_rosemary.consent_title': 'Rosemary downloaden',
     'macos_rosemary.consent_message': 'Mag Fleasion Rosemary downloaden om Roblox te starten?',
+    'macos_rosemary.ticket_less_notice': 'Roblox start zonder account. Log in binnen Roblox, of kies een browser die Fleasion kan lezen om automatisch in te loggen.',
     'macos_rosemary.progress_downloading': 'Rosemary downloaden…',
     'macos_rosemary.progress_verifying': 'Rosemary controleren…',
     'macos_rosemary.not_available': 'Er is nog geen gecontroleerde, vastgezette Rosemary-release met geheugentoegang voor Fleasion beschikbaar. Installatie blijft uitgeschakeld totdat de macOS-builds zijn geverifieerd.',

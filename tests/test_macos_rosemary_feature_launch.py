@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from fleasion.gui import macos_rosemary_launch, rando_stuff_tab, subplace_joiner_tab
 from fleasion.utils import macos_rosemary_gate
 from fleasion.utils import macos_rosemary_installer
-from fleasion.localization import get_language, set_language
+from fleasion.localization import get_language, set_language, tr
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -470,3 +470,51 @@ def test_mac_subplace_ticket_retry_uses_same_selected_account(
     refresh = captured[0][1]
     assert callable(refresh)
     assert refresh() == initial.replace('old-ticket', 'new-ticket')
+
+
+def test_ticket_less_launch_shows_a_visible_notice(
+    monkeypatch: pytest.MonkeyPatch, app: QApplication
+) -> None:
+    del app
+    old_language = get_language()
+    set_language('en')
+    try:
+        parent = QWidget()
+        controller = macos_rosemary_launch.ManagedRobloxLaunch(
+            parent, cast('ConfigManager', SimpleNamespace(proxy_features_enabled=False)), None
+        )
+        shown: list[str] = []
+        monkeypatch.setattr(
+            QMessageBox,
+            'information',
+            lambda _parent, title, text: shown.append(f'{title}|{text}'),
+        )
+        controller.notice.emit(
+            'No readable browser session for a Player ticket; Roblox is starting without an account'
+        )
+        controller._on_finished(True, 'Ready')  # pyright: ignore[reportPrivateUsage]
+        assert shown == [f"{tr('macos_rosemary.title')}|{tr('macos_rosemary.ticket_less_notice')}"]
+
+        # The notice belongs to one launch only
+        controller._on_finished(True, 'Ready')  # pyright: ignore[reportPrivateUsage]
+        assert len(shown) == 1
+        parent.close()
+    finally:
+        set_language(old_language)
+
+
+def test_successful_ticket_launch_shows_no_notice(
+    monkeypatch: pytest.MonkeyPatch, app: QApplication
+) -> None:
+    del app
+    parent = QWidget()
+    controller = macos_rosemary_launch.ManagedRobloxLaunch(
+        parent, cast('ConfigManager', SimpleNamespace(proxy_features_enabled=False)), None
+    )
+    shown: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, 'information', lambda _parent, title, text: shown.append(title)
+    )
+    controller._on_finished(True, 'Ready')  # pyright: ignore[reportPrivateUsage]
+    assert not shown
+    parent.close()

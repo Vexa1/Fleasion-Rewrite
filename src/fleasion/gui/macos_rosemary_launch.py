@@ -33,6 +33,7 @@ class ManagedRobloxLaunch(QObject):
 
     progress = Signal(str)
     download_progress = Signal(int, int)
+    notice = Signal(str)
     finished = Signal(bool, str)
 
     def __init__(
@@ -50,8 +51,10 @@ class ManagedRobloxLaunch(QObject):
         self._pending_refresh: Callable[[], str] | None = None
         self._download_dialog: RosemaryDownloadProgressDialog | None = None
         self._launch_dialog: RosemaryLaunchProgressDialog | None = None
+        self._launch_notice: str | None = None
         self.progress.connect(self._show_progress)
         self.download_progress.connect(self._on_download_progress)
+        self.notice.connect(self._on_notice)
         self.finished.connect(self._on_finished)
 
     @property
@@ -105,6 +108,7 @@ class ManagedRobloxLaunch(QObject):
         self._busy = True
         self._pending_target = target
         self._pending_refresh = refresh_launch_uri
+        self._launch_notice = None
         if download_needed:
             self._download_dialog = RosemaryDownloadProgressDialog(self._window)
             self._download_dialog.show()
@@ -126,6 +130,7 @@ class ManagedRobloxLaunch(QObject):
                 self._config_manager,
                 proxy_master,
                 announce=self.progress.emit,
+                notice=self.notice.emit,
                 launch_uri=self._pending_target,
                 refresh_launch_uri=self._pending_refresh,
                 download_progress=(
@@ -160,6 +165,12 @@ class ManagedRobloxLaunch(QObject):
         if self._download_dialog is not None:
             self._download_dialog.update_bytes(received, total if total >= 0 else None)
 
+    @Slot(str)
+    def _on_notice(self, message: str) -> None:
+        # The success path shows no dialog, so keep the note for the finish handler
+        log_buffer.log('Launcher', message)
+        self._launch_notice = message
+
     @Slot(bool, str)
     def _on_finished(self, success: bool, message: str) -> None:
         if self._launch_dialog is not None:
@@ -179,8 +190,15 @@ class ManagedRobloxLaunch(QObject):
         refresh_settings = getattr(self._window, 'refresh_settings_tab', None)
         if callable(refresh_settings):
             refresh_settings()
+        notice, self._launch_notice = self._launch_notice, None
         if success:
             log_buffer.log('Launcher', message)
+            if notice is not None:
+                QMessageBox.information(
+                    self._window,
+                    tr('macos_rosemary.title'),
+                    tr('macos_rosemary.ticket_less_notice'),
+                )
         else:
             QMessageBox.warning(self._window, tr('macos_rosemary.launch_failed'), message)
 
