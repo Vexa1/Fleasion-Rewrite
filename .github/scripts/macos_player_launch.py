@@ -49,6 +49,18 @@ LAUNCH_SECONDS = 30.0
 LOG_ROOT = Path.home() / 'Library/Logs/Roblox'
 CRASH_ROOT = Path.home() / 'Library/Logs/DiagnosticReports'
 INTERESTING = ('TlsVerificationFail', 'HttpError', 'certificate', 'Certificate', 'TLS', 'proxy')
+# the settings-load trail, printed in full because the whole question is whether
+# this build reads file-delivered settings at all
+SETTINGS_TOKENS = (
+    'ClientSettings',
+    'ClientAppSettings',
+    'LoadClientSettings',
+    'GetClientSettings',
+    'EngineFolder',
+    'IxpSettings',
+    'FlagCache',
+    'flag_cache',
+)
 
 
 def record(line: str) -> None:
@@ -341,9 +353,12 @@ def seed_local_settings(binary: Path, *, enabled: bool) -> str:
     files are the only way to select the system store before any request exists.
     """
     bundle = binary.parents[2]
+    home = Path.home()
     targets = [
         bundle / 'Contents/Resources/ClientSettings/ClientAppSettings.json',
         bundle / 'Contents/MacOS/ClientSettings/ClientAppSettings.json',
+        home / 'Library/Application Support/Roblox/ClientSettings/ClientAppSettings.json',
+        home / 'Library/Roblox/ClientSettings/ClientAppSettings.json',
     ]
     written: list[str] = []
     for target in targets:
@@ -410,10 +425,17 @@ def report_player_lines(files: Iterable[Path]) -> None:
         # that it never reached the network layer
         for line in lines[:40]:
             record(f'    {line[:400]}')
-        if len(lines) > 40:
-            for line in lines[40:]:
-                if any(token in line for token in INTERESTING):
-                    record(f'  * {line[:300]}')
+        for extra in lines[40:]:
+            if any(token in extra for token in INTERESTING):
+                record(f'  * {extra[:300]}')
+        settings = [
+            f'{number}: {line[:400]}'
+            for number, line in enumerate(lines, start=1)
+            if any(token in line for token in SETTINGS_TOKENS)
+        ]
+        record(f'  settings-load lines: {len(settings)}')
+        for line in settings[:25]:
+            record(f'  S {line}')
 
 
 async def run_variant(
