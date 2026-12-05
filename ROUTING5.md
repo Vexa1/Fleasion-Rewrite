@@ -102,7 +102,50 @@ The Player's own log names the store it used: grep the baseline Player log for
 `RbxTransportTls` / `Loading trusted CA certificate from` — that line is the
 direct evidence of which CA file (if any) was loaded.
 
-## 7. Fix shape, once step 1 or 4 identifies the cause
+## 7. Variant implemented: launch warmup passthrough
+
+`FLEASION_MACOS_LAUNCH_WARMUP_SECONDS` (default unset/0 = current behaviour).
+When set, a managed macOS launch arms `ProxyMaster.begin_macos_launch_warmup()`
+immediately before `launch_managed_process`. The window adds every
+`INTERCEPT_HOSTS` entry to the proxy's exclusion set, so CONNECTs for those hosts
+are **tunnelled** instead of TLS-terminated, then a timer restores the exact
+pre-warmup exclusion set so later traffic is intercepted again. A re-arm keeps the
+original baseline, so overlapping windows cannot leak an exclusion.
+
+Files: `proxy/master.py` (`macos_launch_warmup_seconds`,
+`begin_macos_launch_warmup`, `_end_macos_launch_warmup`,
+`macos_launch_warmup_remaining`, timer cancel in `stop()`),
+`utils/macos_rosemary_launcher.py` (arms it just before the guest starts),
+`tests/test_macos_launch_warmup.py` (six tests: env parsing, arm/restore,
+off-macOS refusal, zero window, re-arm baseline, timer expiry).
+
+Runtime evidence from this VM against the live CDN, using the real proxy:
+
+```
+WARMUP (excluded, tunnelled): TLSv1.3 subject='corp.roblox.com' issuer='DigiCert Inc'
+  -> HTTP/1.1 200 OK {"version":"0.749.0.7491426",...}
+ARMED  (intercepted):         VERIFY FAILED: unable to get local issuer certificate
+```
+
+The second line is the Player's `TlsVerificationFail` reproduced locally: a client
+whose trust store is the public roots rejects the intercepted leaf, and accepts
+the genuine chain when the host is tunnelled.
+
+What this does and does not fix: the warmup makes the first settings fetch
+succeed, which is the fetch whose failure kills the launch. It does **not** make
+the Player trust our leaf afterwards — while `DFFlagHttpUseEmbeddedCaCerts` keeps
+its upstream value the Player validates against the compiled 151-cert store, so
+any later intercepted connection (assetdelivery, gamejoin, CDNs) fails the same
+way once the window ends. The durable options are therefore:
+
+1. run the window long enough to cover asset loading, i.e. treat warmup as the
+   product behaviour for the Player session, and
+2. prefer the splice transport on macOS (`_use_splice_transport`, no CA at all) so
+   nothing depends on the Player's trust store, or
+3. find a way to make the Player read the file store at startup — the local
+   `ClientAppSettings.json` allowlist question is still open.
+
+## 8. Fix shape, once step 1 or 4 identifies the cause
 
 - If trust delivery: install the root in a domain `SecTrust` honours (or verify
   and fail loudly before launch when the trust setting is not effective), and

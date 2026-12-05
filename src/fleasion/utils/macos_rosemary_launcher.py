@@ -642,6 +642,17 @@ def launch_managed(
                     hosts_generation = None
                     msg = 'Fleasion Hosts File proxy did not become ready; Roblox was not launched'
                     raise ManagedLaunchError(msg)
+            arm_warmup = (
+                getattr(proxy_master, 'begin_macos_launch_warmup', None)
+                if proxy_master is not None
+                else None
+            )
+            if callable(arm_warmup) and arm_warmup():
+                log_buffer.log(
+                    'Launcher',
+                    'Launch warmup active: intercepted hosts use passthrough until the '
+                    'first settings fetch completes',
+                )
             if announce:
                 announce('Launching Roblox through pinned Rosemary...')
             probe = macos_rosemary_update_monitor.PlayerLogProbe()

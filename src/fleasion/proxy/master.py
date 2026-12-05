@@ -4362,6 +4362,29 @@ def _generate_proxy_certificate(
         return None
 
 
+MACOS_LAUNCH_WARMUP_ENV = 'FLEASION_MACOS_LAUNCH_WARMUP_SECONDS'
+_MACOS_LAUNCH_WARMUP_MAX_SECONDS = 120.0
+
+
+def macos_launch_warmup_seconds() -> float:
+    """Return the opt-in macOS launch passthrough window, in seconds.
+
+    The macOS Player validates intercepted hosts against the CA store compiled
+    into its binary while ``DFFlagHttpUseEmbeddedCaCerts`` keeps its upstream
+    value, so a TLS-terminated first request fails verification. A warmup window
+    keeps interception off at launch so the real Roblox chain answers the first
+    settings fetch. Zero (the default) keeps the existing behaviour.
+    """
+    raw = os.environ.get(MACOS_LAUNCH_WARMUP_ENV, '').strip()
+    if not raw:
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    return min(max(value, 0.0), _MACOS_LAUNCH_WARMUP_MAX_SECONDS)
+
+
 class ProxyMaster:
     """Manages the Fleasion proxy lifecycle."""
 
@@ -4414,6 +4437,10 @@ class ProxyMaster:
         self._macos_managed_hosts_armed = False
         self._macos_managed_hosts_generation = 0
         self._macos_managed_hosts_lock = threading.RLock()
+        self._macos_launch_warmup_lock = threading.Lock()
+        self._macos_launch_warmup_timer: threading.Timer | None = None
+        self._macos_launch_warmup_deadline = 0.0
+        self._macos_launch_warmup_saved_excluded: set[str] | None = None
         self._active_linux_client_installation = (
             _selected_linux_client_installation() if IS_LINUX else None
         )
@@ -5226,6 +5253,70 @@ class ProxyMaster:
             excluded_hosts.difference_update(CUSTOM_FFLAGS_INTERCEPT_HOSTS)
         self._env_proxy_intercept_excluded_hosts = excluded_hosts
         self._proxy.set_intercept_excluded_hosts(excluded_hosts)
+
+    def begin_macos_launch_warmup(self, seconds: float | None = None) -> bool:
+        """Keep every intercepted host on tunnel passthrough for one launch.
+
+        Returns whether a window was armed. The pre-warmup exclusions are saved
+        so restoring interception cannot drop an exclusion other features set.
+        """
+        window = macos_launch_warmup_seconds() if seconds is None else max(0.0, seconds)
+        proxy = self._proxy
+        if window <= 0 or proxy is None or not IS_MACOS:
+            return False
+        end_at = time.monotonic() + window
+        with self._macos_launch_warmup_lock:
+            timer = self._macos_launch_warmup_timer
+            if timer is not None:
+                timer.cancel()
+                self._macos_launch_warmup_timer = None
+            if self._macos_launch_warmup_saved_excluded is None:
+                self._macos_launch_warmup_saved_excluded = set(
+                    cast('set[str]', self._env_proxy_intercept_excluded_hosts)
+                )
+            excluded = set(self._macos_launch_warmup_saved_excluded)
+            excluded.update(INTERCEPT_HOSTS)
+            self._env_proxy_intercept_excluded_hosts = excluded
+            proxy.set_intercept_excluded_hosts(excluded)
+            self._macos_launch_warmup_deadline = end_at
+            log_buffer.log(
+                'TLS',
+                f'macOS launch warmup armed for {window:g}s: intercepted hosts use '
+                'passthrough so the first settings fetch is not TLS-terminated',
+            )
+            timer = threading.Timer(window, self._end_macos_launch_warmup)
+            timer.daemon = True
+            self._macos_launch_warmup_timer = timer
+            timer.start()
+        return True
+
+    def _end_macos_launch_warmup(self) -> None:
+        """Restore interception and the exclusions saved before the warmup."""
+        with self._macos_launch_warmup_lock:
+            timer = self._macos_launch_warmup_timer
+            if timer is not None:
+                timer.cancel()
+            self._macos_launch_warmup_timer = None
+            self._macos_launch_warmup_deadline = 0.0
+            saved = self._macos_launch_warmup_saved_excluded
+            self._macos_launch_warmup_saved_excluded = None
+            if saved is None:
+                return
+            self._env_proxy_intercept_excluded_hosts = set(saved)
+            proxy = self._proxy
+            if proxy is not None:
+                proxy.set_intercept_excluded_hosts(saved)
+            log_buffer.log(
+                'TLS',
+                'macOS launch warmup ended: interception restored for the intercepted hosts',
+            )
+
+    def macos_launch_warmup_remaining(self) -> float:
+        """Return the seconds left in the launch warmup window."""
+        deadline = self._macos_launch_warmup_deadline
+        if deadline <= 0.0:
+            return 0.0
+        return max(deadline - time.monotonic(), 0.0)
 
     def _start_linux_sober_custom_fflag_timer(self) -> None:
         """Arm Linux ClientSettings interception after Sober's bootstrap window."""
@@ -6111,6 +6202,10 @@ class ProxyMaster:
             self._macos_managed_hosts_generation += 1
 
     def stop(self) -> None:
+        if getattr(self, '_macos_launch_warmup_saved_excluded', None) is not None or (
+            getattr(self, '_macos_launch_warmup_timer', None) is not None
+        ):
+            self._end_macos_launch_warmup()
         if IS_MACOS:
             # Keep this under the arm lock so a managed launch cannot observe a
             # half-cleared arm, and so an in-flight release cannot re-arm it
