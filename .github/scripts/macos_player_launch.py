@@ -274,9 +274,52 @@ def launch(binary: Path, *, seconds: float, env_proxy: int | None) -> dict[str, 
     }
 
 
+def install_proxy_probe() -> list[dict[str, object]]:
+    """Record the bytes each accepted connection actually delivers.
+
+    The listener binds the handler by class, so the wrapper has to be installed on
+    ``FleasionProxy`` itself; instances created afterwards all report here.
+    """
+    records: list[dict[str, object]] = []
+    original = FleasionProxy._handle_client  # ruff: ignore[private-member-access]
+
+    class Tee:
+        def __init__(self, reader: Any, sink: Any) -> None:
+            self._reader = reader
+            self._sink = sink
+
+        async def readline(self) -> bytes:
+            data = await self._reader.readline()
+            self._sink(data)
+            return data
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._reader, name)
+
+    async def counting(self: Any, reader: Any, writer: Any) -> None:
+        entry: dict[str, object] = {'bytes': 0, 'first': ''}
+        records.append(entry)
+        peer = writer.get_extra_info('peername')
+        entry['peer'] = f'{peer[0]}:{peer[1]}' if peer else '?'
+
+        def sink(data: bytes) -> None:
+            entry['bytes'] = int(entry['bytes']) + len(data)  # type: ignore[arg-type]
+            text = str(entry['first'])
+            if len(text) < 300:
+                entry['first'] = text + data.decode('utf-8', 'replace')
+
+        try:
+            await original(self, Tee(reader, sink), writer)
+        finally:
+            entry['closed'] = True
+
+    FleasionProxy._handle_client = counting  # ruff: ignore[private-member-access]
+    return records
+
+
 async def build_proxy(
     output: Path, *, exclude_hosts: Iterable[str], force_flag: bool
-) -> tuple[FleasionProxy, dict[str, int]]:
+) -> FleasionProxy:
     """Start a real proxy instance with the requested interception policy."""
     work = output / f'certs-{len(exclude_hosts)}-{int(force_flag)}'
     work.mkdir(parents=True, exist_ok=True)
@@ -302,18 +345,9 @@ async def build_proxy(
         cert_cache_dir=work,
         custom_fflag_modifier=modifier,
     )
-    hits: dict[str, int] = {'accepts': 0}
-    original = proxy._handle_client  # ruff: ignore[private-member-access]
-
-    async def counting_client(reader: Any, writer: Any) -> None:
-        hits['accepts'] += 1
-        await original(reader, writer)
-
-    # the listener captures the handler at start(), so wrap before listening
-    proxy._handle_client = counting_client  # ruff: ignore[private-member-access]
     await proxy.start()
     proxy.set_intercept_excluded_hosts(sorted(exclude_hosts))
-    return proxy, hits
+    return proxy
 
 
 def report_player_lines(files: Iterable[Path]) -> None:
@@ -351,11 +385,11 @@ async def run_variant(
     logs_before = snapshot(LOG_ROOT)
     crashes_before = snapshot(CRASH_ROOT)
     proxy: FleasionProxy | None = None
-    hits: dict[str, int] = {'accepts': 0}
     port: int | None = None
+    tunnels: list[dict[str, object]] = []
     if intercept:
         exclude = INTERCEPT_HOSTS if exclude_warmup else ()
-        proxy, hits = await build_proxy(output, exclude_hosts=exclude, force_flag=force_flag)
+        proxy = await build_proxy(output, exclude_hosts=exclude, force_flag=force_flag)
         port = proxy.port
         record(
             f'[{name}] proxy on 127.0.0.1:{port}; '
@@ -366,10 +400,12 @@ async def run_variant(
         setting = set_system_proxy(service, port)
         if setting:
             record(f'[{name}] system proxy: {setting[:600]}')
+    tunnel_start = len(PROBE_RECORDS)
     try:
         outcome = launch(binary, seconds=LAUNCH_SECONDS, env_proxy=port)
         if proxy is not None:
-            record(f'[{name}] connections accepted by the proxy: {hits["accepts"]}')
+            tunnels = list(PROBE_RECORDS[tunnel_start:])
+            record(f'[{name}] connections accepted by the proxy: {len(tunnels)}')
     finally:
         if proxy is not None:
             await proxy.stop()
@@ -383,6 +419,12 @@ async def run_variant(
         f'expired={outcome.get("expired")} returncode={outcome.get("returncode")} '
         f'signal={outcome.get("signal")}'
     )
+    for tunnel in tunnels:
+        flat = ' '.join(str(tunnel.get('first', '')).split())
+        record(
+            f'[{name}] tunnel from {tunnel.get("peer")}: '
+            f'{tunnel.get("bytes")} bytes: {flat[:220]!r}'
+        )
     for sample in outcome.get('samples', []):  # type: ignore[union-attr]
         record(f'[{name}] {str(sample)[:600]}')
     record(f'[{name}] Roblox logs: {[path.name for path in logs] or "none"}')
@@ -394,7 +436,15 @@ async def run_variant(
         for line in str(outcome['output']).splitlines()[-15:]:
             record(f'    {line[:200]}')
     report_player_lines(logs)
-    return {'name': name, 'outcome': {k: v for k, v in outcome.items() if k != 'output'}, 'logs': [p.name for p in logs]}
+    return {
+        'name': name,
+        'outcome': {k: v for k, v in outcome.items() if k != 'output'},
+        'logs': [p.name for p in logs],
+        'tunnels': tunnels,
+    }
+
+
+PROBE_RECORDS: list[dict[str, object]] = []
 
 
 def main() -> int:
@@ -415,6 +465,7 @@ async def _run(output: Path) -> int:
     record(f'player binary: {binary} ({binary.stat().st_size} bytes)')
     service = network_service()
     record(f'network service for the proxy: {service!r}')
+    PROBE_RECORDS.extend(install_proxy_probe())
 
     variants = [
         ('baseline', {'intercept': False, 'exclude_warmup': False, 'force_flag': False}),
