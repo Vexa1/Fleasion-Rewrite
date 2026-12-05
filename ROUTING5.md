@@ -75,7 +75,34 @@ this environment, so no warmup or trust fix could be validated by a real launch.
    by `macos_rosemary_launcher.launch_managed`), and check the AppleBlox/Froststrap
    snapshot copies are patched before the Player starts rather than after.
 
-## 6. Fix shape, once step 1 or 4 identifies the cause
+## 6. Static analysis of the real Player build (no Mac required)
+
+Downloaded the exact build from `setup.rbxcdn.com/mac/version-b1d67a8b6a484cff-RobloxPlayer.zip`
+(160 MB, `client-version/MacPlayer` confirms `0.749.0.7491426`) and scanned
+`RobloxPlayer.app/Contents/MacOS/RobloxPlayer` (Mach-O x86_64, 126,100,336 B):
+
+| Probe | Result |
+|---|---|
+| `SecTrustEvaluate`, `SecTrustEvaluateWithError`, `SecTrustSetAnchorCertificates`, `SecTrustCopyAnchorCertificates`, `SecTrustSettings*`, `kSecTrustSettingsResult`, `SecPolicyCreateSSL` | **0 occurrences each** — the Player never asks macOS to validate a chain |
+| `Security.framework` | linked, but only for non-TLS services (`SecItemCopyMatching` ×2) |
+| `SSL_CTX_load_verify_locations`, `X509_verify_cert` | present — BoringSSL validates against a **file** store |
+| `BEGIN CERTIFICATE` literals inside the binary | **151** |
+| certs in the shipped `Resources/ssl/cacert.pem` | **151**, and **all 151** first base64 lines appear inside the binary |
+| log strings | `[DFLog::RbxTransportTls] Loading trusted CA certificate from {}`, `SSL_CTX_load_verify_locations: {}`, `Failed to allocate embedded CA certificate store`, `Failed to load embedded CA certificates` |
+
+So the "embedded CA certs" of `DFFlagHttpUseEmbeddedCaCerts` are a **compiled copy of
+the same 151-cert Mozilla bundle** that ships as `ssl/cacert.pem`. With the live
+value `True`, the Player validates against the compiled copy; editing the file
+changes something it does not read, and a keychain entry cannot matter at all
+because no `SecTrust` call exists. That is exactly the observed
+`TlsVerificationFail`, and it explains why every chain-level check on Fleasion's
+side passes.
+
+The Player's own log names the store it used: grep the baseline Player log for
+`RbxTransportTls` / `Loading trusted CA certificate from` — that line is the
+direct evidence of which CA file (if any) was loaded.
+
+## 7. Fix shape, once step 1 or 4 identifies the cause
 
 - If trust delivery: install the root in a domain `SecTrust` honours (or verify
   and fail loudly before launch when the trust setting is not effective), and
