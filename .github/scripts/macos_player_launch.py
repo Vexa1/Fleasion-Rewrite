@@ -707,6 +707,7 @@ async def run_variant(
             record(f'[{name}] system proxy: {setting[:600]}')
     tunnel_start = len(PROBE_RECORDS)
     tls_start = len(TLS_OUTCOMES)
+    exercised = False
     try:
         # The launch has to leave this thread: the proxy is an asyncio server on this
         # loop, and blocking here means it never accepts the Player's connections
@@ -733,6 +734,7 @@ async def run_variant(
                 seen = connects_after(targets, armed_at)
                 record(f'[{name}] armed window: {seen} new connection(s) to the armed host(s)')
                 if seen:
+                    exercised = True
                     break
         outcome = await running
         if proxy is not None:
@@ -774,8 +776,11 @@ async def run_variant(
             record(f'    {line[:200]}')
     report_tls_outcomes(name, TLS_OUTCOMES[tls_start:], output)
     report_player_lines(logs)
+    if arm_hosts:
+        record(f'[{name}] armed host exercised: {exercised}')
     return {
         'name': name,
+        'armed_exercised': exercised,
         'outcome': {k: v for k, v in outcome.items() if k != 'output'},
         'logs': [p.name for p in logs],
         'tunnels': tunnels,
@@ -888,12 +893,23 @@ async def _run(output: Path) -> int:
                 'force_flag': True,
                 'arm_after': 1.5,
                 'arm_hosts': ('fts.rbxcdn.com',),
+                'launches': 3,
             },
         ),
     ]
     results: list[dict[str, object]] = []
     for name, options in variants:
-        results.append(await run_variant(name, binary, output, service, **options))
+        launches = int(options.pop('launches', 1))  # type: ignore[arg-type]
+        for launch in range(1, launches + 1):
+            label = name if launch == 1 else f'{name}#{launch}'
+            result = await run_variant(label, binary, output, service, **options)
+            results.append(result)
+            if result.get('armed_exercised') or not options.get('arm_hosts'):
+                break
+            # The Player dials some hosts only in some sessions, so a window that
+            # was never hit is retried rather than reported as a finding
+            record(f'[{label}] armed host never dialled; relaunching {name} to retry')
+            await asyncio.sleep(2)
         await asyncio.sleep(2)
 
     summary = output / 'variants.json'
