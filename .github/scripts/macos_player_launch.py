@@ -402,7 +402,9 @@ async def run_variant(
             record(f'[{name}] system proxy: {setting[:600]}')
     tunnel_start = len(PROBE_RECORDS)
     try:
-        outcome = launch(binary, seconds=LAUNCH_SECONDS, env_proxy=port)
+        # The launch has to leave this thread: the proxy is an asyncio server on this
+        # loop, and blocking here means it never accepts the Player's connections
+        outcome = await asyncio.to_thread(launch, binary, seconds=LAUNCH_SECONDS, env_proxy=port)
         if proxy is not None:
             tunnels = list(PROBE_RECORDS[tunnel_start:])
             record(f'[{name}] connections accepted by the proxy: {len(tunnels)}')
