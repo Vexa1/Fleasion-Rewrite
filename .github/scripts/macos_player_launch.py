@@ -707,7 +707,6 @@ async def run_variant(
             record(f'[{name}] system proxy: {setting[:600]}')
     tunnel_start = len(PROBE_RECORDS)
     tls_start = len(TLS_OUTCOMES)
-    exercised = False
     try:
         # The launch has to leave this thread: the proxy is an asyncio server on this
         # loop, and blocking here means it never accepts the Player's connections
@@ -734,7 +733,6 @@ async def run_variant(
                 seen = connects_after(targets, armed_at)
                 record(f'[{name}] armed window: {seen} new connection(s) to the armed host(s)')
                 if seen:
-                    exercised = True
                     break
         outcome = await running
         if proxy is not None:
@@ -776,6 +774,12 @@ async def run_variant(
             record(f'    {line[:200]}')
     report_tls_outcomes(name, TLS_OUTCOMES[tls_start:], output)
     report_player_lines(logs)
+    # Exercised means the proxy actually terminated a connection to the armed host,
+    # which is decided when the CONNECT line is read rather than when it was accepted
+    exercised = any(
+        entry.get('mode') == 'intercepted' and entry_host(entry) in set(arm_hosts)
+        for entry in TLS_OUTCOMES[tls_start:]
+    )
     if arm_hosts:
         record(f'[{name}] armed host exercised: {exercised}')
     return {
@@ -861,6 +865,7 @@ async def _run(output: Path) -> int:
                 'force_flag': True,
                 'arm_after': 5.0,
                 'arm_hosts': ('assetdelivery.roblox.com',),
+                'launches': 2,
             },
         ),
         (
@@ -871,6 +876,7 @@ async def _run(output: Path) -> int:
                 'force_flag': True,
                 'arm_after': 5.0,
                 'arm_hosts': ('sc0.rbxcdn.com',),
+                'launches': 2,
             },
         ),
         (
