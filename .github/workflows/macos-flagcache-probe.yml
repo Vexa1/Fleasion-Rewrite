@@ -47,7 +47,10 @@ jobs:
         if: always()
         env:
           PLAYER_OUTPUT: player-output
-          PLAYER_VARIANTS: 'warmup,cold+flagcache'
+          # The first Player launch on a fresh runner never dials Roblox, so the
+          # primer run comes first and the second warmup is the one that writes
+          # the settings cache this probe then patches
+          PLAYER_VARIANTS: 'warmup*2,cold+flagcache'
         run: |
           set -euo pipefail
           uv run python .github/scripts/macos_player_launch.py

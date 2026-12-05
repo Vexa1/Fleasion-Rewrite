@@ -1675,9 +1675,18 @@ async def _run(output: Path) -> int:
     ]
     selection = os.environ.get('PLAYER_VARIANTS', '').strip()
     if selection:
-        wanted = {part.strip() for part in selection.split(',') if part.strip()}
-        variants = [variant for variant in variants if variant[0] in wanted]
-        record(f'variant filter: {sorted(wanted)}')
+        parts = [part.strip() for part in selection.split(',') if part.strip()]
+        expanded: list[tuple[str, dict[str, Any]]] = []
+        for part in parts:
+            base, _, count_text = part.partition('*')
+            # A first Player launch on a fresh runner never dials Roblox, so a
+            # variant that has to see network traffic asks for a primer run
+            repeat = int(count_text) if count_text.isdigit() else 1
+            matches = [variant for variant in variants if variant[0] == base]
+            for _ in range(repeat):
+                expanded.extend(matches)
+        variants = expanded
+        record(f'variant filter: {parts}')
     results: list[dict[str, object]] = []
     for name, options in variants:
         launches = int(options.pop('launches', 1))  # type: ignore[arg-type]
