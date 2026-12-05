@@ -225,3 +225,63 @@ FLEASION_MACOS_LAUNCH_WARMUP_SECONDS=30 open -a Fleasion
 and in the fresh Player log check `RbxTransportTls` / `Loading trusted CA
 certificate from` for the store actually loaded, and that `TlsVerificationFail`
 no longer appears at ~0.8 s.
+
+Everything except launching the Player itself now runs on a real Mac; see §11.
+
+## 11. The same investigation on a real Mac
+
+This host cannot run any of it (`/Users`, `/Applications`, `~/Library`,
+`security`, `sw_vers` are all absent; kernel `Linux 7.0.0-38-generic`), so the
+campaign now carries its own Darwin harness:
+
+- `.github/workflows/macos-trust-probe.yml` — runs on `macos-latest` through
+  `workflow_dispatch`, a pull request touching the proxy, or a push that edits
+  either file. It installs the pinned Python with `uv`, syncs the locked
+dependencies (which builds `libfleasion` with Cargo), runs the probe, then runs
+  the Darwin-sensitive test files one at a time and names any that fail.
+- `.github/scripts/macos_trust_probe.py` — the probe itself: OS facts, keychain
+  trust, the Player's rejection reproduced with a public-root client, the real
+  proxy against the live CDN in warmup and armed states, and a Mach-O audit of
+  the shipping Player.
+
+Output from `macos-26-arm64` (macOS 26.7.2, arm64, Python 3.15.2), run 4:
+
+```
+platform: darwin
+sw_vers: ProductVersion 26.7.2  BuildVersion 25G332
+machine: arm64
+security: /usr/bin/security   log: /usr/bin/log   codesign/otool/nm/lipo: present
+system root certificates: 158
+keychain trust verdict: ...certificate verification successful.
+public-root client against our leaf: unable to get local issuer certificate
+proxy listening on 127.0.0.1:49226
+warmup tunnel: TLSv1.3 issuer='DigiCert Inc' -> HTTP/1.1 200 OK (1540346 bytes)
+warmup body upstream value: DFFlagHttpUseEmbeddedCaCerts='True' (tunnel is opaque, so it cannot be rewritten)
+armed intercept: TLSv1.2 issuer='Fleasion' -> HTTP/1.1 200 OK (1540347 bytes)
+armed settings keys: 26474; DFFlagHttpUseEmbeddedCaCerts='False'
+live MacPlayer version: 0.749.0.7491426 upload=version-b1d67a8b6a484cff
+player archive: 160396112 bytes
+binary: RobloxPlayer.app/Contents/MacOS/RobloxPlayer (126100336 bytes)
+file: Mach-O 64-bit executable x86_64
+codesign: Authority=Developer ID Application: Roblox Corporation (2CFABCH843), runtime
+nm -u SecTrust: 0 reference(s)
+nm -u SecPolicyCreateSSL: 0 reference(s)
+nm -u SSL_CTX_load_verify_locations: 0 reference(s)
+certificates compiled into the binary: 151
+cacert.pem certificates: 151; identical to the compiled set: True
+verdict: PASS
+```
+
+What this settles:
+
+- Keychain trust of our CA **does** work on macOS (`certificate verification
+  successful`), so the launch failure was never "the CA is not trusted".
+- The compiled-store finding from §6 is confirmed on the shipping Mach-O with
+  `nm`, not only by scanning strings on Linux: the Player imports no
+  `SecTrust`/`SecPolicyCreateSSL`, and its embedded set is byte-identical to the
+  151-certificate `cacert.pem` beside it.
+- The §8 circularity reproduces on Darwin: the tunnelled first fetch returns the
+  untouched document (`True`), and only an intercepted response carries `False`.
+
+Still Mac-only: launching `RobloxPlayer` itself, which needs a logged-in GUI
+session and an account. That is the one remaining hand-off in §10.

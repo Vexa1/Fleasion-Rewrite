@@ -119,8 +119,10 @@ def test_the_timer_restores_interception(monkeypatch: pytest.MonkeyPatch) -> Non
     assert master.begin_macos_launch_warmup(0.05) is True
     assert INTERCEPT_HOSTS <= proxy.calls[-1]
 
-    deadline = time.monotonic() + 3.0
-    while master.macos_launch_warmup_remaining() > 0.0 and time.monotonic() < deadline:
+    # The remaining time reaches zero as soon as the deadline passes, which can
+    # be just before the timer thread runs, so wait for the restore itself
+    deadline = time.monotonic() + 5.0
+    while proxy.calls[-1] != frozenset() and time.monotonic() < deadline:
         time.sleep(0.01)
 
     assert proxy.calls[-1] == frozenset()
