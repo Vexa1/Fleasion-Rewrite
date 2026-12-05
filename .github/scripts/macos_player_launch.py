@@ -339,6 +339,7 @@ def install_tls_outcome_probe() -> None:
     """
     original_start_tls = asyncio.StreamWriter.start_tls
     original_session = FleasionProxy._run_http_session_safely  # ruff: ignore[private-member-access]
+    original_intercepted = FleasionProxy._handle_intercepted_explicit_proxy_client  # ruff: ignore[private-member-access]
 
     async def upgraded(self: asyncio.StreamWriter, *args: Any, **kwargs: Any) -> Any:
         entry = TLS_BY_WRITER.get(id(self))
@@ -360,8 +361,17 @@ def install_tls_outcome_probe() -> None:
             entry['request_count'] = int(entry.get('request_count', 0)) + 1  # type: ignore[arg-type]
         return await original_session(self, first, reader, writer, host, **kwargs)
 
+    async def intercepted(self: Any, reader: Any, writer: Any, host: str, log_buffer: Any) -> Any:
+        entry = TLS_BY_WRITER.get(id(writer))
+        if entry is not None:
+            # Marked before the upgrade so a connection that dies in it is still known
+            entry['host'] = host
+            entry['mode'] = 'intercepted'
+        return await original_intercepted(self, reader, writer, host, log_buffer)
+
     asyncio.StreamWriter.start_tls = upgraded  # type: ignore[method-assign]
     FleasionProxy._run_http_session_safely = session  # ruff: ignore[private-member-access]
+    FleasionProxy._handle_intercepted_explicit_proxy_client = intercepted  # ruff: ignore[private-member-access]
 
 
 def trust_ca(ca: Path) -> str:
@@ -541,12 +551,24 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
         host = str(entry.get('host') or '')
         if not host and first.startswith('CONNECT '):
             host = first.split(' ')[1].rsplit(':', 1)[0]
+        if not host and 'Host: ' in first:
+            host = first.split('Host: ', 1)[1].split(' ', 1)[0].strip()
         host = host or '?'
         group = grouped.setdefault(
             host,
-            {'connects': 0, 'tls_ok': 0, 'tls_failed': 0, 'requests': 0, 'errors': [], 'request_lines': []},
+            {
+                'connects': 0,
+                'tls_ok': 0,
+                'tls_failed': 0,
+                'requests': 0,
+                'intercepted': 0,
+                'errors': [],
+                'request_lines': [],
+            },
         )
         group['connects'] = int(group['connects']) + 1  # type: ignore[arg-type]
+        if entry.get('mode') == 'intercepted':
+            group['intercepted'] = int(group['intercepted']) + 1  # type: ignore[arg-type]
         tls = str(entry.get('tls') or '')
         if tls == 'ok':
             group['tls_ok'] = int(group['tls_ok']) + 1  # type: ignore[arg-type]
@@ -566,6 +588,7 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
             {
                 'host': host,
                 'peer': entry.get('peer'),
+                'mode': entry.get('mode', 'tunnelled'),
                 'bytes': entry.get('bytes'),
                 'tls': tls,
                 'request': entry.get('request'),
@@ -579,8 +602,9 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
         errors = group['errors'] if isinstance(group['errors'], list) else []
         request_lines = group['request_lines'] if isinstance(group['request_lines'], list) else []
         detail = f' ({errors[0][:160]})' if errors else ''
+        mode = 'intercepted' if int(group['intercepted']) else 'tunnelled'  # type: ignore[arg-type]
         record(
-            f'[{name}] host {host}: {group["connects"]} connect(s), '
+            f'[{name}] host {host} [{mode}]: {group["connects"]} connect(s), '
             f'{group["tls_ok"]} TLS completed, {group["tls_failed"]} TLS failed, '
             f'{group["requests"]} request(s){detail}'
         )
