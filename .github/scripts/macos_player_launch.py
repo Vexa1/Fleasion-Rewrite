@@ -41,7 +41,7 @@ from fleasion.proxy.server import INTERCEPT_HOSTS, FleasionProxy
 from fleasion.utils.certs import generate_ca, generate_host_cert, generate_multi_host_cert
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
 EMBEDDED_CA_FLAG = 'DFFlagHttpUseEmbeddedCaCerts'
 VERSION_HOST = 'clientsettingscdn.roblox.com'
@@ -50,7 +50,17 @@ PLAYER_SETUP_BASE = 'https://setup.rbxcdn.com/mac/'
 LAUNCH_SECONDS = 30.0
 LOG_ROOT = Path.home() / 'Library/Logs/Roblox'
 CRASH_ROOT = Path.home() / 'Library/Logs/DiagnosticReports'
-INTERESTING = ('TlsVerificationFail', 'HttpError', 'certificate', 'Certificate', 'TLS', 'proxy')
+INTERESTING = (
+    'TlsVerificationFail',
+    'HttpError',
+    'certificate',
+    'Certificate',
+    'TLS',
+    'proxy',
+    'RbxTransportTls',
+    'trusted CA',
+    'certs path',
+)
 # Hosts a variant may arm, so each one has a leaf whose SAN actually names it; an
 # armed host without its own certificate is served the shared default leaf
 CDN_MIRROR_HOSTS = (
@@ -273,10 +283,18 @@ def collect_new(directory: Path, before: dict[Path, float], destination: Path, t
     return copied
 
 
-def launch(binary: Path, *, seconds: float, env_proxy: int | None) -> dict[str, object]:
+def launch(
+    binary: Path,
+    *,
+    seconds: float,
+    env_proxy: int | None,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, object]:
     """Run the Player for a bounded time and report how it ended."""
     environment = os.environ.copy()
     environment.pop('FLEASION_MACOS_LAUNCH_WARMUP_SECONDS', None)
+    if extra_env:
+        environment.update(extra_env)
     if env_proxy is not None:
         proxy_url = f'http://127.0.0.1:{env_proxy}'
         environment['HTTPS_PROXY'] = proxy_url
@@ -338,6 +356,7 @@ def launch(binary: Path, *, seconds: float, env_proxy: int | None) -> dict[str, 
         duration = round(time.monotonic() - started, 2)
     return {
         'samples': samples,
+        'environment': dict(extra_env or {}),
         'open_fallback': fallback,
         'expired': expired,
         'returncode': returncode,
@@ -593,6 +612,53 @@ def restore_empty_bundle_ca(binary: Path) -> None:
     if backup.exists():
         store.write_bytes(backup.read_bytes())
         backup.unlink()
+
+
+def add_ca_to_resource_store(binary: Path, ca: Path) -> str:
+    """Write our CA to the literal path the Player's own lookup names.
+
+    The binary carries ``Resources`` and ``cacert.pem`` next to
+    ``[FLog::Error] Failed to get certs path: %s``, which is the file store
+    behind ``HttpUseEmbeddedCaCerts``.  The shipped bundle keeps the real list
+    under ``Resources/ssl/cacert.pem``, so both spellings are covered.
+    """
+    resources = binary.parents[2] / 'Contents/Resources'
+    target = resources / 'cacert.pem'
+    anchor = ca.read_text(encoding='utf-8', errors='replace').strip()
+    if target.exists():
+        backup = target.with_suffix('.pem.fleasion-original')
+        if not backup.exists():
+            backup.write_bytes(target.read_bytes())
+        before = target.read_text(encoding='utf-8', errors='replace')
+    else:
+        before = ''
+    written = before if anchor in before else before.rstrip() + '\n' + anchor + '\n'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(written, encoding='utf-8')
+    count = written.count('BEGIN CERTIFICATE')
+    return f'{target.name}: {count} certificate(s), ours present: {anchor in written}'
+
+
+def restore_resource_ca(binary: Path) -> None:
+    """Put ``Resources/cacert.pem`` back, removing it if we created it."""
+    target = binary.parents[2] / 'Contents/Resources/cacert.pem'
+    backup = target.with_suffix('.pem.fleasion-original')
+    if backup.exists():
+        target.write_bytes(backup.read_bytes())
+        backup.unlink()
+    else:
+        target.unlink(missing_ok=True)
+
+
+def openssl_trust_environment(ca: Path, directory: Path) -> dict[str, str]:
+    """Return OpenSSL's documented default-store overrides, pointed at our CA.
+
+    ``SSL_CERT_FILE`` and ``SSL_CERT_DIR`` are the only trust-store switches a
+    stock OpenSSL client reads from its environment, which is the one channel
+    this binary exposes without any certificate-verification patch.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    return {'SSL_CERT_FILE': str(ca), 'SSL_CERT_DIR': str(directory)}
 
 
 async def build_proxy(
@@ -1071,6 +1137,8 @@ async def run_variant(
     seed_settings: bool = False,
     seed_bundle_ca: bool = False,
     empty_bundle_store: bool = False,
+    env_store: bool = False,
+    seed_resource_ca: bool = False,
     cache_prototype: bool = False,
     arm_hosts: Iterable[str] = (),
 ) -> dict[str, object]:
@@ -1079,6 +1147,7 @@ async def run_variant(
     crashes_before = snapshot(CRASH_ROOT)
     proxy: FleasionProxy | None = None
     port: int | None = None
+    extra_env: dict[str, str] = {}
     tunnels: list[dict[str, object]] = []
     if intercept:
         # Every host we hold a certificate for has to be excluded, not just the
@@ -1094,6 +1163,11 @@ async def run_variant(
             record(f'[{name}] bundle CA store: {add_ca_to_bundle(binary, ca_path)}')
         if empty_bundle_store:
             record(f'[{name}] bundle CA store: {empty_bundle_ca(binary)}')
+        if seed_resource_ca:
+            record(f'[{name}] Resources CA store: {add_ca_to_resource_store(binary, ca_path)}')
+        if env_store:
+            extra_env = openssl_trust_environment(ca_path, output / f'envstore-{name}')
+            record(f'[{name}] environment: {json.dumps(extra_env)}')
         port = proxy.port
         record(
             f'[{name}] proxy on 127.0.0.1:{port}; '
@@ -1112,7 +1186,9 @@ async def run_variant(
         # The launch has to leave this thread: the proxy is an asyncio server on this
         # loop, and blocking here means it never accepts the Player's connections
         running = asyncio.ensure_future(
-            asyncio.to_thread(launch, binary, seconds=LAUNCH_SECONDS, env_proxy=port)
+            asyncio.to_thread(
+                launch, binary, seconds=LAUNCH_SECONDS, env_proxy=port, extra_env=extra_env
+            )
         )
         if proxy is not None and arm_after:
             targets = frozenset(arm_hosts) or frozenset(INTERCEPT_HOSTS)
@@ -1155,6 +1231,8 @@ async def run_variant(
             restore_bundle_ca(binary)
         if empty_bundle_store:
             restore_empty_bundle_ca(binary)
+        if seed_resource_ca:
+            restore_resource_ca(binary)
 
     logs = collect_new(LOG_ROOT, logs_before, output / 'logs', name)
     crashes = collect_new(CRASH_ROOT, crashes_before, output / 'logs', name)
@@ -1280,6 +1358,28 @@ async def _run(output: Path) -> int:
                 'exclude_warmup': False,
                 'force_flag': True,
                 'seed_bundle_ca': True,
+            },
+        ),
+        # The two trust-store switches this build exposes without patching: the
+        # OpenSSL default-store environment overrides, and the literal
+        # Resources/cacert.pem path its own certs-path lookup names
+        (
+            'cold+envstore',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'env_store': True,
+            },
+        ),
+        (
+            'cold+resourcesca',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'seed_bundle_ca': True,
+                'seed_resource_ca': True,
             },
         ),
         (

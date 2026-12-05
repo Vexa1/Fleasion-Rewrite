@@ -116,6 +116,7 @@ from .addons import (
     TextureStripper,
     UsernameSpoofer,
 )
+from .cache_server import AssetCacheServer
 from .server import (
     ASSET_DELIVERY_HOST,
     BASE_INTERCEPT_HOSTS,
@@ -4416,6 +4417,10 @@ class ProxyMaster:
 
         # Wire scraper into cache_manager for private asset downloads
         self.cache_manager.set_scraper(self.cache_scraper)
+
+        # Serves cached assets over loopback plain HTTP, so a replacement can be
+        # handed over without terminating any client's TLS
+        self._asset_cache_server: AssetCacheServer | None = None
         self.username_spoofer = UsernameSpoofer(config_manager)
         self.profile_picture_spoofer = ProfilePictureSpoofer(config_manager)
         self.custom_fflag_modifier = CustomFFlagModifier(
@@ -6211,6 +6216,36 @@ class ProxyMaster:
             # Bumping the generation makes releases holding the old value inert
             self._macos_managed_hosts_generation += 1
 
+    @property
+    def asset_cache_url(self) -> str | None:
+        """Return the loopback plain-HTTP asset endpoint, or None while stopped."""
+        server = getattr(self, '_asset_cache_server', None)
+        return server.url if server is not None else None
+
+    async def _start_asset_cache_server(self) -> None:
+        """Serve cached assets over loopback HTTP, where no certificate is involved."""
+        if getattr(self, '_asset_cache_server', None) is not None:
+            return
+        cache_manager = getattr(self, 'cache_manager', None)
+        if cache_manager is None:
+            # Test doubles build the master without a cache; there is nothing to serve
+            return
+        server = AssetCacheServer(cache_manager.get_raw_asset)
+        try:
+            await server.start()
+        except OSError as exc:
+            log_buffer.log('Proxy', f'Asset cache endpoint unavailable: {exc}')
+            return
+        self._asset_cache_server = server
+        log_buffer.log('Proxy', f'Asset cache endpoint: {server.url} (loopback plain HTTP)')
+
+    async def _stop_asset_cache_server(self) -> None:
+        """Stop the asset cache endpoint and release its port."""
+        server = getattr(self, '_asset_cache_server', None)
+        self._asset_cache_server = None
+        if server is not None:
+            await server.stop()
+
     def stop(self) -> None:
         if getattr(self, '_macos_launch_warmup_saved_excluded', None) is not None or (
             getattr(self, '_macos_launch_warmup_timer', None) is not None
@@ -6239,6 +6274,15 @@ class ProxyMaster:
                 return
             log_buffer.log('Proxy', 'Stopping proxy...')
             self._active_env_proxy_mode = False
+            if getattr(self, '_asset_cache_server', None) is not None and (
+                self._loop and self._loop.is_running()
+            ):
+                with contextlib.suppress(Exception):
+                    fut = asyncio.run_coroutine_threadsafe(
+                        self._stop_asset_cache_server(), self._loop
+                    )
+                    fut.result(timeout=3.0)
+            self._asset_cache_server = None
 
             # Clean up hosts file first so Roblox stops routing to us immediately
             if self._hosts_installed:
@@ -6731,6 +6775,7 @@ class ProxyMaster:
         await proxy.log_upstream_self_test(active_hosts)
         if not await self._start_proxy_server(proxy, env_proxy_mode, listen_port):
             return None
+        await self._start_asset_cache_server()
 
         if env_proxy_mode:
             self._active_proxy_port = int(proxy.port)
