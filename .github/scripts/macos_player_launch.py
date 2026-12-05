@@ -530,8 +530,10 @@ async def _run(output: Path) -> int:
     record(f'player binary: {binary} ({binary.stat().st_size} bytes)')
     service = network_service()
     record(f'network service for the proxy: {service!r}')
-    records = install_proxy_probe()
-    PROBE_RECORDS[:] = records
+    global PROBE_RECORDS
+    # keep the very list the handler appends to; a slice assignment would copy
+    # today's empty contents and every later record would be invisible
+    PROBE_RECORDS = install_proxy_probe()
 
     variants = [
         ('baseline', {'intercept': False, 'exclude_warmup': False, 'force_flag': False}),
