@@ -1032,3 +1032,97 @@ TLS that section 16 measured as fatal. The endpoint is therefore available to th
 app and to a caller that wants cached or replaced bytes over a channel with no
 certificate decision, but **nothing measured makes the shipping Player reach it
 by itself**.
+
+## 19. The captured session's own log: what is reachable, and what it says
+
+### 19.1 The full file is not reachable from any environment this campaign controls
+
+Tried, in this order:
+
+1. the workspace and git tree - `grep -rl 'ce14b|20261204T235106Z'` matches only
+   this document, never a log file;
+2. Freebuff artifact search across chats - no hit for the session id or the log name;
+3. the same paths on the local host - `~/Library` does not exist and neither does
+   `/Users/imransultani`; this host is Linux with its own home directory;
+4. the GitHub Actions Mac - `.github/scripts/macos_player_launch.py` runs on
+   `macos-latest`, whose home is `/Users/runner` and whose disk is a fresh runner.
+   It never had the user's files, so "run it on the Mac" cannot read that Mac.
+
+The only bytes of this log the campaign holds are the five quoted in section 1,
+which were captured from the user's machine before this workspace existed. The
+tail of the file - the part that would name the exit - has never been copied.
+
+### 19.2 What those five lines support, and what they do not
+
+The whole excerpt, in order:
+
+```text
+23:51:06.703  Warning  settingsUrl: https://clientsettingscdn.roblox.com/v2/settings-compressed/application/MacDesktopClient/<hash>.dcz
+23:51:06.764  Error    fetch flag exception: HttpError: TlsVerificationFail
+23:51:06.764  Error    Failed to access version URL .../v2/client-version/MacPlayer, Http status code: 0
+23:51:06.769  Error    fetch flag exception: HttpError: TlsVerificationFail
+23:51:10.198  Warning  TelemetryBatchManager: pending request not found
+```
+
+Read against the session record (process start around 23:51:06, gone by ~5.2 s,
+so ~23:51:11.2):
+
+- **Not a native crash or a signal.** `~/Library/Logs/DiagnosticReports/` held no
+  `RobloxPlayer` entry for that window, only `freebuff`, `bun` and `codebuff`.
+  macOS writes an `.ips` for an uncaught signal or crash; none exists.
+- **No fault or shutdown marker in the captured lines.** There is no assertion, no
+  unhandled exception, no watchdog line, no `Shutting down`/`applicationWillTerminate`
+  and no Hyperion/byfron/bootstrapper line in the 0.7-4.2 s region.
+- **The only cause it names is TLS.** The first settings fetch and the version
+  check both fail with `HttpError: TlsVerificationFail` inside 70 ms of start.
+- **The last logged event is `TelemetryBatchManager` at 4.198 s**, roughly one second
+  before the process is recorded as gone. Nothing is written in that final second.
+
+That supports a **no-fault-recorded** conclusion: an early, quiet exit after the
+first settings fetch failed, not an orderly shutdown and not a crash. It does not
+prove *why* the process chose to exit, because the file's tail is missing; the
+line that would say (a fatal-init exit, a restart, an updater handoff) is exactly
+the part that was never copied. The runner reproduces the same prefix every time
+and never exits on its own, so the missing tail is the only remaining evidence.
+
+### 19.3 The route to read it: one command on that Mac
+
+`scripts/collect_player_evidence.py` (stdlib only, runs under the system
+`python3`) copies the session's files, asks the unified log what the process did,
+classifies the result and writes a zip:
+
+```
+python3 scripts/collect_player_evidence.py collect --session 20261204T235106Z
+```
+
+It reads `~/Library/Logs/Roblox/*20261204T235106Z*`, every Roblox-named report
+under `~/Library/Logs/DiagnosticReports` and `/Library/Logs/DiagnosticReports`
+including `Retired/`, `FleasionNT/logs/fleasion.log`, the `/Library/Logs`
+`Fleasion.*` helpers and optionally a `player-output/` directory, then writes
+`player-evidence-20261204T235106Z/` with `report.txt`, `analysis.json` (sizes and
+sha256), `system-log.txt` and a zip of all of it. Its verdict is one of
+`crash-report`, `fault-marker`, `clean-shutdown`, `no-fault-recorded` or `no-log`,
+and the report prints the marker groups, the TLS/HTTP lines and the last 20 lines
+verbatim. Applied to the five captured lines, it returns:
+
+```text
+VERDICT: no-fault-recorded
+no crash report, no assertion/exception/watchdog/signal marker and no shutdown
+line; the log ends at 4.198 s of process time. The exit itself is not logged in
+this file
+```
+
+Five tests (`tests/test_player_forensics.py`) pin that verdict, the assertion and
+shutdown paths, the `.ips` exception/signal read, and the collector's copy,
+manifest and zip. The Darwin test step now runs that file too.
+
+If the collector cannot be run, the minimum needed is that one log plus any
+`RobloxPlayer-*.ips` from the same minute:
+
+```
+cp ~/Library/Logs/Roblox/0.749.0.7491426_20261204T235106Z_Player_ce14b_last.log ~/Desktop/
+ls -la ~/Library/Logs/DiagnosticReports | grep -i roblox
+```
+
+Until those arrive, no further change can be driven by this evidence without
+guessing, which is exactly what the campaign has stopped doing.

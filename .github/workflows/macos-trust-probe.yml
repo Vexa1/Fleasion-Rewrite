@@ -90,6 +90,7 @@ jobs:
             tests/test_macos_launch_warmup.py \
             tests/test_macos_rosemary_launcher.py \
             tests/test_macos_proxy_helper.py \
+            tests/test_player_forensics.py \
             tests/test_proxy_server.py \
             tests/test_tls_feature_parity.py; do
             echo "::group::$file"
