@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 VERSION_HOST = 'clientsettingscdn.roblox.com'
 VERSION_PATH = '/v2/client-version/MacPlayer'
 PLAYER_SETUP_BASE = 'https://setup.rbxcdn.com/mac/'
-LAUNCH_SECONDS = 20.0
+LAUNCH_SECONDS = 30.0
 LOG_ROOT = Path.home() / 'Library/Logs/Roblox'
 CRASH_ROOT = Path.home() / 'Library/Logs/DiagnosticReports'
 INTERESTING = ('TlsVerificationFail', 'HttpError', 'certificate', 'Certificate', 'TLS', 'proxy')
@@ -75,33 +75,60 @@ def sudo(command: list[str], *, timeout: float = 60.0) -> str:
     return run(['sudo', '-n', *command], timeout=timeout)
 
 
-def network_service() -> str | None:
-    """Return the first enabled network service name, which the proxy needs."""
+def network_services() -> list[str]:
+    """Return every enabled network service.
+
+    The first service in the list is not necessarily the one carrying traffic, so
+    the proxy is applied to all of them and the effective state is read back with
+    ``scutil --proxy``.
+    """
     listing = run(['networksetup', '-listallnetworkservices'])
+    services: list[str] = []
     for line in listing.splitlines():
         name = line.strip()
         if not name or name.startswith(('An asterisk', '*')):
             continue
-        return name
-    return None
+        services.append(name)
+    return services
 
 
-def set_system_proxy(service: str, port: int | None) -> str:
-    """Point the service at our proxy, or turn the proxy off when port is None."""
-    if port is None:
-        messages = [
-            sudo(['networksetup', '-setwebproxystate', service, 'off']),
-            sudo(['networksetup', '-setsecurewebproxystate', service, 'off']),
-        ]
-        return ' | '.join(item for item in messages if item)
-    messages = [
-        sudo(['networksetup', '-setwebproxy', service, '127.0.0.1', str(port)]),
-        sudo(['networksetup', '-setsecurewebproxy', service, '127.0.0.1', str(port)]),
-        sudo(['networksetup', '-setwebproxystate', service, 'on']),
-        sudo(['networksetup', '-setsecurewebproxystate', service, 'on']),
-    ]
-    state = run(['networksetup', '-getsecurewebproxy', service])
-    return ' | '.join(item for item in messages if item) + f' | state: {state}'
+def network_service() -> str | None:
+    """Return the first enabled network service name."""
+    services = network_services()
+    return services[0] if services else None
+
+
+def set_system_proxy(service: str | None, port: int | None) -> str:
+    """Point every network service at our proxy, or turn the proxies off."""
+    messages: list[str] = []
+    for name in network_services() or ([service] if service else []):
+        if port is None:
+            messages.extend(
+                item
+                for item in (
+                    sudo(['networksetup', '-setwebproxystate', name, 'off']),
+                    sudo(['networksetup', '-setsecurewebproxystate', name, 'off']),
+                )
+                if item
+            )
+            continue
+        messages.extend(
+            item
+            for item in (
+                sudo(['networksetup', '-setwebproxy', name, '127.0.0.1', str(port)]),
+                sudo(['networksetup', '-setsecurewebproxy', name, '127.0.0.1', str(port)]),
+                sudo(['networksetup', '-setwebproxystate', name, 'on']),
+                sudo(['networksetup', '-setsecurewebproxystate', name, 'on']),
+            )
+            if item
+        )
+    effective = run(['scutil', '--proxy'])
+    relevant = ' '.join(
+        line.strip()
+        for line in effective.splitlines()
+        if any(key in line for key in ('HTTPSEnable', 'HTTPSProxy', 'HTTPSPort', 'HTTPEnable'))
+    )
+    return ' | '.join(messages) + f' | effective: {relevant or effective[:200]}'
 
 
 def fetch_player(output: Path) -> Path | None:
@@ -194,9 +221,25 @@ def launch(binary: Path, *, seconds: float, env_proxy: int | None) -> dict[str, 
         )
     except OSError as exc:
         return {'error': f'{type(exc).__name__}: {exc}', 'duration': 0.0}
+    samples: list[str] = []
+    for checkpoint in (3.0, 8.0, 15.0, seconds - 1):
+        remaining = checkpoint - (time.monotonic() - started)
+        if remaining > 0:
+            try:
+                process.wait(timeout=remaining)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        if process.poll() is not None:
+            break
+        # what the Player itself has open: a proxy that never gets a connection
+        # and a Player with no sockets at all are different failures
+        sockets = run(['lsof', '-nP', '-a', '-p', str(process.pid), '-i'], timeout=20)
+        flat = ' ; '.join(sockets.splitlines()) if sockets else 'none'
+        samples.append(f't={checkpoint:.0f}s sockets: {flat}')
     expired = False
     try:
-        process.wait(timeout=seconds)
+        process.wait(timeout=max(1.0, seconds - (time.monotonic() - started)))
     except subprocess.TimeoutExpired:
         expired = True
         try:
@@ -221,6 +264,7 @@ def launch(binary: Path, *, seconds: float, env_proxy: int | None) -> dict[str, 
         fallback = run(['open', '-n', '-W', str(binary.parents[2])], timeout=seconds + 10)
         duration = round(time.monotonic() - started, 2)
     return {
+        'samples': samples,
         'open_fallback': fallback,
         'expired': expired,
         'returncode': returncode,
@@ -321,7 +365,7 @@ async def run_variant(
     if service is not None:
         setting = set_system_proxy(service, port)
         if setting:
-            record(f'[{name}] system proxy: {setting[:200]}')
+            record(f'[{name}] system proxy: {setting[:600]}')
     try:
         outcome = launch(binary, seconds=LAUNCH_SECONDS, env_proxy=port)
         if proxy is not None:
@@ -339,6 +383,8 @@ async def run_variant(
         f'expired={outcome.get("expired")} returncode={outcome.get("returncode")} '
         f'signal={outcome.get("signal")}'
     )
+    for sample in outcome.get('samples', []):  # type: ignore[union-attr]
+        record(f'[{name}] {str(sample)[:600]}')
     record(f'[{name}] Roblox logs: {[path.name for path in logs] or "none"}')
     record(f'[{name}] crash reports: {[path.name for path in crashes] or "none"}')
     if outcome.get('error'):
