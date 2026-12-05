@@ -834,3 +834,125 @@ certificate from a public CA, which we cannot obtain for these hostnames.
 Still user-side: the ~5 s exit on their Mac. Nothing in these runs explains it, and
 no variant here reproduces it - every launch survives 30-35 s until the harness
 ends it.
+
+## 17. The no-interception path, and which store actually rejects us
+
+Runs 26 (`1686b8e`, job `145803098845`) and 27 (`a25e3ee`, job `145807992585`), both
+green, carry the prototype and the experiment that settles the trust question.
+
+### 17.1 Replacements without terminating anything
+
+`src/fleasion/proxy/cache_server.py` adds `AssetCacheServer`: a loopback plaintext
+HTTP listener that serves `GET /asset/<type>/<id>` from a lookup (the cache of
+Roblox's own assets) and lets a replacement table override any key. It answers
+`X-Fleasion-Source: cache | replacement | miss`, `404` for a miss, `405` for a
+method other than `GET`/`HEAD`, and `/healthz` for readiness. It speaks no TLS at
+all, which is the point: section 16 measured that a terminated asset connection
+carries no request, so the replacement bytes need a channel that never asks the
+Player to trust a certificate.
+
+Twelve unit tests cover it (`tests/test_asset_cache_server.py`): byte-identical
+hits, replacement precedence, a counted miss, plain-HTTP health, `HEAD` length
+without a body, and target parsing.
+
+### 17.2 The round trip on the real Mac
+
+The `tunnel+cache` variant keeps every host tunnelled, and once the Player has ended
+it performs the same two-step the Player does - `thumbnails.roblox.com` names a CDN
+URL, the CDN URL returns the image - both through the proxy's tunnel path:
+
+```text
+[cache] tunnel delivered 25342 B for asset 1818 from https://tr.rbxcdn.com/180DAY-f03681be4821905bc9ce0f17ffe885e8/150/150/Image/Png/noFilter sha256=6961757f2e832fac
+[cache] cache stored 25342 B byte-identical: True
+[cache] plaintext hit: status=200 source=cache 25342 B sha256=6961757f2e832fac matches tunnel copy: True
+[cache] plaintext miss: status=404 source=miss
+[cache] plaintext replacement: status=200 source=replacement 54 B body is the replacement: True
+[cache] server stats: {"hits": 1, "misses": 1, "replacements": 1, "errors": 0, "bytes_served": 25396, ...}
+```
+
+The Player's own table for the same launch stays pure tunnel (the harness fetches
+run after the Player ended and are excluded from it):
+
+| Host | `tunnel+cache` |
+| --- | --- |
+| `sc0.rbxcdn.com` | 1 connect, up 2078 B, down 58531 B |
+| `sc0aws.rbxcdn.com` | 1 connect, up 2072 B, down 59663 B |
+| `sc0gcp.rbxcdn.com` | 1 connect, up 2088 B, down 60355 B |
+| `assetdelivery.roblox.com` | 2 connects, up 5295 B, down 15280 B |
+| `clientsettingscdn.roblox.com` | 2 connects, up 4181 B, down 29318 B |
+| `apis.roblox.com` | 4 connects, up 17381 B, down 36602 B |
+
+So the whole replacement chain now works with zero interception: assets arrive
+through tunnels, are cached byte-identically, and come back out over plain HTTP
+where a replacement can be substituted. One harness defect came out of it: asset
+delivery refused anonymous requests (`409 User is not authorized to access
+Asset`), which is why the prototype uses the thumbnail route.
+
+### 17.3 Which store decides: not the file in the bundle
+
+`tunnel+emptystore` replaces `Contents/Resources/ssl/cacert.pem` - all **151**
+certificates - with nothing, and tunnels everything so the Player sees Roblox's own
+certificates. The result is indistinguishable from the untouched tunnel run:
+
+```text
+[tunnel+emptystore] bundle CA store: cacert.pem: 151 -> 0 certificates
+[tunnel+emptystore] host clientsettingscdn.roblox.com [tunnelled]: 2 connect(s), up 4199 B, down 14018 B
+[tunnel]            host clientsettingscdn.roblox.com [tunnelled]: 2 connect(s), up 4199 B, down 14019 B
+[tunnel+emptystore] host sc0.rbxcdn.com [tunnelled]: 1 connect(s), up 2219 B, down 112539 B
+[tunnel]            host sc0.rbxcdn.com [tunnelled]: 1 connect(s), up 2357 B, down 166543 B
+```
+
+One byte of difference on the settings host, and the CDN keeps returning six-figure
+bodies. The file is never read: the live `DFFlagHttpUseEmbeddedCaCerts` value is
+`True`, so validation uses the compiled copy of the same 151 certificates (section
+6). That is also why the earlier `cold+ca` append could never have worked - it
+edited a file nobody loads.
+
+### 17.4 Is it pinning, or Certificate Transparency?
+
+Neither, on this build. The scan (`binary-scan.json`, printed as `[scan]` lines) and
+the string context around each hit say what the machinery is:
+
+| Token | What it actually is |
+| --- | --- |
+| `SSL_set_ct_validation_callback`, `ssl_validate_ct`, `SSL_CTX_enable_ct` | names in a symbol list next to `ssl_handshake_hash`, i.e. BoringSSL entry points that exist, not calls that happen |
+| `crypto/ct/ct_log.c`, `CTLOG_STORE_load_file`, `.../openssl/tmp/macos/x86_64/ssl/ct_log_list.cnf` | the **bundled OpenSSL** (the libcurl stack) CT code, which reads a log-list file the bundle does not ship |
+| `Certificate Transparency required, but no valid SCTs found` | OpenSSL's verify error table - the same table that produced `unable to get local issuer certificate` in section 16 |
+| `acceptableCertPolicies` | `X509v3 Acceptable Certification Policies`, an extension-registry name, not a Roblox requirement |
+| `ExternalTlsVerificationFail` | an analytics field name, listed beside `isExternalRequest` and `AfterQueued` |
+| `rbxTransportCertHashCount`, `DebugRbxTransportUseCert`, `DebugRbxTransportCertOverride` | a per-connection telemetry counter and debug-only FFlag names from the flag registry |
+| `PublicKeyPins`, `pinned_public_key`, `SSL_CTX_set_custom_verify`, `expect_ct` | **absent** |
+
+Certificate Transparency needs a log list and an explicit opt-in; the only CT code
+present belongs to the OpenSSL copy, its log-list file is not shipped, and CT is
+anyway not applied to privately-anchored chains. Pinning needs either a pin table
+or a custom verify callback, and there is neither. The `Certs in trust store:` text
+is OpenSSL's own `X509_STORE_CTX_print_verify_cb` diagnostic.
+
+### 17.5 The handshake completes, then nothing is sent
+
+Every intercepted connection now reports its version and how many application bytes
+followed the handshake:
+
+```text
+[cold]            host clientsettingscdn.roblox.com [intercepted]: 3 connect(s), up 369 B (app 0 B), down 186 B, 3 TLS completed (TLSv1.2), 0 TLS failed, 0 request(s)
+[warmup+arm-sc0]  host sc0.rbxcdn.com [intercepted]: 2 connect(s), up 190 B (app 0 B), down 124 B, 2 TLS completed (TLSv1.2), 0 TLS failed, 0 request(s)
+```
+
+`up` is the CONNECT exchange only, `app 0 B` is what followed the upgrade, and the
+version is TLS 1.2 - where a server-side handshake completes only after the client's
+Finished. So the Player finishes a TLS handshake against our leaf and then sends no
+application data at all. The refusal happens above the handshake, in Roblox's own
+transport check, not as a BoringSSL alert during it.
+
+### 17.6 What that leaves
+
+Settled: the deciding input is the compiled CA store; CT and pinning are not
+mechanisms this build uses; the file `Contents/Resources/ssl/cacert.pem` is inert;
+and a full replacement round trip works over tunnels with no interception.
+
+Open: a legitimate way to name a CA the Player will load. The strings hint at one -
+`CaCertPemPathGuard`, `Loading trusted CA certificate from {}`, `CURLOPT_CAINFO_BLOB`
+- but nothing measured so far sets it, and patching the binary is out of bounds. The
+~5 s exit on the user's Mac is still unexplained; nothing here reproduces it (every
+launch again survived to the harness limit, 30 s `signal=15` or 35 s `signal=9`).
