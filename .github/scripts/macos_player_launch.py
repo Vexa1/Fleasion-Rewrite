@@ -1332,6 +1332,7 @@ async def run_variant(
     keylog: bool = False,
     patch_cache: bool = False,
     cache_prototype: bool = False,
+    exclude_hosts: Iterable[str] = (),
     arm_hosts: Iterable[str] = (),
 ) -> dict[str, object]:
     """Run one launch variant and collect the evidence it produced."""
@@ -1347,6 +1348,9 @@ async def run_variant(
         # Every host we hold a certificate for has to be excluded, not just the
         # original interception set, or a "tunnel only" launch still terminates some
         exclude = CERT_HOSTS if exclude_warmup else ()
+        # A host kept on the tunnel for good: the settings endpoints can then
+        # answer while only the asset hosts are terminated
+        exclude = tuple(dict.fromkeys((*exclude, *exclude_hosts)))
         proxy, ca_path = await build_proxy(
             output, exclude_hosts=exclude, force_flag=force_flag
         )
@@ -1591,6 +1595,20 @@ async def _run(output: Path) -> int:
                 'exclude_warmup': False,
                 'force_flag': True,
                 'seed_bundle_ca': True,
+            },
+        ),
+        # The settings endpoints stay on the tunnel for the whole launch, so the
+        # Player can boot and only asset traffic is terminated
+        (
+            'cold+settingstunnel',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'exclude_hosts': (
+                    'clientsettingscdn.roblox.com',
+                    'ecsv2.roblox.com',
+                ),
             },
         ),
         # The two trust-store switches this build exposes without patching: the

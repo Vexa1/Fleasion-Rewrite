@@ -43,14 +43,13 @@ jobs:
           UV_NO_PROGRESS: '1'
         run: uv sync --locked --group dev -q
 
-      - name: Write the cache, then launch cold with it patched
+      - name: Boot with the settings hosts tunnelled
         if: always()
         env:
           PLAYER_OUTPUT: player-output
           # The first Player launch on a fresh runner never dials Roblox, so the
-          # primer run comes first and the second warmup is the one that writes
-          # the settings cache this probe then patches
-          PLAYER_VARIANTS: 'warmup*2,cold+flagcache'
+          # primer run comes first and the third launch is the measured one
+          PLAYER_VARIANTS: 'warmup*2,cold+settingstunnel'
         run: |
           set -euo pipefail
           uv run python .github/scripts/macos_player_launch.py
