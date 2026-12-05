@@ -100,7 +100,8 @@ def set_system_proxy(service: str, port: int | None) -> str:
         sudo(['networksetup', '-setwebproxystate', service, 'on']),
         sudo(['networksetup', '-setsecurewebproxystate', service, 'on']),
     ]
-    return ' | '.join(item for item in messages if item)
+    state = run(['networksetup', '-getsecurewebproxy', service])
+    return ' | '.join(item for item in messages if item) + f' | state: {state}'
 
 
 def fetch_player(output: Path) -> Path | None:
@@ -120,12 +121,33 @@ def fetch_player(output: Path) -> Path | None:
         )
     staging = output / 'player'
     if not staging.exists():
-        with zipfile.ZipFile(archive) as bundle:
-            bundle.extractall(staging)
-    for candidate in staging.rglob('Contents/MacOS/RobloxPlayer'):
-        if candidate.is_file():
-            return candidate
-    return None
+        # zipfile extraction drops symlinks and the execute bit, and ditto is the
+        # supported way to unpack a signed macOS bundle
+        if sys.platform == 'darwin':
+            record(f'ditto: {run(["ditto", "-x", "-k", str(archive), str(staging)], timeout=300)}')
+        else:
+            with zipfile.ZipFile(archive) as bundle:
+                bundle.extractall(staging)
+    binary = next(
+        (path for path in staging.rglob('Contents/MacOS/RobloxPlayer') if path.is_file()), None
+    )
+    if binary is None:
+        return None
+    bundle_root = binary.parents[2]
+    recorded = run(['xattr', '-dr', 'com.apple.quarantine', str(bundle_root)])
+    record(f'quarantine removal: {recorded or "nothing to remove"}')
+    for path in bundle_root.rglob('*'):
+        if path.is_file():
+            try:
+                path.chmod(path.stat().st_mode | 0o111)
+            except OSError:
+                continue
+    record(f'codesign verify: {run(["codesign", "--verify", "--deep", "--strict", str(bundle_root)])}')
+    record(f'mode: {oct(binary.stat().st_mode & 0o777)}')
+    if not os.access(binary, os.X_OK):
+        record('FAIL: the Player is still not executable')
+        return None
+    return binary
 
 
 def snapshot(directory: Path) -> dict[Path, float]:
@@ -192,7 +214,14 @@ def launch(binary: Path, *, seconds: float, env_proxy: int | None) -> dict[str, 
     duration = time.monotonic() - started
     output = (process.stdout.read() if process.stdout else b'').decode(errors='replace')
     returncode = process.returncode
+    fallback: str | None = None
+    if duration < 1.0 and returncode not in {None, 0}:
+        # A bundle started without LaunchServices sometimes aborts immediately;
+        # retry once through open so the report says which path worked
+        fallback = run(['open', '-n', '-W', str(binary.parents[2])], timeout=seconds + 10)
+        duration = round(time.monotonic() - started, 2)
     return {
+        'open_fallback': fallback,
         'expired': expired,
         'returncode': returncode,
         'signal': -returncode if returncode is not None and returncode < 0 else None,
