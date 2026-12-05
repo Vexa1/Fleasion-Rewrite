@@ -1252,3 +1252,46 @@ Practical consequence for a user on a Mac: keeping the two settings hosts
 tunnelled is what takes the session past the ~5 s freeze, because the freeze is
 the first settings fetch failing, not a native crash. Asset replacement still
 needs the compiled trust store satisfied.
+
+## 22. The trust store is compiled, not a file the harness can seed
+
+`cold+settingstunnel+allpaths` (run `47579268939`, job `145859721198`) writes our
+CA to every path this build could resolve and leaves the settings hosts on the
+tunnel so the boot reaches assets:
+
+```
+CA paths: .../Contents/Resources/ssl/cacert.pem (250003 B);
+          .../Contents/Resources/cacert.pem (1164 B);
+          .../Contents/Resources/ssl/certs/cert.pem (1164 B);
+          .../Contents/Resources/ssl/certs/11adb33e.0 (1164 B);
+          /Users/runner/_work/openssl/openssl/tmp/macos/x86_64/ssl/cert.pem (1164 B);
+          /Users/runner/_work/openssl/openssl/tmp/macos/x86_64/ssl/certs/11adb33e.0 (1164 B);
+          /_work/... FAILED: [Errno 30] Read-only file system
+```
+
+The launch still loads settings (`settings-load lines: 11`), accepts 124
+connections and lives 35.3 s, but every intercepted asset handshake carries no
+application bytes and the log repeats `TlsVerificationFail` 43 times:
+
+```
+host assetdelivery.roblox.com [intercepted]: 2 connect(s), up 230 B (app 0 B), down 124 B,
+  2 TLS completed (TLSv1.2), 0 TLS failed, 0 request(s)
+```
+
+So the 151-certificate store is compiled into the binary: the bundle file, a
+`Resources/cacert.pem` beside it, an OpenSSL hashed directory and the build-time
+default paths all leave the decision unchanged. Only `DFFlagHttpUseEmbeddedCaCerts`
+selects a different store, and that flag cannot be delivered before the first
+verification because delivering it requires a TLS session that verification is
+what rejects.
+
+### 22.1 Settings served by Fleasion cannot arrive
+
+`cold+settings` already serves a faithful 26,474-setting document with
+`DFFlagHttpUseEmbeddedCaCerts="False"` (§17). With the settings host intercepted,
+the Player's log shows three TLSv1.2 handshakes, `up 369 B (app 0 B)`,
+`down 186 B` and `0 request(s)`, then `fetch flag exception: HttpError:
+TlsVerificationFail` at 1.25 s and `settings-load lines: 0`. The client never
+sends an HTTP request on the connection, so no payload, however faithful, is
+ever read. That is the mechanism that blocks the flag-delivery direction, not the
+document's shape.
