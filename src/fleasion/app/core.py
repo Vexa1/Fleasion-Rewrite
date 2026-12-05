@@ -109,6 +109,7 @@ from fleasion.utils.qt_diagnostics import install_qt_message_logging
 from fleasion.utils.yama_ptrace import read_ptrace_scope, set_warning_callback
 from fleasion.widgets.style import ButtonOrderStyle
 lazy from fleasion.app.dialogs.macos_rosemary_notice import show_macos_rosemary_notice
+lazy from fleasion.app.macos_menu_bridge import MacOSMenuBridge
 lazy from fleasion.gui.macos_rosemary_updates import start_rosemary_update_check
 lazy from fleasion.modifications.macos_bootstrapper_bridge import MacBootstrapperBridge
 lazy from fleasion.utils import (
@@ -425,7 +426,7 @@ def run_application() -> None:
         start_proxy = (
             config_manager.proxy_features_enabled
             and config_manager.macos_rosemary_enabled
-            and (config_manager.proxy_mode == 'env' or macos_proxy_helper.helper_is_ready())
+            and config_manager.proxy_mode == 'env'
         )
     else:
         start_proxy = config_manager.proxy_features_enabled and not admin_prompt_needed
@@ -687,6 +688,12 @@ def run_application() -> None:
     single_instance_control_server = start_single_instance_control_server(app, tray)
     single_instance_state.control_server = single_instance_control_server
 
+    if sys.platform == 'darwin':
+        macos_menu_bridge = MacOSMenuBridge(app, tray)
+        tray.set_macos_menu_bridge(macos_menu_bridge)
+        app.aboutToQuit.connect(macos_menu_bridge.stop)
+        macos_menu_bridge.start()
+
     if env_proxy_migration_pending and roblox_monitor.is_player_running():
         # Do not interpret a pre-existing Player as a fresh Env Proxy launch
         roblox_monitor.mark_player_running_at_startup()
@@ -799,8 +806,11 @@ def run_application() -> None:
         sys.platform == 'darwin'
         and config_manager.proxy_features_enabled
         and config_manager.macos_rosemary_enabled
-        and not start_proxy
+        and config_manager.proxy_mode == 'hosts'
+        and not macos_proxy_helper.helper_is_ready()
     ):
+        # Provisioning the helper is safe at startup; installing global
+        # /etc/hosts routes is deferred until Fleasion launches Rosemary
         _install_macos_helper_and_start_proxy()
 
     if restart_handoff is not None:
@@ -819,7 +829,9 @@ def run_application() -> None:
                 'Replacement could not claim the single-instance control endpoint',
             )
         if replacement_ready and config_manager.proxy_features_enabled:
-            if config_manager.proxy_mode == 'env':
+            if sys.platform == 'darwin' and config_manager.proxy_mode == 'hosts':
+                replacement_ready = macos_proxy_helper.helper_is_ready()
+            elif config_manager.proxy_mode == 'env':
                 replacement_ready = proxy_master.wait_for_env_proxy_ready(
                     timeout=30.0,
                     cancelled=restart_cancelled,
