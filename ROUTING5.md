@@ -1295,3 +1295,53 @@ TlsVerificationFail` at 1.25 s and `settings-load lines: 0`. The client never
 sends an HTTP request on the connection, so no payload, however faithful, is
 ever read. That is the mechanism that blocks the flag-delivery direction, not the
 document's shape.
+
+## 23. Local trust channels: all three measured, all three inert
+
+Runs `47579906485` and `47580787208`, all against the settings-tunnel baseline,
+same harness, fresh launch each time. Numbers are per Player log section; lifetime
+is the harness kill at the 35 s deadline (`returncode=-9`), not a crash.
+
+| variant | assetdelivery requests | app bytes up | TlsVerificationFail | settings-load | lifetime |
+| --- | --- | --- | --- | --- | --- |
+| `cold+settingstunnel` (baseline) | 0 | 0 B | 42 | 11 | 35.31 s |
+| `+localsettings` | 0 | 0 B | 44 | 12 | 35.23 s |
+| `+curlca` | 0 | 0 B | 44 | 12 | 35.24 s |
+| `+keychain` | 0 | 0 B | 44 | 11 | 35.25 s |
+| `+localsettings+allpaths` | 0 | 0 B | 46 | 12 | 35.22 s |
+| `+localsettings+curlca` | 0 | 0 B | 50 | 12 | 35.24 s |
+| `+localsettingsfull` (all three) | 0 | 0 B | 42 | 12 | 35.26 s |
+
+Every intercepted asset handshake still completes TLSv1.2 and is abandoned with
+no application bytes, e.g.
+
+```
+host assetdelivery.roblox.com [intercepted]: 2 connect(s) from 3.0s,
+  up 230 B (app 0 B), down 124 B, 2 TLS completed (TLSv1.2), 0 request(s)
+```
+
+### 23.1 The startup settings file is read, and only read
+
+The bundle settings JSON is genuinely consumed before the first asset socket:
+
+```
+2026-12-05T23:02:10.247Z,1.247447 [FLog::Output] LoadClientSettingsFromLocal:
+  "{"DFFlagHttpUseEmbeddedCaCerts": false}
+```
+
+That is 1.25 s in the first run and 1.56/1.85/2.22 s in the combos, against first
+asset handshakes at 2.5–4.9 s, so the ordering premise holds: the document is
+parsed at startup, echoed in the log, and the flag still changes nothing. The HTTP
+verifier's CA set is not selectable through the local settings, the OpenSSL
+environment (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `CURL_CA_PATH`),
+the keychain, or any file we wrote. The binary states why in its own string
+table, where the flag name sits next to its failure modes:
+
+```
+HttpUseEmbeddedCaCerts
+[DFLog::HttpTraceError] Failed to allocate embedded CA certificate store
+[DFLog::HttpTraceError] Failed to load embedded CA certificates
+```
+
+The store is a compiled blob, allocated by the HTTP client itself; `false` does
+not switch the verifier to a file or system store that anything local can seed.
