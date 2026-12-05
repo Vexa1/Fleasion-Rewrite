@@ -1850,6 +1850,53 @@ async def _run(output: Path) -> int:
                 ),
             },
         ),
+        # The local settings file is read at 1.25 s, long before the first asset
+        # handshake, so flag-off at startup can be combined with each store the
+        # flag could select
+        (
+            'cold+settingstunnel+localsettings+allpaths',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'seed_startup_settings': True,
+                'seed_cert_paths': True,
+                'exclude_hosts': (
+                    'clientsettingscdn.roblox.com',
+                    'ecsv2.roblox.com',
+                ),
+            },
+        ),
+        (
+            'cold+settingstunnel+localsettings+curlca',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'seed_startup_settings': True,
+                'curl_ca': True,
+                'exclude_hosts': (
+                    'clientsettingscdn.roblox.com',
+                    'ecsv2.roblox.com',
+                ),
+            },
+        ),
+        (
+            'cold+settingstunnel+localsettingsfull',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'seed_startup_settings': True,
+                'seed_cert_paths': True,
+                'curl_ca': True,
+                'trust_keychain': True,
+                'exclude_hosts': (
+                    'clientsettingscdn.roblox.com',
+                    'ecsv2.roblox.com',
+                ),
+            },
+        ),
         (
             'cold+settingstunnel+allpaths',
             {

@@ -50,8 +50,8 @@ jobs:
           # The first Player launch on a fresh runner never dials Roblox, so the
           # primer run comes first and the third launch is the measured one
           PLAYER_VARIANTS: >-
-            warmup*2,cold+settingstunnel,cold+settingstunnel+localsettings,
-            cold+settingstunnel+curlca,cold+settingstunnel+keychain
+            warmup*2,cold+settingstunnel,cold+settingstunnel+localsettings+allpaths,
+            cold+settingstunnel+localsettings+curlca,cold+settingstunnel+localsettingsfull
         run: |
           set -euo pipefail
           uv run python .github/scripts/macos_player_launch.py
