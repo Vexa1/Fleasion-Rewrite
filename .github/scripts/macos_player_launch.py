@@ -805,7 +805,9 @@ async def run_variant(
     port: int | None = None
     tunnels: list[dict[str, object]] = []
     if intercept:
-        exclude = INTERCEPT_HOSTS if exclude_warmup else ()
+        # Every host we hold a certificate for has to be excluded, not just the
+        # original interception set, or a "tunnel only" launch still terminates some
+        exclude = CERT_HOSTS if exclude_warmup else ()
         proxy, ca_path = await build_proxy(
             output, exclude_hosts=exclude, force_flag=force_flag
         )
@@ -834,7 +836,7 @@ async def run_variant(
         )
         if proxy is not None and arm_after:
             targets = frozenset(arm_hosts) or frozenset(INTERCEPT_HOSTS)
-            eligible = set(INTERCEPT_HOSTS) | set(targets)
+            eligible = set(CERT_HOSTS) | set(targets)
             for attempt in range(1, ARM_ATTEMPTS + 1):
                 await asyncio.sleep(arm_after if attempt == 1 else ARM_RETRY_SECONDS)
                 armed_at = time.monotonic()
