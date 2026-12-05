@@ -61,7 +61,7 @@ jobs:
           UV_NO_PROGRESS: '1'
         run: uv sync --locked --group dev -q
 
-      - name: Launch the shipping Player under each proxy variant
+      - name: Launch the shipping Player with the settings hosts tunnelled
         if: always()
         env:
           PLAYER_OUTPUT: player-output
@@ -87,7 +87,6 @@ jobs:
           for file in \
             tests/test_asset_cache_server.py \
             tests/test_certificate_flags.py \
-            tests/test_macos_flag_cache.py \
             tests/test_macos_launch_warmup.py \
             tests/test_macos_rosemary_launcher.py \
             tests/test_macos_proxy_helper.py \

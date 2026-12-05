@@ -1345,3 +1345,58 @@ HttpUseEmbeddedCaCerts
 
 The store is a compiled blob, allocated by the HTTP client itself; `false` does
 not switch the verifier to a file or system store that anything local can seed.
+
+## 24. The settings tunnel is a diagnostic, not the default launch
+
+The harness now runs one configuration, `cold+settingstunnel`: it tunnels
+`clientsettingscdn.roblox.com` and `ecsv2.roblox.com` for the whole launch and
+TLS-terminates every asset host, with `force_ca_flag=True`. Everything else went
+with the variants that used it — the trust-store writers, the OpenSSL/curl
+environment overrides, the keychain install, the flag-cache reader, the keylog,
+the "arm one host" windows and the plaintext cache prototype.
+`tests/test_macos_flag_cache.py` covered only the deleted cache reader, so it is
+deleted too, and the flag-cache workflow is now the settings-tunnel workflow
+(`cold+settingstunnel*3`, two primer launches and the measured one).
+
+Could this be what Fleasion does by default? The mechanism exists on the default
+macOS route. `proxy_mode` defaults to `env`, so a managed launch runs the Env
+Proxy path (`explicit_proxy=True`), and there the exclusion set is honoured
+(`FleasionProxy._should_intercept_explicit_host` refuses to terminate a host in
+`_intercept_excluded_hosts` and tunnels it instead). `begin_macos_launch_warmup`
+already writes that same set — it excludes every intercepted host for 30 s and
+then restores the pre-launch exclusions — so adding `CLIENT_SETTINGS_HOSTS` to
+the startup exclusions would keep both settings hosts on the tunnel for good,
+including after the warmup ends.
+
+It still cannot be the default:
+
+- The settings response is the only channel for custom FastFlags and for
+  `DFFlagHttpUseEmbeddedCaCerts`. `CustomFFlagModifier` rewrites a document the
+  proxy terminated itself; an excluded host passes through byte for byte, so the
+  FFlag feature would silently do nothing on every launch.
+  `_desired_intercept_hosts` adds `CUSTOM_FFLAGS_INTERCEPT_HOSTS` precisely
+  because that feature has to terminate those hosts — excluding them is the same
+  decision as switching the feature off.
+- The asset path does not improve. The baseline measured 0 assetdelivery
+  requests, 0 application bytes and 42 `TlsVerificationFail` events (§23), so
+  the session still never loads a game. Its 35 s is the harness deadline, not a
+  working session.
+- `ecsv2.roblox.com` is not in `INTERCEPT_HOSTS` at all, so in product terms the
+  two settings hosts are `clientsettings.roblox.com` and
+  `clientsettingscdn.roblox.com`; the harness exclusion of `ecsv2` was a no-op.
+- In the managed hosts-file mode the same exclusion would not work: the
+  hosts-mode handlers (`_handle_client`, `_handle_direct_splice`) decide from
+  `_intercept_hosts` alone, so the settings hosts would have to be dropped from
+  the route set instead, which also stops routing them through Fleasion.
+
+The shipping app already gets the "past five seconds" part from the launch
+warmup: `launch_managed` arms `begin_macos_launch_warmup`, which defaults to 30 s
+(`FLEASION_MACOS_LAUNCH_WARMUP_SECONDS` overrides it), so the first settings
+fetch is not terminated. What it does not have is an asset path, and that is the
+remaining failure. The harness stops at the deadline, so what happens at the
+first settings poll after the window closes is still unmeasured; the user's own
+Player log is the evidence for that, not another probe variant.
+
+Verdict: the settings tunnel can be an explicit diagnostic mode, not the default
+launch behaviour. It trades Fleasion's settings/FFlag delivery for a longer idle
+and leaves every asset fetch failing exactly as before.

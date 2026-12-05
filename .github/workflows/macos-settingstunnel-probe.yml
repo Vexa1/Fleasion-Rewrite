@@ -1,23 +1,23 @@
-name: macOS flag cache probe
+name: macOS settings tunnel probe
 
-# One warmup launch writes the Player's settings cache, then a cold launch runs
-# with that cache patched before the first fetch. Kept separate from the full
-# trust sweep so the whole report fits in a readable CI log.
+# The one measured configuration: launch the Player with the settings hosts on
+# the tunnel and every asset host intercepted. Two primer launches come first
+# because a first Player launch on a fresh runner never dials Roblox.
 on:
   workflow_dispatch:
   push:
     branches-ignore:
       - main
     paths:
-      - '.github/workflows/macos-flagcache-probe.yml'
+      - '.github/workflows/macos-settingstunnel-probe.yml'
       - '.github/scripts/macos_player_launch.py'
 
 permissions:
   contents: read
 
 jobs:
-  flagcache:
-    name: Darwin flag cache probe
+  settingstunnel:
+    name: Darwin settings tunnel probe
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -43,24 +43,13 @@ jobs:
           UV_NO_PROGRESS: '1'
         run: uv sync --locked --group dev -q
 
-      - name: Boot with the settings hosts tunnelled
+      - name: Launch with the settings hosts tunnelled
         if: always()
         env:
           PLAYER_OUTPUT: player-output
-          # The first Player launch on a fresh runner never dials Roblox, so the
-          # primer run comes first and the third launch is the measured one
-          PLAYER_VARIANTS: >-
-            warmup*2,cold+settingstunnel,cold+settingstunnel+localsettings+allpaths,
-            cold+settingstunnel+localsettings+curlca,cold+settingstunnel+localsettingsfull
+          # The first launches on a fresh runner never dial Roblox, so the
+          # repeated variant supplies the priming runs before the measured one
+          PLAYER_VARIANTS: cold+settingstunnel*3
         run: |
           set -euo pipefail
           uv run python .github/scripts/macos_player_launch.py
-
-      - name: Keep the cache the Player wrote
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-flag-cache
-          path: player-output/cache/
-          if-no-files-found: warn
-          retention-days: 14
