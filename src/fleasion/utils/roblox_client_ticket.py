@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from urllib.parse import quote
 
 import requests
 
@@ -32,12 +33,14 @@ def get_auth_ticket(cookie: str) -> str | None:
 
 def build_auth_ticket_app_uri(ticket: str, *, launch_time_ms: int | None = None) -> str:
     """Build the Player's standard authenticated app launch protocol URI."""
-    if not ticket or any(c in ticket for c in ('+', '\r', '\n', '\x00')):
+    if not ticket or any(c in ticket for c in ('\r', '\n', '\x00')):
         msg = 'Invalid Roblox Player authentication ticket'
         raise ValueError(msg)
     timestamp = launch_time_ms if launch_time_ms is not None else int(time.time() * 1000)
+    # The protocol splits fields on '+', so the ticket travels percent-encoded;
+    # real tickets contain base64 '+' and '/' characters
     return (
         'roblox-player:1+launchmode:app+'
-        f'gameinfo:{ticket}+launchtime:{timestamp}+'
+        f'gameinfo:{quote(ticket, safe="")}+launchtime:{timestamp}+'
         'robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp'
     )

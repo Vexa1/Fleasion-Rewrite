@@ -506,7 +506,9 @@ def _build_roblox_player_uri(
     parts = [
         'roblox-player:1',
         f'launchmode:{launch_mode}',
-        f'gameinfo:{ticket}',
+        # Fields are '+'-delimited, so the ticket must not keep its own '+', '/'
+        # or '=' characters
+        f'gameinfo:{quote(ticket, safe="")}',
         f'launchtime:{launch_time_ms if launch_time_ms is not None else int(time.time() * 1000)}',
     ]
     if place_launcher_url:

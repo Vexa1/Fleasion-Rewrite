@@ -6103,9 +6103,18 @@ class ProxyMaster:
 
         threading.Thread(target=_do_restart, daemon=True, name='fleasion-proxy-mode-switch').start()
 
+    def _disarm_macos_managed_hosts(self) -> None:
+        """Clear the owned-guest arm and invalidate releases already in flight"""
+        with self._macos_managed_hosts_lock:
+            self._macos_managed_hosts_armed = False
+            # Bumping the generation makes releases holding the old value inert
+            self._macos_managed_hosts_generation += 1
+
     def stop(self) -> None:
         if IS_MACOS:
-            self._macos_managed_hosts_armed = False
+            # Keep this under the arm lock so a managed launch cannot observe a
+            # half-cleared arm, and so an in-flight release cannot re-arm it
+            self._disarm_macos_managed_hosts()
         ready_event = getattr(self, '_env_proxy_ready', None)
         if ready_event is not None:
             ready_event.clear()

@@ -54,6 +54,9 @@ def test_client_app_uri_matches_existing_account_launcher() -> None:
     assert ticket.build_auth_ticket_app_uri('synthetic-ticket', launch_time_ms=12345) == (
         _build_auth_ticket_app_uri('synthetic-ticket', launch_time_ms=12345)
     )
+    encoded = _build_auth_ticket_app_uri('one+use/ti+cket=1', launch_time_ms=12345)
+    assert encoded == ticket.build_auth_ticket_app_uri('one+use/ti+cket=1', launch_time_ms=12345)
+    assert 'gameinfo:one%2Buse%2Fti%2Bcket%3D1' in encoded
 
 
 def test_build_client_app_launch_uri() -> None:
@@ -63,7 +66,20 @@ def test_build_client_app_launch_uri() -> None:
     )
 
 
-@pytest.mark.parametrize('value', ['', 'bad+ticket', 'bad' + chr(13), 'bad' + chr(10), 'bad' + chr(0)])
+def test_ticket_plus_is_percent_encoded_in_gameinfo() -> None:
+    from urllib.parse import unquote
+
+    uri = ticket.build_auth_ticket_app_uri('one+use/ti+cket=1', launch_time_ms=12345)
+    assert uri == (
+        'roblox-player:1+launchmode:app+gameinfo:one%2Buse%2Fti%2Bcket%3D1+launchtime:12345+'
+        'robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp'
+    )
+    fields = uri.split('+')
+    assert len(fields) == 8
+    assert unquote(fields[2].removeprefix('gameinfo:')) == 'one+use/ti+cket=1'
+
+
+@pytest.mark.parametrize('value', ['', 'bad' + chr(13), 'bad' + chr(10), 'bad' + chr(0)])
 def test_malformed_ticket_rejected(value: str) -> None:
     with pytest.raises(ValueError, match='Invalid Roblox Player authentication ticket'):
         ticket.build_auth_ticket_app_uri(value)
