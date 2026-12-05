@@ -56,7 +56,7 @@ def test_client_app_uri_matches_existing_account_launcher() -> None:
     )
     encoded = _build_auth_ticket_app_uri('one+use/ti+cket=1', launch_time_ms=12345)
     assert encoded == ticket.build_auth_ticket_app_uri('one+use/ti+cket=1', launch_time_ms=12345)
-    assert 'gameinfo:one%2Buse%2Fti%2Bcket%3D1' in encoded
+    assert 'gameinfo:one%2Buse/ti%2Bcket=1' in encoded
 
 
 def test_build_client_app_launch_uri() -> None:
@@ -66,12 +66,12 @@ def test_build_client_app_launch_uri() -> None:
     )
 
 
-def test_ticket_plus_is_percent_encoded_in_gameinfo() -> None:
+def test_only_the_plus_delimiter_is_encoded_in_gameinfo() -> None:
     from urllib.parse import unquote
 
     uri = ticket.build_auth_ticket_app_uri('one+use/ti+cket=1', launch_time_ms=12345)
     assert uri == (
-        'roblox-player:1+launchmode:app+gameinfo:one%2Buse%2Fti%2Bcket%3D1+launchtime:12345+'
+        'roblox-player:1+launchmode:app+gameinfo:one%2Buse/ti%2Bcket=1+launchtime:12345+'
         'robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp'
     )
     fields = uri.split('+')

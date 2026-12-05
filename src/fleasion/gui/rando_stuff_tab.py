@@ -53,7 +53,10 @@ from fleasion.utils.roblox_auth import (
     get_roblosecurity,
     set_roblosecurity,
 )
-from fleasion.utils.roblox_client_ticket import get_auth_ticket as _request_client_auth_ticket
+from fleasion.utils.roblox_client_ticket import (
+    encode_gameinfo as _encode_gameinfo,
+    get_auth_ticket as _request_client_auth_ticket,
+)
 from fleasion.utils.secure_tokens import decrypt_token, encrypt_token
 from fleasion.widgets.spacing import PANEL_MARGINS, PANEL_PADDING
 from fleasion.widgets.tab_footer import TabFooter
@@ -506,9 +509,8 @@ def _build_roblox_player_uri(
     parts = [
         'roblox-player:1',
         f'launchmode:{launch_mode}',
-        # Fields are '+'-delimited, so the ticket must not keep its own '+', '/'
-        # or '=' characters
-        f'gameinfo:{quote(ticket, safe="")}',
+        # Fields are '+'-delimited, so only the ticket's own '+' is escaped
+        f'gameinfo:{_encode_gameinfo(ticket)}',
         f'launchtime:{launch_time_ms if launch_time_ms is not None else int(time.time() * 1000)}',
     ]
     if place_launcher_url:
