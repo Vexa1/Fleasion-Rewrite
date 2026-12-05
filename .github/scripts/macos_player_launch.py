@@ -32,7 +32,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from fleasion.proxy.addons.custom_fflags import CustomFFlagModifier
 from fleasion.proxy.server import INTERCEPT_HOSTS, FleasionProxy
@@ -230,7 +230,9 @@ def launch(binary: Path, *, seconds: float, env_proxy: int | None) -> dict[str, 
     }
 
 
-async def build_proxy(output: Path, *, exclude_hosts: Iterable[str], force_flag: bool) -> FleasionProxy:
+async def build_proxy(
+    output: Path, *, exclude_hosts: Iterable[str], force_flag: bool
+) -> tuple[FleasionProxy, dict[str, int]]:
     """Start a real proxy instance with the requested interception policy."""
     work = output / f'certs-{len(exclude_hosts)}-{int(force_flag)}'
     work.mkdir(parents=True, exist_ok=True)
@@ -256,13 +258,22 @@ async def build_proxy(output: Path, *, exclude_hosts: Iterable[str], force_flag:
         cert_cache_dir=work,
         custom_fflag_modifier=modifier,
     )
+    hits: dict[str, int] = {'accepts': 0}
+    original = proxy._handle_client  # ruff: ignore[private-member-access]
+
+    async def counting_client(reader: Any, writer: Any) -> None:
+        hits['accepts'] += 1
+        await original(reader, writer)
+
+    # the listener captures the handler at start(), so wrap before listening
+    proxy._handle_client = counting_client  # ruff: ignore[private-member-access]
     await proxy.start()
     proxy.set_intercept_excluded_hosts(sorted(exclude_hosts))
-    return proxy
+    return proxy, hits
 
 
 def report_player_lines(files: Iterable[Path]) -> None:
-    """Print the interesting lines of Roblox's own log files."""
+    """Print Roblox's own log bodies and highlight the lines that matter."""
     for path in files:
         if not path.name.endswith('.log') and '.ips' not in path.name:
             continue
@@ -270,10 +281,16 @@ def report_player_lines(files: Iterable[Path]) -> None:
             text = path.read_text(errors='replace')
         except OSError:
             continue
-        record(f'--- {path.name} ({len(text.splitlines())} lines) ---')
-        for line in text.splitlines():
-            if any(token in line for token in INTERESTING):
-                record(f'    {line[:220]}')
+        lines = text.splitlines()
+        record(f'--- {path.name} ({len(lines)} lines) ---')
+        # the whole body matters: a Player that logs seven lines says by omission
+        # that it never reached the network layer
+        for line in lines[:40]:
+            record(f'    {line[:400]}')
+        if len(lines) > 40:
+            for line in lines[40:]:
+                if any(token in line for token in INTERESTING):
+                    record(f'  * {line[:300]}')
 
 
 async def run_variant(
@@ -290,10 +307,11 @@ async def run_variant(
     logs_before = snapshot(LOG_ROOT)
     crashes_before = snapshot(CRASH_ROOT)
     proxy: FleasionProxy | None = None
+    hits: dict[str, int] = {'accepts': 0}
     port: int | None = None
     if intercept:
         exclude = INTERCEPT_HOSTS if exclude_warmup else ()
-        proxy = await build_proxy(output, exclude_hosts=exclude, force_flag=force_flag)
+        proxy, hits = await build_proxy(output, exclude_hosts=exclude, force_flag=force_flag)
         port = proxy.port
         record(
             f'[{name}] proxy on 127.0.0.1:{port}; '
@@ -306,6 +324,8 @@ async def run_variant(
             record(f'[{name}] system proxy: {setting[:200]}')
     try:
         outcome = launch(binary, seconds=LAUNCH_SECONDS, env_proxy=port)
+        if proxy is not None:
+            record(f'[{name}] connections accepted by the proxy: {hits["accepts"]}')
     finally:
         if proxy is not None:
             await proxy.stop()
@@ -367,6 +387,8 @@ async def _run(output: Path) -> int:
     for item in results:
         record(json.dumps(item['outcome'], sort_keys=True))
     record('artifacts: player-output/ (logs/, variants.json, RobloxPlayer.zip)')
+    for item in results:
+        record(f"verdict {item['name']}: {json.dumps(item['outcome'], sort_keys=True)}")
     return 0
 
 

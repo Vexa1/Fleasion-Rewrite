@@ -180,8 +180,10 @@ async def probe_proxy(report_dir: Path) -> None:
             proxy.set_intercept_excluded_hosts(sorted(INTERCEPT_HOSTS))
             warm_peer, warm_status, warm_body = _split(await asyncio.to_thread(request, proxy.port, None))
             record(f'warmup tunnel: {warm_peer} -> {warm_status} ({len(warm_body)} bytes)')
-            if 'DigiCert' not in warm_peer:
-                fail(f'warmup tunnel did not present the genuine chain: {warm_peer}')
+            # The CDN rotates its public CA (DigiCert, Amazon, ...), so the check is
+            # that the tunnel presents somebody else's chain rather than ours
+            if 'Fleasion' in warm_peer:
+                fail(f'warmup tunnel presented our own chain: {warm_peer}')
             if '200' not in warm_status:
                 fail(f'warmup tunnel did not return 200: {warm_status}')
             try:
