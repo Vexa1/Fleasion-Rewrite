@@ -110,6 +110,7 @@ class RobloxExitMonitor(QObject):
         self.was_running = adopted_running
         self._player_was_running = adopted_running
         self._suppress_next_player_exit_cache_delete = False
+        self._windows_cache_exit_pending = False
         self._mocktail_replay_suppress_until = 0.0
         self._sober_replay_suppress_until = 0.0
         self._sober_handoff_until = 0.0
@@ -462,7 +463,6 @@ class RobloxExitMonitor(QObject):
                                 'Xbox/GDK Env Proxy package activation supplied the '
                                 'initial Player; handing it to Env Proxy lifecycle monitoring',
                             )
-                            self._suppress_next_player_exit_cache_delete = True
                             run_in_thread(self.env_lifecycle.handle_adopted_player_launch)(exe_path)
                         else:
                             log_buffer.log(
@@ -470,25 +470,15 @@ class RobloxExitMonitor(QObject):
                                 'Xbox/GDK Env Proxy package activation is unavailable; '
                                 'leaving the initial package Player untouched',
                             )
-                            self._suppress_next_player_exit_cache_delete = False
                     elif platform_windows.is_env_proxy_relaunched_player_running():
                         log_buffer.log(
                             'Launcher',
                             'Roblox Env Proxy Player already running; skipping duplicate launch handling',
                         )
-                        self._suppress_next_player_exit_cache_delete = False
-                    else:
-                        self._suppress_next_player_exit_cache_delete = True
-
-                        def _handle_env_proxy_player_launch() -> None:
-                            lifecycle = self.env_lifecycle
-                            started = bool(
-                                lifecycle is not None and lifecycle.handle_player_launch(exe_path)
-                            )
-                            if not started:
-                                self._suppress_next_player_exit_cache_delete = False
-
-                        run_in_thread(_handle_env_proxy_player_launch)()
+                    elif self.env_lifecycle is not None:
+                        # The lifecycle's bounded relaunch window classifies sampled exits
+                        # An unsampled handoff must not suppress the next genuine exit
+                        run_in_thread(self.env_lifecycle.handle_player_launch)(exe_path)
                 elif (
                     self.config_manager.proxy_mode == 'env'
                     and self._proxy_master is not None
@@ -760,6 +750,13 @@ class RobloxExitMonitor(QObject):
         self._linux_auto_observed_running = None
         if not self._sync_linux_auto_proxy_client():
             return
+        # Sample lifecycle completion before checking Player liveness so a handoff
+        # cannot finish between a down sample and the completion check
+        pending_windows_exit_ready = (
+            self._windows_cache_exit_pending
+            and self.env_lifecycle is not None
+            and not self.env_lifecycle.operation_in_progress
+        )
         # Reuse the Auto detection from this tick instead of rescanning /proc
         is_running = (
             self._linux_auto_observed_running
@@ -788,8 +785,20 @@ class RobloxExitMonitor(QObject):
 
         # Roblox Player: auto cache deletion on exit
         if self.config_manager.auto_delete_cache_on_exit:
-            if self.was_running and not is_running:
-                if (
+            if is_running:
+                self._windows_cache_exit_pending = False
+            elif pending_windows_exit_ready:
+                # No replacement survived the completed handoff
+                self._windows_cache_exit_pending = False
+                if self.env_lifecycle is not None:
+                    self.env_lifecycle.note_unexpected_player_exit()
+                log_buffer.log('Cache', 'Roblox remained closed after relaunch; deleting cache...')
+                run_in_thread(self._delete_cache_background)()
+            elif self.was_running and not is_running:
+                if sys.platform == 'win32' and intentional_player_exit:
+                    self._windows_cache_exit_pending = True
+                    log_buffer.log('Cache', 'Waiting for Roblox relaunch before clearing cache')
+                elif (
                     intentional_player_exit
                     or self._suppress_next_player_exit_cache_delete
                     or time.monotonic() < self._mocktail_replay_suppress_until
@@ -807,6 +816,7 @@ class RobloxExitMonitor(QObject):
             self.was_running = is_running
         else:
             self.was_running = False
+            self._windows_cache_exit_pending = False
 
         # Roblox Studio: Env Proxy deliberately leaves Studio untouched
         studio_running = is_studio_running()
@@ -910,6 +920,9 @@ class RobloxExitMonitor(QObject):
             # A short Sober launcher-to-engine handoff is not a real logout
             # The automatic path must never terminate a newly launched client
             time.sleep(1.5)
+            messages = delete_cache(terminate_running=False)
+        elif sys.platform == 'win32':
+            # A new Player may have started since the monitor sampled the exit
             messages = delete_cache(terminate_running=False)
         else:
             messages = delete_cache()

@@ -1740,7 +1740,133 @@ def test_windows_desktop_player_launch_uses_env_lifecycle(
     _check_roblox_status_locked(monitor)
 
     assert lifecycle_calls == [player_exe]
-    assert _monitor_suppresses_next_player_exit_cache_delete(monitor) is True
+    assert _monitor_suppresses_next_player_exit_cache_delete(monitor) is False
+    assert qt_app is not None
+
+
+@pytest.mark.parametrize(
+    'scenario',
+    [
+        'missed-gap', 'observed-gap', 'gdk', 'failed', 'hosts', 'disabled',
+        'failed-after-observed-gap', 'failed-after-missed-gap', 'exception-after-gap',
+        'disabled-during-gap',
+    ],
+)
+def test_windows_auto_cache_clear_on_real_player_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str
+) -> None:
+    from fleasion.proxy import env_lifecycle as lifecycle_module
+    from fleasion.proxy.env_lifecycle import EnvProxyLifecycleController
+
+    qt_app = QApplication.instance() or QApplication([])
+    config = SimpleNamespace(
+        proxy_mode='hosts' if scenario == 'hosts' else 'env',
+        proxy_features_enabled=True,
+        auto_delete_cache_on_exit=scenario != 'disabled',
+    )
+    exe_path = tmp_path / 'RobloxPlayerBeta.exe'
+    pid: int | None = None
+    pending: list[Callable[[], object]] = []
+    deletions: list[bool] = []
+    relaunches: list[int] = []
+    platform = SimpleNamespace(
+        is_roblox_gdk_exe_path=_path_callback(lambda _path: scenario == 'gdk'),
+        is_roblox_gdk_env_proxy_armed=lambda: True,
+        is_gdk_env_proxy_activation_in_progress=lambda: False,
+        is_env_proxy_relaunched_player_running=lambda: pid == 202,
+    )
+    monkeypatch.setattr(roblox_monitor_module, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(lifecycle_module, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(roblox_monitor_module, '_platform_windows', platform)
+    monkeypatch.setattr(lifecycle_module, 'platform_windows', platform)
+    monkeypatch.setattr(roblox_monitor_module, 'is_roblox_running', lambda: pid is not None)
+    monkeypatch.setattr(roblox_monitor_module, 'is_studio_running', lambda: False)
+    monkeypatch.setattr(roblox_monitor_module, 'get_roblox_player_exe_path', lambda: exe_path)
+
+    def queue_thread(function: Callable[..., object]) -> Callable[..., None]:
+        def enqueue(*args: object, **kwargs: object) -> None:
+            pending.append(lambda: function(*args, **kwargs))
+
+        return enqueue
+
+    def drain_workers() -> None:
+        while pending:
+            pending.pop(0)()
+
+    def delete_cache(*, terminate_running: bool = True) -> list[str]:
+        deletions.append(terminate_running)
+        return []
+
+    monkeypatch.setattr(roblox_monitor_module, 'run_in_thread', queue_thread)
+    monkeypatch.setattr(roblox_monitor_module, 'delete_cache', delete_cache)
+    proxy = SimpleNamespace(
+        set_roblox_player_running=_bool_callback(lambda _running: None),
+        wait_for_env_proxy_ready=_kwargs_callback(lambda **_kwargs: True),
+        ensure_env_proxy_roblox_ca=_args_kwargs_callback(
+            lambda *_args, **_kwargs: {'success': True}
+        ),
+        roblox_env_proxy_url=lambda: 'http://127.0.0.1:58443',
+        monitor_env_proxy_roblox_ca=_args_callback(lambda *_args: {'success': True}),
+        refresh_and_restart_roblox=_path_callback(lambda _path: None),
+    )
+
+    def relaunch(*_args: object) -> bool:
+        nonlocal pid
+        relaunches.append(1)
+        if scenario == 'failed':
+            return False
+        pid = None
+        if scenario in {
+            'observed-gap', 'failed-after-observed-gap', 'exception-after-gap',
+            'disabled-during-gap',
+        }:
+            _check_roblox_status_locked(monitor)
+            assert not pending
+            # Further closed samples during the handoff must not schedule cleanup
+            _check_roblox_status_locked(monitor)
+            assert not pending
+        if scenario == 'disabled-during-gap':
+            config.auto_delete_cache_on_exit = False
+            _check_roblox_status_locked(monitor)
+            return False
+        if scenario == 'exception-after-gap':
+            raise OSError('simulated spawn failure')
+        if scenario in {'failed-after-observed-gap', 'failed-after-missed-gap'}:
+            return False
+        pid = 202
+        return True
+
+    lifecycle_factory = cast('Callable[..., EnvProxyLifecycleController]', EnvProxyLifecycleController)
+    lifecycle = lifecycle_factory(
+        config_manager=config,
+        proxy_master=proxy,
+        resolve_player_exe=lambda: exe_path,
+        relaunch_player=relaunch,
+        is_player_running=lambda: pid is not None,
+        get_player_identity=lambda: (pid, str(exe_path)) if pid is not None else None,
+        terminate_player=lambda: False,
+        wait_for_player_exit=_float_callback(lambda _timeout: pid is None),
+    )
+    monitor = _ROBLOX_EXIT_MONITOR_FACTORY(config, proxy, env_lifecycle=lifecycle)
+    pid = 101
+    _check_roblox_status_locked(monitor)
+    drain_workers()
+    _check_roblox_status_locked(monitor)
+    drain_workers()
+    assert len(relaunches) == (0 if scenario in {'gdk', 'hosts'} else 1)
+    if scenario in {'failed-after-observed-gap', 'failed-after-missed-gap', 'exception-after-gap'}:
+        assert deletions == [False]
+    else:
+        assert deletions == []
+
+    # The user exits after the launch or adoption completes
+    pid = None
+    _check_roblox_status_locked(monitor)
+    drain_workers()
+    _check_roblox_status_locked(monitor)
+    drain_workers()
+    assert deletions == ([] if scenario in {'disabled', 'disabled-during-gap'} else [False])
+    assert not lifecycle.owns_player
     assert qt_app is not None
 
 
@@ -2871,6 +2997,61 @@ def test_env_to_hosts_with_proxy_disabled_only_persists_mode() -> None:
 
     assert config.proxy_mode == 'hosts'
     assert events == ['notify']
+
+
+@pytest.mark.parametrize('platform', ['win32', 'linux', 'darwin'])
+@pytest.mark.parametrize('new_mode', ['hosts', 'env'])
+@pytest.mark.parametrize('raises', [False, True])
+def test_proxy_mode_autostart_failure_message_is_platform_neutral(
+    monkeypatch: pytest.MonkeyPatch, platform: str, new_mode: str, raises: bool
+) -> None:
+    from fleasion.gui import settings_tab
+
+    warnings: list[object] = []
+    sync_modes: list[str] = []
+    config = SimpleNamespace(
+        proxy_mode='env' if new_mode == 'hosts' else 'hosts',
+        proxy_features_enabled=False,
+        run_on_boot=True,
+    )
+    tab = SimpleNamespace(
+        _config=config,
+        _tray=None,
+        _proxy_mode_combo=SimpleNamespace(currentData=lambda: new_mode),
+    )
+
+    def sync_autostart(_enabled: bool, _config_dir: Path, *, proxy_mode: str) -> bool:
+        sync_modes.append(proxy_mode)
+        if raises:
+            msg = 'simulated autostart failure'
+            raise OSError(msg)
+        return False
+
+    monkeypatch.setattr(settings_tab.sys, 'platform', platform)
+    monkeypatch.setattr(settings_tab, 'sync_autostart', sync_autostart)
+    monkeypatch.setattr(
+        settings_tab,
+        'EnvProxyWarningDialog',
+        _object_callback(lambda _parent: SimpleNamespace(exec=lambda: None)),
+    )
+    monkeypatch.setattr(
+        settings_tab.QMessageBox,
+        'warning',
+        _args_callback(lambda *_args: warnings.append((_args[1], _args[2]))),
+    )
+
+    cast(
+        'Callable[[object], None]',
+        _private_attr(settings_tab.SettingsTab, '_on_proxy_mode_changed'),
+    )(tab)
+
+    assert config.proxy_mode == new_mode
+    assert sync_modes == [new_mode]
+    assert warnings == [(
+        'Run on Boot Update Failed',
+        'Proxy mode changed, but Run on Boot could not be updated.\n\n'
+        'Check the application log for details.',
+    )]
 
 
 def test_env_to_hosts_failed_replacement_rolls_back_mode_and_autostart(
