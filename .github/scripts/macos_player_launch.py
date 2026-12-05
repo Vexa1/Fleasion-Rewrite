@@ -380,6 +380,7 @@ async def run_variant(
     intercept: bool,
     exclude_warmup: bool,
     force_flag: bool,
+    arm_after: float = 0.0,
 ) -> dict[str, object]:
     """Run one launch variant and collect the evidence it produced."""
     logs_before = snapshot(LOG_ROOT)
@@ -404,7 +405,14 @@ async def run_variant(
     try:
         # The launch has to leave this thread: the proxy is an asyncio server on this
         # loop, and blocking here means it never accepts the Player's connections
-        outcome = await asyncio.to_thread(launch, binary, seconds=LAUNCH_SECONDS, env_proxy=port)
+        running = asyncio.ensure_future(
+            asyncio.to_thread(launch, binary, seconds=LAUNCH_SECONDS, env_proxy=port)
+        )
+        if proxy is not None and arm_after:
+            await asyncio.sleep(arm_after)
+            proxy.set_intercept_excluded_hosts([])
+            record(f'[{name}] interception armed {arm_after:.0f}s into the launch')
+        outcome = await running
         if proxy is not None:
             tunnels = list(PROBE_RECORDS[tunnel_start:])
             record(f'[{name}] connections accepted by the proxy: {len(tunnels)}')
@@ -467,13 +475,23 @@ async def _run(output: Path) -> int:
     record(f'player binary: {binary} ({binary.stat().st_size} bytes)')
     service = network_service()
     record(f'network service for the proxy: {service!r}')
-    PROBE_RECORDS.extend(install_proxy_probe())
+    records = install_proxy_probe()
+    PROBE_RECORDS[:] = records
 
     variants = [
         ('baseline', {'intercept': False, 'exclude_warmup': False, 'force_flag': False}),
         ('cold', {'intercept': True, 'exclude_warmup': False, 'force_flag': False}),
         ('warmup', {'intercept': True, 'exclude_warmup': True, 'force_flag': False}),
         ('warmup+flag', {'intercept': True, 'exclude_warmup': True, 'force_flag': True}),
+        (
+            'warmup+arm',
+            {
+                'intercept': True,
+                'exclude_warmup': True,
+                'force_flag': True,
+                'arm_after': 10.0,
+            },
+        ),
     ]
     results: list[dict[str, object]] = []
     for name, options in variants:
