@@ -1400,3 +1400,10 @@ Player log is the evidence for that, not another probe variant.
 Verdict: the settings tunnel can be an explicit diagnostic mode, not the default
 launch behaviour. It trades Fleasion's settings/FFlag delivery for a longer idle
 and leaves every asset fetch failing exactly as before.
+
+The pruned harness reproduced that baseline in run `47584179826` (job
+`145875248632`, `cold+settingstunnel*3`): the first launch never dialled and was
+killed at 30 s, then the two measured launches lasted 35.34 s and 35.14 s with 11
+settings-load lines each, two tunnelled connections each to
+`clientsettingscdn.roblox.com` and to `ecsv2.roblox.com`, and
+`assetdelivery.roblox.com` still at 0 requests and 0 application bytes.
