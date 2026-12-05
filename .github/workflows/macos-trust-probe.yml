@@ -17,6 +17,7 @@ on:
     paths:
       - '.github/workflows/macos-trust-probe.yml'
       - '.github/scripts/macos_trust_probe.py'
+      - '.github/scripts/macos_player_launch.py'
       - 'src/fleasion/proxy/addons/custom_fflags.py'
       - 'src/fleasion/proxy/master.py'
   push:
@@ -25,6 +26,7 @@ on:
     paths:
       - '.github/workflows/macos-trust-probe.yml'
       - '.github/scripts/macos_trust_probe.py'
+      - '.github/scripts/macos_player_launch.py'
 
 permissions:
   contents: read
@@ -67,7 +69,16 @@ jobs:
           set -euo pipefail
           uv run python .github/scripts/macos_trust_probe.py
 
+      - name: Launch the shipping Player under each proxy variant
+        if: always()
+        env:
+          PLAYER_OUTPUT: player-output
+        run: |
+          set -euo pipefail
+          uv run python .github/scripts/macos_player_launch.py
+
       - name: Run the Darwin trust and launcher tests per file
+        if: always()
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
@@ -103,5 +114,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: macos-trust-probe
-          path: probe-output/
+          path: |
+            probe-output/
+            player-output/
           if-no-files-found: warn

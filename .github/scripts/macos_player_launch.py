@@ -1,0 +1,345 @@
+"""Launch the shipping Roblox Player on a macOS runner and capture what it says.
+
+Four variants run in order, each with its own Player process:
+
+1. ``baseline``   - no proxy at all, the control
+2. ``cold``       - system proxy to our proxy, every intercepted host TLS-terminated
+3. ``warmup``     - same, but the intercepted hosts are tunnelled for 30 s
+4. ``warmup+flag``- same as ``warmup`` with ``DFFlagHttpUseEmbeddedCaCerts=False``
+                    forced into the settings response
+
+For each variant the script records the Player's exit status or signal, how long
+it lived, Roblox's own ``~/Library/Logs/Roblox`` file and any
+``DiagnosticReports`` entry, then prints the interesting lines.  Everything is
+copied under ``PLAYER_OUTPUT`` so the workflow can upload it as an artifact.
+
+The script never patches certificate verification logic; it only changes which
+connections the proxy terminates and what the settings document says.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import signal
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
+
+from fleasion.proxy.addons.custom_fflags import CustomFFlagModifier
+from fleasion.proxy.server import INTERCEPT_HOSTS, FleasionProxy
+from fleasion.utils.certs import generate_ca, generate_host_cert, generate_multi_host_cert
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+VERSION_HOST = 'clientsettingscdn.roblox.com'
+VERSION_PATH = '/v2/client-version/MacPlayer'
+PLAYER_SETUP_BASE = 'https://setup.rbxcdn.com/mac/'
+LAUNCH_SECONDS = 20.0
+LOG_ROOT = Path.home() / 'Library/Logs/Roblox'
+CRASH_ROOT = Path.home() / 'Library/Logs/DiagnosticReports'
+INTERESTING = ('TlsVerificationFail', 'HttpError', 'certificate', 'Certificate', 'TLS', 'proxy')
+
+
+def record(line: str) -> None:
+    """Print one report line, flushed so CI shows it immediately."""
+    print(line, flush=True)
+
+
+def run(command: Iterable[str], *, timeout: float = 90.0) -> str:
+    """Return trimmed command output, or a marker instead of raising."""
+    try:
+        completed = subprocess.run(
+            list(command),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f'<{type(exc).__name__}: {exc}>'
+    return (completed.stdout or completed.stderr).strip()
+
+
+def sudo(command: list[str], *, timeout: float = 60.0) -> str:
+    """Run a privileged command for the proxy settings."""
+    return run(['sudo', '-n', *command], timeout=timeout)
+
+
+def network_service() -> str | None:
+    """Return the first enabled network service name, which the proxy needs."""
+    listing = run(['networksetup', '-listallnetworkservices'])
+    for line in listing.splitlines():
+        name = line.strip()
+        if not name or name.startswith(('An asterisk', '*')):
+            continue
+        return name
+    return None
+
+
+def set_system_proxy(service: str, port: int | None) -> str:
+    """Point the service at our proxy, or turn the proxy off when port is None."""
+    if port is None:
+        messages = [
+            sudo(['networksetup', '-setwebproxystate', service, 'off']),
+            sudo(['networksetup', '-setsecurewebproxystate', service, 'off']),
+        ]
+        return ' | '.join(item for item in messages if item)
+    messages = [
+        sudo(['networksetup', '-setwebproxy', service, '127.0.0.1', str(port)]),
+        sudo(['networksetup', '-setsecurewebproxy', service, '127.0.0.1', str(port)]),
+        sudo(['networksetup', '-setwebproxystate', service, 'on']),
+        sudo(['networksetup', '-setsecurewebproxystate', service, 'on']),
+    ]
+    return ' | '.join(item for item in messages if item)
+
+
+def fetch_player(output: Path) -> Path | None:
+    """Download and extract the shipping Player, returning its executable."""
+    ctx = ssl.create_default_context()
+    conn = __import__('http.client', fromlist=['HTTPSConnection']).HTTPSConnection(
+        VERSION_HOST, 443, timeout=30, context=ctx
+    )
+    conn.request('GET', VERSION_PATH, headers={'Accept-Encoding': 'identity'})
+    version = json.loads(conn.getresponse().read())
+    upload = version['clientVersionUpload']
+    record(f'live MacPlayer upload: {upload} ({version.get("version")})')
+    archive = output / 'RobloxPlayer.zip'
+    if not archive.exists():
+        urllib.request.urlretrieve(  # ruff: ignore[suspicious-url-open-usage]
+            f'{PLAYER_SETUP_BASE}{upload}-RobloxPlayer.zip', archive
+        )
+    staging = output / 'player'
+    if not staging.exists():
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(staging)
+    for candidate in staging.rglob('Contents/MacOS/RobloxPlayer'):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def snapshot(directory: Path) -> dict[Path, float]:
+    """Return modification times of the files currently in a directory."""
+    if not directory.exists():
+        return {}
+    return {path: path.stat().st_mtime for path in directory.glob('*') if path.is_file()}
+
+
+def collect_new(directory: Path, before: dict[Path, float], destination: Path, tag: str) -> list[Path]:
+    """Copy files created since the snapshot and return the copies."""
+    destination.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for path, mtime in snapshot(directory).items():
+        if before.get(path) == mtime:
+            continue
+        target = destination / f'{tag}-{path.name}'
+        try:
+            shutil.copy2(path, target)
+        except OSError:
+            continue
+        copied.append(target)
+    return copied
+
+
+def launch(binary: Path, *, seconds: float, env_proxy: int | None) -> dict[str, object]:
+    """Run the Player for a bounded time and report how it ended."""
+    environment = os.environ.copy()
+    environment.pop('FLEASION_MACOS_LAUNCH_WARMUP_SECONDS', None)
+    if env_proxy is not None:
+        proxy_url = f'http://127.0.0.1:{env_proxy}'
+        environment['HTTPS_PROXY'] = proxy_url
+        environment['HTTP_PROXY'] = proxy_url
+        environment['https_proxy'] = proxy_url
+        environment['http_proxy'] = proxy_url
+    started = time.monotonic()
+    try:
+        process = subprocess.Popen(
+            [str(binary)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=environment,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return {'error': f'{type(exc).__name__}: {exc}', 'duration': 0.0}
+    expired = False
+    try:
+        process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        expired = True
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+    duration = time.monotonic() - started
+    output = (process.stdout.read() if process.stdout else b'').decode(errors='replace')
+    returncode = process.returncode
+    return {
+        'expired': expired,
+        'returncode': returncode,
+        'signal': -returncode if returncode is not None and returncode < 0 else None,
+        'duration': round(duration, 2),
+        'output': output[-4000:],
+    }
+
+
+async def build_proxy(output: Path, *, exclude_hosts: Iterable[str], force_flag: bool) -> FleasionProxy:
+    """Start a real proxy instance with the requested interception policy."""
+    work = output / f'certs-{len(exclude_hosts)}-{int(force_flag)}'
+    work.mkdir(parents=True, exist_ok=True)
+    ca, ca_key = generate_ca(work)
+    host_certs = {host: generate_host_cert(host, ca, ca_key, work) for host in sorted(INTERCEPT_HOSTS)}
+    default_cert = generate_multi_host_cert('intercept-default', INTERCEPT_HOSTS, ca, ca_key, work)
+    modifier = CustomFFlagModifier(
+        SimpleNamespace(custom_fflags_enabled=False, custom_fflags={}),
+        force_ca_flag=force_flag,
+    )
+    proxy = FleasionProxy(
+        texture_stripper=cast('object', SimpleNamespace()),
+        cache_scraper=cast('object', SimpleNamespace(enabled=False)),
+        host_certs=host_certs,
+        default_cert=default_cert,
+        upstream_endpoints={},
+        explicit_proxy=True,
+        tls_splice=False,
+        intercept_hosts=set(INTERCEPT_HOSTS),
+        port=0,
+        ca_cert_path=ca,
+        ca_key_path=ca_key,
+        cert_cache_dir=work,
+        custom_fflag_modifier=modifier,
+    )
+    await proxy.start()
+    proxy.set_intercept_excluded_hosts(sorted(exclude_hosts))
+    return proxy
+
+
+def report_player_lines(files: Iterable[Path]) -> None:
+    """Print the interesting lines of Roblox's own log files."""
+    for path in files:
+        if not path.name.endswith('.log') and '.ips' not in path.name:
+            continue
+        try:
+            text = path.read_text(errors='replace')
+        except OSError:
+            continue
+        record(f'--- {path.name} ({len(text.splitlines())} lines) ---')
+        for line in text.splitlines():
+            if any(token in line for token in INTERESTING):
+                record(f'    {line[:220]}')
+
+
+async def run_variant(
+    name: str,
+    binary: Path,
+    output: Path,
+    service: str | None,
+    *,
+    intercept: bool,
+    exclude_warmup: bool,
+    force_flag: bool,
+) -> dict[str, object]:
+    """Run one launch variant and collect the evidence it produced."""
+    logs_before = snapshot(LOG_ROOT)
+    crashes_before = snapshot(CRASH_ROOT)
+    proxy: FleasionProxy | None = None
+    port: int | None = None
+    if intercept:
+        exclude = INTERCEPT_HOSTS if exclude_warmup else ()
+        proxy = await build_proxy(output, exclude_hosts=exclude, force_flag=force_flag)
+        port = proxy.port
+        record(
+            f'[{name}] proxy on 127.0.0.1:{port}; '
+            f'{"tunnelling" if exclude_warmup else "intercepting"} the intercepted hosts; '
+            f'force_ca_flag={force_flag}'
+        )
+    if service is not None:
+        setting = set_system_proxy(service, port)
+        if setting:
+            record(f'[{name}] system proxy: {setting[:200]}')
+    try:
+        outcome = launch(binary, seconds=LAUNCH_SECONDS, env_proxy=port)
+    finally:
+        if proxy is not None:
+            await proxy.stop()
+        if service is not None:
+            set_system_proxy(service, None)
+
+    logs = collect_new(LOG_ROOT, logs_before, output / 'logs', name)
+    crashes = collect_new(CRASH_ROOT, crashes_before, output / 'logs', name)
+    record(
+        f'[{name}] duration={outcome.get("duration")}s '
+        f'expired={outcome.get("expired")} returncode={outcome.get("returncode")} '
+        f'signal={outcome.get("signal")}'
+    )
+    record(f'[{name}] Roblox logs: {[path.name for path in logs] or "none"}')
+    record(f'[{name}] crash reports: {[path.name for path in crashes] or "none"}')
+    if outcome.get('error'):
+        record(f'[{name}] launch error: {outcome["error"]}')
+    if outcome.get('output'):
+        record(f'[{name}] process output tail:')
+        for line in str(outcome['output']).splitlines()[-15:]:
+            record(f'    {line[:200]}')
+    report_player_lines(logs)
+    return {'name': name, 'outcome': {k: v for k, v in outcome.items() if k != 'output'}, 'logs': [p.name for p in logs]}
+
+
+def main() -> int:
+    output = Path(os.environ.get('PLAYER_OUTPUT', 'player-output'))
+    output.mkdir(parents=True, exist_ok=True)
+    if sys.platform != 'darwin':
+        record('not macOS: the Player launch is skipped')
+        return 0
+    return asyncio.run(_run(output))
+
+
+async def _run(output: Path) -> int:
+    record(f'macOS {run(["sw_vers", "-productVersion"])} on {run(["uname", "-m"])}')
+    binary = fetch_player(output)
+    if binary is None:
+        record('FAIL: the Player executable is missing from the archive')
+        return 1
+    record(f'player binary: {binary} ({binary.stat().st_size} bytes)')
+    service = network_service()
+    record(f'network service for the proxy: {service!r}')
+
+    variants = [
+        ('baseline', {'intercept': False, 'exclude_warmup': False, 'force_flag': False}),
+        ('cold', {'intercept': True, 'exclude_warmup': False, 'force_flag': False}),
+        ('warmup', {'intercept': True, 'exclude_warmup': True, 'force_flag': False}),
+        ('warmup+flag', {'intercept': True, 'exclude_warmup': True, 'force_flag': True}),
+    ]
+    results: list[dict[str, object]] = []
+    for name, options in variants:
+        results.append(await run_variant(name, binary, output, service, **options))
+        await asyncio.sleep(2)
+
+    summary = output / 'variants.json'
+    summary.write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
+    record('--- summary ---')
+    for item in results:
+        record(json.dumps(item['outcome'], sort_keys=True))
+    record('artifacts: player-output/ (logs/, variants.json, RobloxPlayer.zip)')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
