@@ -1611,6 +1611,23 @@ async def _run(output: Path) -> int:
                 ),
             },
         ),
+        # The settings hosts answer, so the boot reaches its cache read at ~1.5 s
+        # and only asks for assets at ~4 s: flip the trust-store switch in that
+        # cache and put our CA in the file store the switch selects
+        (
+            'cold+settingstunnel+cache',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'seed_bundle_ca': True,
+                'patch_cache': True,
+                'exclude_hosts': (
+                    'clientsettingscdn.roblox.com',
+                    'ecsv2.roblox.com',
+                ),
+            },
+        ),
         # The two trust-store switches this build exposes without patching: the
         # OpenSSL default-store environment overrides, and the literal
         # Resources/cacert.pem path its own certs-path lookup names
