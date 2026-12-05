@@ -275,13 +275,12 @@ def launch(binary: Path, *, seconds: float, env_proxy: int | None) -> dict[str, 
     }
 
 
-def install_proxy_probe() -> list[dict[str, object]]:
+def install_proxy_probe(records: list[dict[str, object]]) -> None:
     """Record the bytes each accepted connection actually delivers.
 
     The listener binds the handler by class, so the wrapper has to be installed on
     ``FleasionProxy`` itself; instances created afterwards all report here.
     """
-    records: list[dict[str, object]] = []
     original = FleasionProxy._handle_client  # ruff: ignore[private-member-access]
 
     class Tee:
@@ -315,7 +314,6 @@ def install_proxy_probe() -> list[dict[str, object]]:
             entry['closed'] = True
 
     FleasionProxy._handle_client = counting  # ruff: ignore[private-member-access]
-    return records
 
 
 def trust_ca(ca: Path) -> str:
@@ -530,10 +528,8 @@ async def _run(output: Path) -> int:
     record(f'player binary: {binary} ({binary.stat().st_size} bytes)')
     service = network_service()
     record(f'network service for the proxy: {service!r}')
-    global PROBE_RECORDS
-    # keep the very list the handler appends to; a slice assignment would copy
-    # today's empty contents and every later record would be invisible
-    PROBE_RECORDS = install_proxy_probe()
+    # the handler appends into this very list, so it must be the one read below
+    install_proxy_probe(PROBE_RECORDS)
 
     variants = [
         ('baseline', {'intercept': False, 'exclude_warmup': False, 'force_flag': False}),
