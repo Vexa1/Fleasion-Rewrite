@@ -87,6 +87,7 @@ jobs:
           for file in \
             tests/test_asset_cache_server.py \
             tests/test_certificate_flags.py \
+            tests/test_macos_flag_cache.py \
             tests/test_macos_launch_warmup.py \
             tests/test_macos_rosemary_launcher.py \
             tests/test_macos_proxy_helper.py \

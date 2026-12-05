@@ -1126,3 +1126,54 @@ ls -la ~/Library/Logs/DiagnosticReports | grep -i roblox
 
 Until those arrive, no further change can be driven by this evidence without
 guessing, which is exactly what the campaign has stopped doing.
+
+## 20. Two new channels: the Player's TLS key log, and its flag cache
+
+Both come from strings in the shipping binary, and neither touches certificate
+verification.
+
+### 20.1 `SSLKEYLOGFILE`
+
+`SSLKEYLOGFILE` appears in the bundled libcurl/OpenSSL string table (offset
+110766556), between `QLOGDIR` and the OpenSSL context errors. curl's OpenSSL
+backend reads that variable and installs a key-log callback, so a Player launched
+with it set should write `CLIENT_RANDOM` (TLS 1.2) or the TLS 1.3 traffic secrets
+for every HTTPS connection it makes — including the ones the proxy only tunnels.
+Variant `tunnel+keylog` sets it, tunnels everything, and reports the file's line
+count and key labels.
+
+If labels appear, a tunnel becomes readable without any trust anchor: decrypt the
+server's records with the logged secrets, rewrite the response and re-encrypt with
+the same keys. That is the only route found so far that replaces assets without
+the Player having to trust a CA at all. No labels means the callback is not
+installed in this build and the route is dead.
+
+### 20.2 Flag cache
+
+The reader's own messages give the layout, in order: signature size (u32),
+signature, compression type (u8), payload.
+
+```
+[DFLog::FlagCache] Reading flag cache, file size: {} bytes
+[DFLog::FlagCache] Failed to read signature size from file: {}
+[DFLog::FlagCache] Signature size {} exceeds file size {}
+[DFLog::FlagCache] Failed to read compression type from file: {}
+[DFLog::FlagCache] Unknown compression type {} in file: {}
+[DFLog::FlagCache] Signature validated
+[DFLog::FlagCache] Successfully parsed and verified cached settings
+```
+
+`patch_flag_cache` tries both byte orders, accepts a zlib, gzip or raw payload
+only when it parses as the settings document, sets
+`DFFlagHttpUseEmbeddedCaCerts=False`, and writes the header back verbatim —
+signature included — so the launch measures whether the reader validates the
+signature against the payload or merely carries it. Variant `cold+flagcache` runs
+after a warmup launch has written a cache, seeds `Contents/Resources/cacert.pem`
+with our CA (the store that flag selects), and then intercepts from the first
+byte.
+
+The Player log separates the outcomes: `Signature validated` with requests
+arriving is the route open; an invalid-signature line is the route closed because
+the cache is server-signed; no cache read at all means the path is not the one
+the Player uses (the variant logs where it looked). `tests/test_macos_flag_cache.py`
+pins the parser, the patch and the untouched unparsed file.

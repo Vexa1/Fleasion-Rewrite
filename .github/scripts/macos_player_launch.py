@@ -18,6 +18,7 @@ connections the proxy terminates and what the settings document says.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import json
 import os
@@ -27,10 +28,13 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -60,6 +64,9 @@ INTERESTING = (
     'RbxTransportTls',
     'trusted CA',
     'certs path',
+    'FlagCache',
+    'Signature',
+    'signature',
 )
 # Hosts a variant may arm, so each one has a leaf whose SAN actually names it; an
 # armed host without its own certificate is served the shared default leaf
@@ -661,6 +668,134 @@ def openssl_trust_environment(ca: Path, directory: Path) -> dict[str, str]:
     return {'SSL_CERT_FILE': str(ca), 'SSL_CERT_DIR': str(directory)}
 
 
+@dataclass
+class FlagCacheFile:
+    """One Player flag cache, split into the fields its writer logs about."""
+
+    path: Path
+    order: str
+    signature_size: int
+    signature: bytes
+    compression: int
+    raw: bytes
+    document: dict[str, object]
+
+
+def _decode_payload(payload: bytes) -> Iterable[tuple[str, bytes]]:
+    """Yield every decoding of a payload that succeeds, cheapest first."""
+    for kind, decoder in (('zlib', zlib.decompress), ('gzip', gzip.decompress)):
+        try:
+            yield kind, decoder(payload)
+        except (zlib.error, OSError):
+            continue
+    yield 'raw', payload
+
+
+def read_flag_cache(path: Path) -> tuple[FlagCacheFile | None, str]:
+    """Return the parsed cache and a one-line description of its header.
+
+    The writer logs ``Wrote signatureSize``, ``Wrote signature``, ``Wrote
+    compression type`` and then the compressed document, so the file is read as
+    that same sequence, in either byte order, and the payload is accepted only if
+    it parses as the settings document itself.
+    """
+    data = path.read_bytes()
+    if len(data) < 5:
+        return None, f'too short: {len(data)} B'
+    for order in ('little', 'big'):
+        size = int.from_bytes(data[:4], order)
+        if not 0 < size <= len(data) - 5:
+            continue
+        signature = data[4 : 4 + size]
+        compression = data[4 + size]
+        payload = data[5 + size :]
+        for kind, body in _decode_payload(payload):
+            try:
+                document = json.loads(body)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(document, dict):
+                continue
+            settings = document.get('applicationSettings')
+            cache = FlagCacheFile(path, order, size, signature, compression, data, document)
+            return cache, (
+                f'{order}-endian, signature {size} B {signature[:4].hex()}..., '
+                f'compression {compression}, {kind} payload, '
+                f'{len(settings) if isinstance(settings, dict) else 0} settings'
+            )
+    return None, f'unparsed header {data[:24].hex()} ({len(data)} B)'
+
+
+def patch_flag_cache(path: Path) -> str:
+    """Set the trust-store flag in a cached settings document.
+
+    The header the writer produced is kept verbatim, including its signature, so
+    the run measures whether the cache reader validates that signature against
+    the payload rather than only carrying it.
+    """
+    cache, detail = read_flag_cache(path)
+    if cache is None:
+        return f'{path.name}: {detail}'
+    settings = cache.document.get('applicationSettings')
+    if not isinstance(settings, dict):
+        return f'{path.name}: {detail}; no applicationSettings'
+    settings[EMBEDDED_CA_FLAG] = 'False'
+    body = json.dumps(cache.document, separators=(',', ':')).encode()
+    packed = zlib.compress(body, 9) if cache.compression else body
+    patched = (
+        cache.signature_size.to_bytes(4, cache.order)
+        + cache.signature
+        + bytes([cache.compression])
+        + packed
+    )
+    backup = path.with_suffix('.dat.fleasion-original')
+    if not backup.exists():
+        shutil.copy2(path, backup)
+    path.write_bytes(patched)
+    return (
+        f'{path.name}: {detail}; {EMBEDDED_CA_FLAG}=False, '
+        f'{len(packed)} B payload, {len(patched)} B file (was {len(cache.raw)})'
+    )
+
+
+def flag_cache_files() -> list[Path]:
+    """Return every flag cache the Player wrote in this session's temp dir."""
+    root = Path(tempfile.gettempdir())
+    found = sorted(root.glob('Roblox/cache/flag_cache*.dat'))
+    if not found:
+        found = sorted(root.glob('Roblox*/cache/flag_cache*.dat'))
+    return found
+
+
+def restore_flag_caches(paths: Iterable[Path]) -> None:
+    """Put every patched cache back, or drop it when the Player burned it."""
+    for path in paths:
+        backup = path.with_suffix('.dat.fleasion-original')
+        if backup.exists():
+            path.write_bytes(backup.read_bytes())
+            backup.unlink()
+
+
+def report_keylog(name: str, path: Path, output: Path) -> None:
+    """Report whether the Player's TLS stack wrote a key log, and which labels."""
+    if not path.exists():
+        record(f'[{name}] keylog: no file at {path}')
+        return
+    lines = [
+        line
+        for line in path.read_text(encoding='utf-8', errors='replace').splitlines()
+        if line.strip()
+    ]
+    labels = sorted({line.split(' ', 1)[0] for line in lines})
+    record(f'[{name}] keylog: {len(lines)} line(s), labels {labels}')
+    for line in lines[:3]:
+        record(f'[{name}]   keylog: {line[:120]}')
+    (output / f'{name}-keylog.json').write_text(
+        json.dumps({'lines': len(lines), 'labels': labels, 'path': str(path)}, indent=2) + '\n',
+        encoding='utf-8',
+    )
+
+
 async def build_proxy(
     output: Path, *, exclude_hosts: Iterable[str], force_flag: bool
 ) -> tuple[FleasionProxy, Path]:
@@ -1139,6 +1274,8 @@ async def run_variant(
     empty_bundle_store: bool = False,
     env_store: bool = False,
     seed_resource_ca: bool = False,
+    keylog: bool = False,
+    patch_cache: bool = False,
     cache_prototype: bool = False,
     arm_hosts: Iterable[str] = (),
 ) -> dict[str, object]:
@@ -1148,6 +1285,8 @@ async def run_variant(
     proxy: FleasionProxy | None = None
     port: int | None = None
     extra_env: dict[str, str] = {}
+    patched_caches: list[Path] = []
+    keylog_path: Path | None = None
     tunnels: list[dict[str, object]] = []
     if intercept:
         # Every host we hold a certificate for has to be excluded, not just the
@@ -1168,6 +1307,17 @@ async def run_variant(
         if env_store:
             extra_env = openssl_trust_environment(ca_path, output / f'envstore-{name}')
             record(f'[{name}] environment: {json.dumps(extra_env)}')
+        if keylog:
+            keylog_path = output / f'keys-{name}.log'
+            keylog_path.unlink(missing_ok=True)
+            extra_env['SSLKEYLOGFILE'] = str(keylog_path)
+            record(f'[{name}] keylog: SSLKEYLOGFILE={keylog_path}')
+        if patch_cache:
+            patched_caches = flag_cache_files()
+            if not patched_caches:
+                record(f'[{name}] flag cache: none under {Path(tempfile.gettempdir())}')
+            for cache_path in patched_caches:
+                record(f'[{name}] flag cache: {patch_flag_cache(cache_path)}')
         port = proxy.port
         record(
             f'[{name}] proxy on 127.0.0.1:{port}; '
@@ -1233,6 +1383,7 @@ async def run_variant(
             restore_empty_bundle_ca(binary)
         if seed_resource_ca:
             restore_resource_ca(binary)
+        restore_flag_caches(patched_caches)
 
     logs = collect_new(LOG_ROOT, logs_before, output / 'logs', name)
     crashes = collect_new(CRASH_ROOT, crashes_before, output / 'logs', name)
@@ -1259,6 +1410,8 @@ async def run_variant(
         for line in str(outcome['output']).splitlines()[-15:]:
             record(f'    {line[:200]}')
     report_tls_outcomes(name, TLS_OUTCOMES[tls_start:player_tls_end], output)
+    if keylog_path is not None:
+        report_keylog(name, keylog_path, output)
     report_player_lines(logs)
     # Exercised means the proxy actually terminated a connection to the armed host,
     # which is decided when the CONNECT line is read rather than when it was accepted
@@ -1327,6 +1480,17 @@ async def _run(output: Path) -> int:
                 # Never terminates TLS for any host: the pure-tunnel control for the
         # comparison with every intercept variant
         ('tunnel', {'intercept': True, 'exclude_warmup': True, 'force_flag': False}),
+        # The Player's HTTP stack is the bundled libcurl, whose OpenSSL reads
+        # SSLKEYLOGFILE; if it writes keys, a tunnel can be read without any CA
+        (
+            'tunnel+keylog',
+            {
+                'intercept': True,
+                'exclude_warmup': True,
+                'force_flag': False,
+                'keylog': True,
+            },
+        ),
         # Which store decides: everything tunnels (so the Player sees Roblox's real
         # certificates) while the shipped CA list is emptied.  Unchanged behaviour
         # means the file is not read; a total failure means it is
@@ -1342,6 +1506,18 @@ async def _run(output: Path) -> int:
         (
             'warmup+flag',
             {'intercept': True, 'exclude_warmup': True, 'force_flag': True}),
+        # The settings cache is read before the first fetch; carry the trust-store
+        # switch in it, with our CA in the file store that switch selects
+        (
+            'cold+flagcache',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'seed_bundle_ca': True,
+                'patch_cache': True,
+            },
+        ),
         (
             'cold+settings',
             {
