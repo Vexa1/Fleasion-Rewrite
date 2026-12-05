@@ -590,3 +590,79 @@ Until one of those changes, interception on macOS cannot complete a handshake,
 and the correct product behaviour is the passthrough window: with it the shipping
 Player loads its renderer, storage and APIs through the proxy and runs past the
 5-second mark, which is what `warmup` measures every run.
+
+## 14. Per-host TLS outcomes: the handshake completes, the request never arrives
+
+Runs 18 and 19 (`e125d2f`, green) record each accepted connection's `start_tls`
+result and first request, group them by host, print one line per host, and write
+`player-output/<variant>-tls-outcomes.json`. The same run prints the crash
+handler's own lines under `[variant] ch:` instead of burying them in a body dump.
+
+### 14.1 What each intercepted host does
+
+Identical in `cold`, `cold+settings` and `cold+ca`, in two separate runs:
+
+```text
+[cold] host apis.roblox.com [intercepted]: 3 connect(s), 3 TLS completed, 0 TLS failed, 0 request(s)
+[cold] host clientsettingscdn.roblox.com [intercepted]: 3 connect(s), 3 TLS completed, 0 TLS failed, 0 request(s)
+[cold+settings] host clientsettingscdn.roblox.com [intercepted]: 3 connect(s), 3 TLS completed, 0 TLS failed, 0 request(s)
+[cold+ca] host clientsettingscdn.roblox.com [intercepted]: 3 connect(s), 3 TLS completed, 0 TLS failed, 0 request(s)
+```
+
+Three things follow, and the first one contradicts this campaign's working
+assumption:
+
+1. the connection is not abandoned at the start of the handshake. Our
+   `start_tls` returns successfully, so the Player sends its Finished and the
+   server side of the handshake **completes**;
+2. the Player then sends **no request at all** - the count is zero for every
+   intercepted host in every variant, across two runs;
+3. the three connects per host mirror the three `fetch flag exception` attempts,
+   so the dial-then-drop pattern is a retry loop, not one slow failure.
+
+An earlier reading of the same symptom ("zero-byte, no request arrived, so the
+TLS configuration must be wrong") is therefore wrong in its premise: cipher
+suites, ALPN order, tickets and 0-RTT cannot be the cause, because negotiation
+already succeeded. What fails is *after* the handshake - the client closes
+without ever writing an HTTP request, which is what a post-handshake
+certificate-verification failure looks like in this stack (`TlsVerificationFail`
+is logged 0.1-0.5 s after the handshake, matching).
+
+### 14.2 The re-arm window intercepts an asset host, with the same result
+
+`warmup+arm` tunnels for the first 10 s and then arms, so it is the only variant
+where a host that was reached during a live session is intercepted afterwards:
+
+```text
+[warmup+arm] host contentdelivery.roblox.com [intercepted]: 1 connect(s), 1 TLS completed, 0 TLS failed, 0 request(s)
+```
+
+Run 18 additionally recorded `1 TLS failed (ConnectionResetError: [Errno 54]
+Connection reset by peer)` on the same host, i.e. the Player reset the socket
+rather than sending a TLS alert. Both observations say the client rejects the
+connection on its own side.
+
+Asset hosts in general (`assetdelivery.roblox.com`, `sc0*.rbxcdn.com`,
+`fts.rbxcdn.com`) appear only as `[tunnelled]` rows, because they are reached
+during the warmup window while interception is off, or after the Player has
+already given up in `cold`. No variant has yet intercepted an asset fetch while
+the Player is still loading assets, so "an asset host completes a request through
+interception" remains unobserved rather than disproved.
+
+### 14.3 The crash handler has nothing to say
+
+Every variant writes a `*_CrashHandler_last.log`; all of its non-boilerplate
+lines are crashpad plumbing:
+
+```text
+[cold]   ch: Info [FLog::CrashpadHandlerLog] Crashpad handler logging initialized
+[cold]   ch: Info [FLog::CrashpadHandlerLog] ... Mac Client CrashHandler session UniqueId is: 2707...
+[cold]   ch: Info [FLog::CrashpadHandlerLog] ... CrashpadCallback.cpp:83] Will not add to session state
+```
+
+No exception, no signal, no minidump reference, and `crash reports: none` for
+every variant. The handler registers a session because the process ends while it
+is running (our 30 s SIGTERM, `returncode=-15`, or SIGKILL after the tunnel
+variants ignore SIGTERM, `returncode=-9`), not because it caught a crash. The
+runner therefore has no native-crash evidence for the ~5 s exit the user saw on
+their own Mac; that log still has to come from that machine.
