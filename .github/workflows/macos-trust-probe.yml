@@ -54,27 +54,44 @@ jobs:
       - name: Sync dependencies
         run: uv sync --locked --group dev
 
-      - name: Run the Darwin trust and launcher tests
-        run: |
-          set -euo pipefail
-          uv run pytest -q \
-            tests/test_certificate_flags.py \
-            tests/test_macos_launch_warmup.py \
-            tests/test_macos_rosemary_launcher.py \
-            tests/test_macos_proxy_helper.py \
-            tests/test_proxy_server.py \
-            tests/test_tls_feature_parity.py
-
-      - name: Run the whole suite
-        if: ${{ inputs.run_full_tests }}
-        run: uv run pytest -q
-
+      # The probe runs first so its Darwin evidence lands even when a test fails
       - name: Probe certificate trust, delivery and the Player binary
         env:
           PROBE_OUTPUT: probe-output
         run: |
           set -euo pipefail
           uv run python .github/scripts/macos_trust_probe.py
+
+      - name: Run the Darwin trust and launcher tests per file
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -uo pipefail
+          failures=()
+          for file in \
+            tests/test_certificate_flags.py \
+            tests/test_macos_launch_warmup.py \
+            tests/test_macos_rosemary_launcher.py \
+            tests/test_macos_proxy_helper.py \
+            tests/test_proxy_server.py \
+            tests/test_tls_feature_parity.py; do
+            echo "::group::$file"
+            if ! uv run pytest -q --tb=line "$file"; then
+              failures+=("$file")
+            fi
+            echo '::endgroup::'
+          done
+          if (( ${#failures[@]} )); then
+            printf 'Failing files:\n'
+            printf '  %s\n' "${failures[@]}"
+            exit 1
+          fi
+
+      - name: Run the whole suite
+        if: ${{ inputs.run_full_tests }}
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest -q
 
       - name: Keep the probe report
         if: always()
