@@ -377,6 +377,36 @@ def seed_local_settings(binary: Path, *, enabled: bool) -> str:
     return ', '.join(written)
 
 
+def add_ca_to_bundle(binary: Path, ca: Path) -> str:
+    """Append our CA to the CA list the Player ships in its own bundle.
+
+    This is a trust anchor, not a change to verification logic: the Player's
+    resource is the same kind of file Fleasion installs into on a real machine.
+    """
+    store = binary.parents[2] / 'Contents/Resources/ssl/cacert.pem'
+    if not store.exists():
+        return f'no CA store at {store}'
+    backup = store.with_suffix('.pem.fleasion-original')
+    if not backup.exists():
+        backup.write_bytes(store.read_bytes())
+    text = store.read_text(encoding='utf-8', errors='replace')
+    before = text.count('BEGIN CERTIFICATE')
+    anchor = ca.read_text(encoding='utf-8', errors='replace')
+    if anchor.strip() not in text:
+        store.write_text(text.rstrip() + '\n' + anchor.rstrip() + '\n', encoding='utf-8')
+    after = store.read_text(encoding='utf-8', errors='replace').count('BEGIN CERTIFICATE')
+    return f'{store.name}: {before} -> {after} certificates'
+
+
+def restore_bundle_ca(binary: Path) -> None:
+    """Put the shipped CA list back exactly as it was."""
+    store = binary.parents[2] / 'Contents/Resources/ssl/cacert.pem'
+    backup = store.with_suffix('.pem.fleasion-original')
+    if backup.exists():
+        store.write_bytes(backup.read_bytes())
+        backup.unlink()
+
+
 async def build_proxy(
     output: Path, *, exclude_hosts: Iterable[str], force_flag: bool
 ) -> tuple[FleasionProxy, Path]:
@@ -449,6 +479,7 @@ async def run_variant(
     force_flag: bool,
     arm_after: float = 0.0,
     seed_settings: bool = False,
+    seed_bundle_ca: bool = False,
 ) -> dict[str, object]:
     """Run one launch variant and collect the evidence it produced."""
     logs_before = snapshot(LOG_ROOT)
@@ -464,6 +495,8 @@ async def run_variant(
         if seed_settings:
             record(f'[{name}] keychain: {trust_ca(ca_path) or "CA trusted"}')
             record(f'[{name}] startup settings: {seed_local_settings(binary, enabled=True)}')
+        if seed_bundle_ca:
+            record(f'[{name}] bundle CA store: {add_ca_to_bundle(binary, ca_path)}')
         port = proxy.port
         record(
             f'[{name}] proxy on 127.0.0.1:{port}; '
@@ -496,6 +529,8 @@ async def run_variant(
             set_system_proxy(service, None)
         if seed_settings:
             seed_local_settings(binary, enabled=False)
+        if seed_bundle_ca:
+            restore_bundle_ca(binary)
 
     logs = collect_new(LOG_ROOT, logs_before, output / 'logs', name)
     crashes = collect_new(CRASH_ROOT, crashes_before, output / 'logs', name)
@@ -565,6 +600,15 @@ async def _run(output: Path) -> int:
                 'exclude_warmup': False,
                 'force_flag': True,
                 'seed_settings': True,
+            },
+        ),
+        (
+            'cold+ca',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'seed_bundle_ca': True,
             },
         ),
         (
