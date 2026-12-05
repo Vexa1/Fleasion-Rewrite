@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -47,6 +48,16 @@ LAUNCH_SECONDS = 30.0
 LOG_ROOT = Path.home() / 'Library/Logs/Roblox'
 CRASH_ROOT = Path.home() / 'Library/Logs/DiagnosticReports'
 INTERESTING = ('TlsVerificationFail', 'HttpError', 'certificate', 'Certificate', 'TLS', 'proxy')
+# Hosts a variant may arm, so each one has a leaf whose SAN actually names it; an
+# armed host without its own certificate is served the shared default leaf
+CDN_MIRROR_HOSTS = (
+    'sc0.rbxcdn.com',
+    'sc0ak.rbxcdn.com',
+    'sc0aws.rbxcdn.com',
+    'sc0gcp.rbxcdn.com',
+    'sc1.rbxcdn.com',
+)
+CERT_HOSTS = tuple(sorted(set(INTERCEPT_HOSTS) | set(CDN_MIRROR_HOSTS)))
 # the settings-load trail, printed in full because the whole question is whether
 # this build reads file-delivered settings at all
 SETTINGS_TOKENS = (
@@ -303,6 +314,23 @@ def install_proxy_probe(records: list[dict[str, object]]) -> None:
             self._sink(data)
             return data
 
+        async def read(self, n: int = -1) -> bytes:
+            # The tunnel relay reads in blocks rather than lines, so this is where a
+            # tunnelled request actually shows up
+            data = await self._reader.read(n)
+            self._sink(data)
+            return data
+
+        async def readexactly(self, n: int) -> bytes:
+            data = await self._reader.readexactly(n)
+            self._sink(data)
+            return data
+
+        async def readuntil(self, separator: bytes = b'\n') -> bytes:
+            data = await self._reader.readuntil(separator)
+            self._sink(data)
+            return data
+
         def __getattr__(self, name: str) -> Any:
             return getattr(self._reader, name)
 
@@ -311,6 +339,8 @@ def install_proxy_probe(records: list[dict[str, object]]) -> None:
         records.append(entry)
         peer = writer.get_extra_info('peername')
         entry['peer'] = f'{peer[0]}:{peer[1]}' if peer else '?'
+
+        entry['down'] = 0
 
         def sink(data: bytes) -> None:
             entry['bytes'] = int(entry['bytes']) + len(data)  # type: ignore[arg-type]
@@ -339,6 +369,7 @@ def install_tls_outcome_probe() -> None:
     handshake completed from the outside, so both steps are reported per writer.
     """
     original_start_tls = asyncio.StreamWriter.start_tls
+    original_write = asyncio.StreamWriter.write
     original_session = FleasionProxy._run_http_session_safely  # ruff: ignore[private-member-access]
     original_intercepted = FleasionProxy._handle_intercepted_explicit_proxy_client  # ruff: ignore[private-member-access]
 
@@ -362,6 +393,14 @@ def install_tls_outcome_probe() -> None:
             entry['request_count'] = int(entry.get('request_count', 0)) + 1  # type: ignore[arg-type]
         return await original_session(self, first, reader, writer, host, **kwargs)
 
+    def write(self: asyncio.StreamWriter, data: Any) -> None:
+        # In a tunnel this is the only visible direction: what the proxy returns to
+        # the Player, so a request that was answered shows bytes here and nowhere else
+        entry = TLS_BY_WRITER.get(id(self))
+        if entry is not None:
+            entry['down'] = int(entry.get('down', 0)) + len(data)  # type: ignore[arg-type]
+        original_write(self, data)
+
     async def intercepted(self: Any, reader: Any, writer: Any, host: str, log_buffer: Any) -> Any:
         entry = TLS_BY_WRITER.get(id(writer))
         if entry is not None:
@@ -371,6 +410,7 @@ def install_tls_outcome_probe() -> None:
         return await original_intercepted(self, reader, writer, host, log_buffer)
 
     asyncio.StreamWriter.start_tls = upgraded  # type: ignore[method-assign]
+    asyncio.StreamWriter.write = write  # type: ignore[method-assign]
     FleasionProxy._run_http_session_safely = session  # ruff: ignore[private-member-access]
     FleasionProxy._handle_intercepted_explicit_proxy_client = intercepted  # ruff: ignore[private-member-access]
 
@@ -461,8 +501,8 @@ async def build_proxy(
     work = output / f'certs-{len(exclude_hosts)}-{int(force_flag)}'
     work.mkdir(parents=True, exist_ok=True)
     ca, ca_key = generate_ca(work)
-    host_certs = {host: generate_host_cert(host, ca, ca_key, work) for host in sorted(INTERCEPT_HOSTS)}
-    default_cert = generate_multi_host_cert('intercept-default', INTERCEPT_HOSTS, ca, ca_key, work)
+    host_certs = {host: generate_host_cert(host, ca, ca_key, work) for host in CERT_HOSTS}
+    default_cert = generate_multi_host_cert('intercept-default', CERT_HOSTS, ca, ca_key, work)
     modifier = CustomFFlagModifier(
         SimpleNamespace(custom_fflags_enabled=False, custom_fflags={}),
         force_ca_flag=force_flag,
@@ -475,7 +515,7 @@ async def build_proxy(
         upstream_endpoints={},
         explicit_proxy=True,
         tls_splice=False,
-        intercept_hosts=set(INTERCEPT_HOSTS),
+        intercept_hosts=set(CERT_HOSTS),
         port=0,
         ca_cert_path=ca,
         ca_key_path=ca_key,
@@ -555,6 +595,79 @@ def connects_after(hosts: Iterable[str], moment: float) -> int:
     )
 
 
+def _open_tunnel(raw: socket.socket, host: str) -> str:
+    """Ask the proxy for a CONNECT tunnel and return its status line."""
+    raw.sendall(f'CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n'.encode())
+    head = b''
+    while b'\r\n\r\n' not in head:
+        chunk = raw.recv(1)
+        if not chunk:
+            break
+        head += chunk
+    return head.split(b'\r\n', 1)[0].decode('latin-1')
+
+
+def _handshake_details(raw: socket.socket, host: str, ca: Path | None) -> dict[str, object]:
+    """Handshake with the proxy as a verifying client and report what it presented."""
+    ctx = ssl.create_default_context(cafile=str(ca) if ca else None)
+    with ctx.wrap_socket(raw, server_hostname=host) as tls:
+        cert = tls.getpeercert()
+        san = [value for kind, value in cert.get('subjectAltName', ()) if kind == 'DNS']
+        chain_getter = getattr(tls, 'get_unverified_chain', None)
+        chain = chain_getter() if chain_getter is not None else []
+        return {
+            'verdict': 'valid',
+            'not_after': cert.get('notAfter'),
+            'san': san,
+            'san_covers_host': host in san,
+            'chain_length': len(chain) if chain else None,
+        }
+
+
+def probe_certificate(port: int, host: str, ca: Path | None) -> dict[str, object]:
+    """Validate the certificate the proxy presents with a standard TLS client.
+
+    With ``ca`` set the client trusts only our CA and verifies the hostname, so a
+    clean result means the chain, the SANs and the validity dates are all sane.
+    """
+    result: dict[str, object] = {'host': host, 'trust': 'our CA' if ca else 'system roots'}
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=20) as raw:
+            result['connect'] = _open_tunnel(raw, host)
+            result.update(_handshake_details(raw, host, ca))
+    except (OSError, ssl.SSLError) as exc:
+        result['verdict'] = f'failed: {type(exc).__name__}: {exc}'
+    return result
+
+
+async def validate_proxy_certificates(output: Path) -> None:
+    """Validate every certificate the interception path serves, then the control."""
+    hosts = ('assetdelivery.roblox.com', 'sc0.rbxcdn.com', 'clientsettingscdn.roblox.com')
+    proxy, ca = await build_proxy(output, exclude_hosts=(), force_flag=False)
+    port = proxy.port
+    results: list[dict[str, object]] = []
+    try:
+        for host in hosts:
+            result = await asyncio.to_thread(probe_certificate, port, host, ca)
+            results.append(result)
+            record(
+                f'[certs] {host}: {result.get("verdict")} via {result.get("trust")}; '
+                f'SAN covers host: {result.get("san_covers_host")}; '
+                f'notAfter: {result.get("not_after")}; chain: {result.get("chain_length")}'
+            )
+        control = await asyncio.to_thread(probe_certificate, port, hosts[0], None)
+        results.append(control)
+        record(
+            f'[certs] control with system roots, {control.get("host")}: '
+            f'{control.get("verdict")}'
+        )
+    finally:
+        await proxy.stop()
+    (output / 'cert-validation.json').write_text(
+        json.dumps(results, indent=2) + '\n', encoding='utf-8'
+    )
+
+
 CRASH_HANDLER_BOILERPLATE = (
     'All use of Roblox services',
     'Handler executable command line',
@@ -600,11 +713,15 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
                 'tls_failed': 0,
                 'requests': 0,
                 'intercepted': 0,
+                'up': 0,
+                'down': 0,
                 'errors': [],
                 'request_lines': [],
             },
         )
         group['connects'] = int(group['connects']) + 1  # type: ignore[arg-type]
+        group['up'] = int(group['up']) + int(entry.get('bytes', 0))  # type: ignore[arg-type, call-overload]
+        group['down'] = int(group['down']) + int(entry.get('down', 0))  # type: ignore[arg-type, call-overload]
         if entry.get('mode') == 'intercepted':
             group['intercepted'] = int(group['intercepted']) + 1  # type: ignore[arg-type]
         tls = str(entry.get('tls') or '')
@@ -627,7 +744,8 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
                 'host': host,
                 'peer': entry.get('peer'),
                 'mode': entry.get('mode', 'tunnelled'),
-                'bytes': entry.get('bytes'),
+                'bytes_up': entry.get('bytes'),
+                'bytes_down': entry.get('down'),
                 'tls': tls,
                 'request': entry.get('request'),
             }
@@ -652,8 +770,9 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
         )
         record(
             f'[{name}] host {host} [{mode}]: {group["connects"]} connect(s) '
-            f'from {first_seen:.1f}s, {group["tls_ok"]} TLS completed, '
-            f'{group["tls_failed"]} TLS failed, {group["requests"]} request(s){detail}'
+            f'from {first_seen:.1f}s, up {group["up"]} B, down {group["down"]} B, '
+            f'{group["tls_ok"]} TLS completed, {group["tls_failed"]} TLS failed, '
+            f'{group["requests"]} request(s){detail}'
         )
         for line in request_lines:
             record(f'[{name}]   request: {line!r}')
@@ -821,12 +940,18 @@ async def _run(output: Path) -> int:
     record(f'network service for the proxy: {service!r}')
     # the handler appends into this very list, so it must be the one read below
     install_proxy_probe(PROBE_RECORDS)
+    await validate_proxy_certificates(output)
 
     variants = [
         ('baseline', {'intercept': False, 'exclude_warmup': False, 'force_flag': False}),
         ('cold', {'intercept': True, 'exclude_warmup': False, 'force_flag': False}),
         ('warmup', {'intercept': True, 'exclude_warmup': True, 'force_flag': False}),
-        ('warmup+flag', {'intercept': True, 'exclude_warmup': True, 'force_flag': True}),
+                # Never terminates TLS for any host: the pure-tunnel control for the
+        # comparison with every intercept variant
+        ('tunnel', {'intercept': True, 'exclude_warmup': True, 'force_flag': False}),
+        (
+            'warmup+flag',
+            {'intercept': True, 'exclude_warmup': True, 'force_flag': True}),
         (
             'cold+settings',
             {
