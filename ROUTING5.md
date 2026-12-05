@@ -373,3 +373,65 @@ logs no completed request.
   the Player send any bytes on those five tunnels (and if not, is it waiting on
   something a runner cannot provide, such as a window server or a signed-in
   session)?
+
+### 12.5 The decisive run: cold dies on TlsVerificationFail, warmup loads the game
+
+Run 13 (`1e9325c`, green) added `warmup+arm` (tunnel for 10 s, then intercept)
+and fixed two harness defects: the launch ran on the proxy's own event loop, so
+the accept handler never ran, and the tunnel-record list was copied while empty.
+
+Roblox's own log, `cold` (intercepted from the first byte), 12 lines:
+
+```text
+[FLog::UpdateController] Failed to access version URL https://clientsettingscdn.roblox.com/v2/client-version/MacPlayer, Http status code: 0
+[FLog::UpdateController] Update check thread: updateRequired FALSE
+[FLog::Error] fetch flag exception: HttpError: TlsVerificationFail
+Warning [FLog::Output] settingsUrl: https://clientsettingscdn.roblox.com/v2/settings-compressed/application/MacDesktopClient/a2efd575....dcz
+[FLog::Error] fetch flag exception: HttpError: TlsVerificationFail
+```
+
+(`settingsUrl` is a `Warning` in Roblox 0.749, not an error; the log simply
+carries those two lines adjacent.)
+
+Then only the CrashHandler heartbeat until SIGTERM. So the process does not die
+at ~5 s here: it stalls after the first settings fetch is rejected, and
+`TlsVerificationFail` is Roblox's own name for the reason.
+
+`warmup` (every intercepted host tunnelled for the window), same binary, same
+proxy, 295 lines, and no crash:
+
+```text
+[FLog::Graphics] Future is bright shadows
+[FLog::Graphics] Terrain TextureArray 512x512, arraySize: 37, mip: 10
+[FLog::Graphics] SceneManager: resizing main targets to 1000x642
+[DFLog::RbxStorage] RbxStorage::init [DONE] name: MultiCache(TelemetryCache(SqliteCache+...))
+[FLog::CreatorWarning] HTTP error code: 401   (users.roblox.com, no signed-in session)
+[DFLog::TurnApiClient] TurnApiClient: HTTP failure (err=0, status=401) - backing off
+```
+
+The Player initialises its renderer, its storage caches and its API clients, and
+runs until the harness kills it at ~35 s (`returncode=-9`: it ignores SIGTERM, so
+the second kill is SIGKILL). `warmup+flag` is the same (279 lines).
+
+`warmup+arm` re-arms interception 10 s in, and the Player keeps running to the
+same 35 s point, logging the new failures rather than dying:
+
+```text
+[DFLog::HttpTraceError] HttpResponse(#86 ...) error:11 message:HttpError: TlsVerificationFail url:{ "https://cont...
+[DFLog::HttpTraceError] HttpResponse(#118 ...) error:11 message:HttpError: TlsVerificationFail url:{ "https://con...
+```
+
+### 12.6 Summary of what each variant does to the shipping Player
+
+| Variant | Window | Roblox log | Survives ~5 s | Verdict |
+| --- | --- | --- | --- | --- |
+| `baseline` (no proxy) | 30 s | none | n/a | the Player writes nothing and opens nothing |
+| `cold` (intercept) | 30 s | 12 lines | only in the sense that it hangs, never reaching the renderer | `TlsVerificationFail` on every fetch |
+| `warmup` (tunnel) | 35 s | 295 lines | yes, to the full window | loads its renderer, storage and APIs through the proxy |
+| `warmup+flag` (tunnel + fflag) | 35 s | 279 lines | yes | the response-carried flag changes nothing while tunnelled |
+| `warmup+arm` (tunnel 10 s, then intercept) | 35 s | 290 lines | yes | stays up; new connections fail with `TlsVerificationFail` |
+
+That is the answer to the original question: the certificate-store switch does
+not rescue interception, because the switch itself is delivered on the very
+fetch that interception breaks. A passthrough window is what lets the Player
+get far enough to run at all, and re-arming afterwards keeps it alive.
