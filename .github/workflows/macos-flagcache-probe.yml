@@ -1,0 +1,62 @@
+name: macOS flag cache probe
+
+# One warmup launch writes the Player's settings cache, then a cold launch runs
+# with that cache patched before the first fetch. Kept separate from the full
+# trust sweep so the whole report fits in a readable CI log.
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore:
+      - main
+    paths:
+      - '.github/workflows/macos-flagcache-probe.yml'
+      - '.github/scripts/macos_player_launch.py'
+
+permissions:
+  contents: read
+
+jobs:
+  flagcache:
+    name: Darwin flag cache probe
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the probing revision
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+          quiet: true
+
+      - name: Install the pinned Python
+        run: uv python install
+
+      - name: Cache Rust build for libfleasion
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: libfleasion
+
+      - name: Sync dependencies
+        env:
+          UV_NO_PROGRESS: '1'
+        run: uv sync --locked --group dev -q
+
+      - name: Write the cache, then launch cold with it patched
+        if: always()
+        env:
+          PLAYER_OUTPUT: player-output
+          PLAYER_VARIANTS: 'warmup,cold+flagcache'
+        run: |
+          set -euo pipefail
+          uv run python .github/scripts/macos_player_launch.py
+
+      - name: Keep the cache the Player wrote
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-flag-cache
+          path: player-output/cache/
+          if-no-files-found: warn
+          retention-days: 14

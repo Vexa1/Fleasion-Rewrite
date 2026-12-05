@@ -45,7 +45,7 @@ from fleasion.proxy.server import INTERCEPT_HOSTS, FleasionProxy
 from fleasion.utils.certs import generate_ca, generate_host_cert, generate_multi_host_cert
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
 EMBEDDED_CA_FLAG = 'DFFlagHttpUseEmbeddedCaCerts'
 VERSION_HOST = 'clientsettingscdn.roblox.com'
@@ -679,16 +679,56 @@ class FlagCacheFile:
     compression: int
     raw: bytes
     document: dict[str, object]
+    codec: str = 'raw'
+    payload_offset: int = 0
 
 
-def _decode_payload(payload: bytes) -> Iterable[tuple[str, bytes]]:
-    """Yield every decoding of a payload that succeeds, cheapest first."""
-    for kind, decoder in (('zlib', zlib.decompress), ('gzip', gzip.decompress)):
-        try:
-            yield kind, decoder(payload)
-        except (zlib.error, OSError):
+def _decoders() -> list[tuple[str, Callable[[bytes], bytes]]]:
+    """Return every decompressor this interpreter has, cheapest first."""
+    decoders: list[tuple[str, Callable[[bytes], bytes]]] = [
+        ('zlib', zlib.decompress),
+        ('gzip', gzip.decompress),
+    ]
+    try:
+        from compression import zstd  # ruff: ignore[import-outside-top-level]
+    except ImportError:
+        return decoders
+    decoders.append(('zstd', zstd.decompress))
+    return decoders
+
+
+def _compress(codec: str, body: bytes) -> bytes:
+    """Compress with the codec that decoded the original payload."""
+    if codec == 'zlib':
+        return zlib.compress(body, 9)
+    if codec == 'gzip':
+        return gzip.compress(body, 9)
+    if codec == 'zstd':
+        from compression import zstd  # ruff: ignore[import-outside-top-level]
+
+        return zstd.compress(body, 9)
+    return body
+
+
+def _safe_decode(decoder: Callable[[bytes], bytes], data: bytes) -> bytes | None:
+    """Return the decoder's output, or nothing when the payload is not its format."""
+    try:
+        return decoder(data)
+    except Exception:  # ruff: ignore[blind-except] - the payload is foreign data
+        return None
+
+
+def _decode_payload(payload: bytes) -> Iterable[tuple[str, int, bytes]]:
+    """Yield every decoding of a payload that succeeds, with its offset."""
+    for offset in (0, 4, 8):
+        body_input = payload[offset:]
+        if not body_input:
             continue
-    yield 'raw', payload
+        for kind, decoder in _decoders():
+            decoded = _safe_decode(decoder, body_input)
+            if decoded is not None:
+                yield kind, offset, decoded
+        yield 'raw', offset, body_input
 
 
 def read_flag_cache(path: Path) -> tuple[FlagCacheFile | None, str]:
@@ -709,7 +749,7 @@ def read_flag_cache(path: Path) -> tuple[FlagCacheFile | None, str]:
         signature = data[4 : 4 + size]
         compression = data[4 + size]
         payload = data[5 + size :]
-        for kind, body in _decode_payload(payload):
+        for kind, offset, body in _decode_payload(payload):
             try:
                 document = json.loads(body)
             except (ValueError, UnicodeDecodeError):
@@ -717,13 +757,27 @@ def read_flag_cache(path: Path) -> tuple[FlagCacheFile | None, str]:
             if not isinstance(document, dict):
                 continue
             settings = document.get('applicationSettings')
-            cache = FlagCacheFile(path, order, size, signature, compression, data, document)
+            cache = FlagCacheFile(
+                path,
+                order,
+                size,
+                signature,
+                compression,
+                data,
+                document,
+                kind,
+                offset,
+            )
             return cache, (
                 f'{order}-endian, signature {size} B {signature[:4].hex()}..., '
-                f'compression {compression}, {kind} payload, '
+                f'compression {compression}, {kind} payload at +{offset}, '
                 f'{len(settings) if isinstance(settings, dict) else 0} settings'
             )
-    return None, f'unparsed header {data[:24].hex()} ({len(data)} B)'
+    sizes = [int.from_bytes(data[:4], order) for order in ('little', 'big')]
+    return None, (
+        f'unparsed: sizes {sizes}, bytes 0-8 {data[4:12].hex()}, '
+        f'compression {data[4 + min(sizes):]} ({len(data)} B)'
+    )
 
 
 def patch_flag_cache(path: Path) -> str:
@@ -741,11 +795,12 @@ def patch_flag_cache(path: Path) -> str:
         return f'{path.name}: {detail}; no applicationSettings'
     settings[EMBEDDED_CA_FLAG] = 'False'
     body = json.dumps(cache.document, separators=(',', ':')).encode()
-    packed = zlib.compress(body, 9) if cache.compression else body
+    packed = _compress(cache.codec, body)
     patched = (
         cache.signature_size.to_bytes(4, cache.order)
         + cache.signature
         + bytes([cache.compression])
+        + bytes(cache.payload_offset)
         + packed
     )
     backup = path.with_suffix('.dat.fleasion-original')
@@ -1316,7 +1371,9 @@ async def run_variant(
             patched_caches = flag_cache_files()
             if not patched_caches:
                 record(f'[{name}] flag cache: none under {Path(tempfile.gettempdir())}')
+            (output / 'cache').mkdir(parents=True, exist_ok=True)
             for cache_path in patched_caches:
+                shutil.copy2(cache_path, output / 'cache' / f'{name}-{cache_path.name}')
                 record(f'[{name}] flag cache: {patch_flag_cache(cache_path)}')
         port = proxy.port
         record(
@@ -1616,6 +1673,11 @@ async def _run(output: Path) -> int:
             },
         ),
     ]
+    selection = os.environ.get('PLAYER_VARIANTS', '').strip()
+    if selection:
+        wanted = {part.strip() for part in selection.split(',') if part.strip()}
+        variants = [variant for variant in variants if variant[0] in wanted]
+        record(f'variant filter: {sorted(wanted)}')
     results: list[dict[str, object]] = []
     for name, options in variants:
         launches = int(options.pop('launches', 1))  # type: ignore[arg-type]
