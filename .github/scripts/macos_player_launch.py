@@ -878,6 +878,18 @@ async def _run(output: Path) -> int:
                 'arm_hosts': ('fts.rbxcdn.com',),
             },
         ),
+        # fts is fetched once at ~3.6 s and never again, so a 5 s arm has nothing
+        # left to catch; arm before that first fetch instead of reporting a miss
+        (
+            'warmup+arm-fts-early',
+            {
+                'intercept': True,
+                'exclude_warmup': True,
+                'force_flag': True,
+                'arm_after': 1.5,
+                'arm_hosts': ('fts.rbxcdn.com',),
+            },
+        ),
     ]
     results: list[dict[str, object]] = []
     for name, options in variants:
