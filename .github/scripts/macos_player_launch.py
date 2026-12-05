@@ -18,6 +18,7 @@ connections the proxy terminates and what the settings document says.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -27,6 +28,7 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -34,6 +36,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 from fleasion.proxy.addons.custom_fflags import CustomFFlagModifier
+from fleasion.proxy.cache_server import AssetCacheServer
 from fleasion.proxy.server import INTERCEPT_HOSTS, FleasionProxy
 from fleasion.utils.certs import generate_ca, generate_host_cert, generate_multi_host_cert
 
@@ -69,6 +72,52 @@ SETTINGS_TOKENS = (
     'IxpSettings',
     'FlagCache',
     'flag_cache',
+)
+# The plaintext cache prototype fetches one public asset through the tunnel and
+# serves it back with no TLS anywhere in the path (ROUTING5 section 17)
+CACHE_ASSET_IDS = ('1818', '1')
+CACHE_ASSET_TYPE = 1
+CACHE_MISS_ID = '999999999999'
+# A chain the anchor store accepted can still be refused by a pin or by
+# Certificate Transparency; these strings say whether either layer exists at all
+CT_TOKENS = (
+    'CT_POLICY_EVAL_CTX',
+    'SSL_set_ct_validation_callback',
+    'SCT_LIST_validate',
+    'SignedCertificateTimestamp',
+    'Expect-CT',
+    'expect_ct',
+    'ct_log',
+    'SCT_validate',
+    'ct_verify',
+)
+PINNING_TOKENS = (
+    'SSL_CTX_set_custom_verify',
+    'SSL_CTX_set_verify',
+    'X509_VERIFY_PARAM_set1_host',
+    'SSL_set1_host',
+    'X509_VERIFY_PARAM_set1_policies',
+    'SSL_CTX_dane',
+    'X509_verify_cert',
+    'SSL_get_verify_result',
+    'PublicKeyPins',
+    'public_key_pins',
+    'pinned_public_key',
+    'SPKI',
+)
+TRUST_STORE_TOKENS = (
+    'HttpTrustStore',
+    'TrustStore',
+    'verifyServerCertificate',
+    'CertificateVerifier',
+    'RbxTransportTls',
+    'Loading trusted CA certificate from',
+    'Certs in trust store:',
+    'ExternalTlsVerificationFail',
+    'acceptableCertPolicies',
+    'Certificate Transparency required',
+    'rbxTransportCertHashCount',
+    'DebugRbxTransportCertOverride',
 )
 
 
@@ -341,12 +390,22 @@ def install_proxy_probe(records: list[dict[str, object]]) -> None:
         entry['peer'] = f'{peer[0]}:{peer[1]}' if peer else '?'
 
         entry['down'] = 0
+        # The CONNECT exchange is counted before the TLS upgrade; what arrives
+        # afterwards is application data, which is what a request would be
+        entry['connect_bytes'] = 0
+        entry['app_bytes'] = 0
+        entry['app_first'] = ''
 
         def sink(data: bytes) -> None:
             entry['bytes'] = int(entry['bytes']) + len(data)  # type: ignore[arg-type]
             text = str(entry['first'])
             if len(text) < 300:
                 entry['first'] = text + data.decode('utf-8', 'replace')
+            if entry.get('upgraded'):
+                entry['app_bytes'] = int(entry['app_bytes']) + len(data)  # type: ignore[arg-type]
+                preview = str(entry['app_first'])
+                if len(preview) < 120:
+                    entry['app_first'] = preview + data.decode('utf-8', 'replace')
 
         entry['wid'] = id(writer)
         entry['mono'] = time.monotonic()
@@ -375,6 +434,9 @@ def install_tls_outcome_probe() -> None:
 
     async def upgraded(self: asyncio.StreamWriter, *args: Any, **kwargs: Any) -> Any:
         entry = TLS_BY_WRITER.get(id(self))
+        if entry is not None:
+            entry['connect_bytes'] = entry.get('bytes', 0)
+            entry['upgraded'] = True
         try:
             result = await original_start_tls(self, *args, **kwargs)
         except BaseException as exc:
@@ -383,6 +445,13 @@ def install_tls_outcome_probe() -> None:
             raise
         if entry is not None:
             entry['tls'] = 'ok'
+            # A completed TLS 1.2 handshake means the client accepted the chain; the
+            # version and cipher say which handshake actually happened
+            ssl_object = self.get_extra_info('ssl_object')
+            version = ssl_object.version() if ssl_object is not None else None
+            cipher = ssl_object.cipher() if ssl_object is not None else None
+            entry['tls_version'] = version
+            entry['tls_cipher'] = cipher[0] if cipher else None
         return result
 
     async def session(self: Any, first: Any, reader: Any, writer: Any, host: str, **kwargs: Any) -> Any:
@@ -489,6 +558,36 @@ def restore_bundle_ca(binary: Path) -> None:
     """Put the shipped CA list back exactly as it was."""
     store = binary.parents[2] / 'Contents/Resources/ssl/cacert.pem'
     backup = store.with_suffix('.pem.fleasion-original')
+    if backup.exists():
+        store.write_bytes(backup.read_bytes())
+        backup.unlink()
+
+
+def empty_bundle_ca(binary: Path) -> str:
+    """Replace the shipped CA list with an empty one, keeping a backup.
+
+    Nothing about the proxy changes: every host stays tunnelled, so the Player sees
+    Roblox's real certificates.  If the fetches keep working, the Player is not
+    reading this file at all and validates against the compiled copy the flag
+    selects.  If they stop, this file is the store that decides, and appending our
+    CA to it in the ``cold+ca`` variant should have been enough.
+    """
+    store = binary.parents[2] / 'Contents/Resources/ssl/cacert.pem'
+    if not store.exists():
+        return f'no CA store at {store}'
+    backup = store.with_suffix('.pem.fleasion-empty')
+    if not backup.exists():
+        backup.write_bytes(store.read_bytes())
+    before = store.read_text(encoding='utf-8', errors='replace').count('BEGIN CERTIFICATE')
+    store.write_text('# emptied by the tunnel-only store probe\n', encoding='utf-8')
+    after = store.read_text(encoding='utf-8', errors='replace').count('BEGIN CERTIFICATE')
+    return f'{store.name}: {before} -> {after} certificates'
+
+
+def restore_empty_bundle_ca(binary: Path) -> None:
+    """Undo ``empty_bundle_ca`` exactly."""
+    store = binary.parents[2] / 'Contents/Resources/ssl/cacert.pem'
+    backup = store.with_suffix('.pem.fleasion-empty')
     if backup.exists():
         store.write_bytes(backup.read_bytes())
         backup.unlink()
@@ -715,6 +814,9 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
                 'intercepted': 0,
                 'up': 0,
                 'down': 0,
+                'app': 0,
+                'versions': [],
+                'app_previews': [],
                 'errors': [],
                 'request_lines': [],
             },
@@ -722,6 +824,15 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
         group['connects'] = int(group['connects']) + 1  # type: ignore[arg-type]
         group['up'] = int(group['up']) + int(entry.get('bytes', 0))  # type: ignore[arg-type, call-overload]
         group['down'] = int(group['down']) + int(entry.get('down', 0))  # type: ignore[arg-type, call-overload]
+        group['app'] = int(group['app']) + int(entry.get('app_bytes', 0))  # type: ignore[arg-type, call-overload]
+        version = str(entry.get('tls_version') or '')
+        versions = group['versions']
+        if version and isinstance(versions, list) and version not in versions:
+            versions.append(version)
+        preview = str(entry.get('app_first') or '')
+        previews = group['app_previews']
+        if preview and isinstance(previews, list) and preview not in previews and len(previews) < 2:
+            previews.append(preview)
         if entry.get('mode') == 'intercepted':
             group['intercepted'] = int(group['intercepted']) + 1  # type: ignore[arg-type]
         tls = str(entry.get('tls') or '')
@@ -758,6 +869,8 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
         group = grouped[host]
         errors = group['errors'] if isinstance(group['errors'], list) else []
         request_lines = group['request_lines'] if isinstance(group['request_lines'], list) else []
+        versions = ','.join(sorted(group['versions'])) if isinstance(group['versions'], list) else ''
+        previews = group['app_previews'] if isinstance(group['app_previews'], list) else []
         detail = f' ({errors[0][:160]})' if errors else ''
         mode = 'intercepted' if int(group['intercepted']) else 'tunnelled'  # type: ignore[arg-type]
         first_seen = min(
@@ -770,10 +883,13 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
         )
         record(
             f'[{name}] host {host} [{mode}]: {group["connects"]} connect(s) '
-            f'from {first_seen:.1f}s, up {group["up"]} B, down {group["down"]} B, '
-            f'{group["tls_ok"]} TLS completed, {group["tls_failed"]} TLS failed, '
+            f'from {first_seen:.1f}s, up {group["up"]} B (app {group["app"]} B), '
+            f'down {group["down"]} B, {group["tls_ok"]} TLS completed '
+            f'({versions or "no handshake"}), {group["tls_failed"]} TLS failed, '
             f'{group["requests"]} request(s){detail}'
         )
+        for preview in previews:
+            record(f'[{name}]   app bytes after handshake: {preview[:120]!r}')
         for line in request_lines:
             record(f'[{name}]   request: {line!r}')
     try:
@@ -782,6 +898,140 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
         )
     except OSError as exc:
         record(f'[{name}] host outcomes not written: {exc}')
+
+
+def scan_player_binary(binary: Path, output: Path) -> dict[str, object]:
+    """Count the verification machinery inside the Player binary.
+
+    ROUTING5 section 6 established the Player validates against a file or embedded
+    CA bundle and never calls ``SecTrust``.  A chain the bundle accepted can still
+    be refused by a public-key pin or by Certificate Transparency, so these counts
+    say whether either layer exists in this build at all.
+    """
+    body = binary.read_bytes()
+    groups = {'ct': CT_TOKENS, 'pinning': PINNING_TOKENS, 'trust_store': TRUST_STORE_TOKENS}
+    counts: dict[str, object] = {}
+    record(f'[scan] {binary.name}: {len(body)} bytes')
+    for group, tokens in groups.items():
+        found = {token: body.count(token.encode()) for token in tokens}
+        counts[group] = found
+        present = {token: count for token, count in found.items() if count}
+        record(f'[scan] {group}: {present or "none of the tokens present"}')
+    (output / 'binary-scan.json').write_text(json.dumps(counts, indent=2) + '\n', encoding='utf-8')
+    return counts
+
+
+def fetch_through_tunnel(proxy_port: int, url: str) -> bytes:
+    """Fetch a URL through the proxy, which tunnels the host instead of terminating it."""
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({'https': f'http://127.0.0.1:{proxy_port}'})
+    )
+    with opener.open(url, timeout=45) as response:
+        return response.read()
+
+
+def fetch_plain(url: str) -> tuple[int, bytes, dict[str, str]]:
+    """Fetch over plain HTTP with no proxy and no certificate in the path."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=20) as response:
+            return response.status, response.read(), dict(response.headers)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read(), dict(exc.headers)
+
+
+async def run_cache_prototype(proxy_port: int, output: Path) -> dict[str, object]:
+    """Fetch a real asset through the tunnel, then serve it back over plain HTTP.
+
+    Those two halves are the no-interception replacement path: the bytes arrive
+    while every Roblox connection stays a tunnel, and they are then served from the
+    cache of Roblox's own assets with no certificate for anyone to verify.
+    """
+    from fleasion.cache.cache_manager import CacheManager  # ruff: ignore[import-outside-top-level]
+
+    cache = CacheManager()
+    delivered = b''
+    asset_id = CACHE_ASSET_IDS[0]
+    source_url = ''
+    failure = ''
+    for candidate in CACHE_ASSET_IDS:
+        url = f'https://assetdelivery.roblox.com/v1/asset/?id={candidate}'
+        try:
+            body = await asyncio.to_thread(fetch_through_tunnel, proxy_port, url)
+        except (OSError, urllib.error.URLError, ValueError) as exc:
+            failure = f'{type(exc).__name__}: {exc}'
+            continue
+        if not body:
+            failure = 'empty body'
+            continue
+        delivered, asset_id, source_url = body, candidate, url
+        break
+    result: dict[str, object] = {
+        'asset_id': asset_id,
+        'source_url': source_url,
+        'tunnel_bytes': len(delivered),
+    }
+    if not delivered:
+        record(f'[cache] no asset arrived through the tunnel: {failure}')
+        result['error'] = failure or 'no body'
+        (output / 'cache-prototype.json').write_text(
+            json.dumps(result, indent=2) + '\n', encoding='utf-8'
+        )
+        return result
+    digest = hashlib.sha256(delivered).hexdigest()
+    record(f'[cache] tunnel delivered {len(delivered)} B for asset {asset_id} sha256={digest[:16]}')
+    cache.store_raw_asset(asset_id, CACHE_ASSET_TYPE, delivered)
+    stored = cache.get_raw_asset(asset_id, CACHE_ASSET_TYPE) or b''
+    record(f'[cache] cache stored {len(stored)} B byte-identical: {stored == delivered}')
+    server = AssetCacheServer(cache.get_raw_asset)
+    await server.start()
+    try:
+        status, body, headers = await asyncio.to_thread(
+            fetch_plain, f'{server.url}/asset/{CACHE_ASSET_TYPE}/{asset_id}'
+        )
+        hit_digest = hashlib.sha256(body).hexdigest()
+        result.update(
+            hit_status=status,
+            hit_bytes=len(body),
+            hit_matches_tunnel=hit_digest == digest,
+            hit_source=headers.get('X-Fleasion-Source'),
+        )
+        record(
+            f'[cache] plaintext hit: status={status} source={headers.get("X-Fleasion-Source")} '
+            f'{len(body)} B sha256={hit_digest[:16]} matches tunnel copy: {hit_digest == digest}'
+        )
+        status, body, headers = await asyncio.to_thread(
+            fetch_plain, f'{server.url}/asset/{CACHE_ASSET_TYPE}/{CACHE_MISS_ID}'
+        )
+        result.update(miss_status=status, miss_source=headers.get('X-Fleasion-Source'))
+        record(f'[cache] plaintext miss: status={status} source={headers.get("X-Fleasion-Source")}')
+        replacement = b'fleasion-replacement:' + bytes.fromhex(digest) + b'\n'
+        server.set_replacements({(asset_id, CACHE_ASSET_TYPE): replacement})
+        status, body, headers = await asyncio.to_thread(
+            fetch_plain, f'{server.url}/asset/{CACHE_ASSET_TYPE}/{asset_id}'
+        )
+        result.update(
+            replacement_status=status,
+            replacement_bytes=len(body),
+            replacement_source=headers.get('X-Fleasion-Source'),
+            replacement_served=body == replacement,
+        )
+        record(
+            f'[cache] plaintext replacement: status={status} '
+            f'source={headers.get("X-Fleasion-Source")} {len(body)} B '
+            f'body is the replacement: {body == replacement}'
+        )
+        stats = server.stats.as_dict()
+        result['stats'] = stats
+        record(f'[cache] server stats: {json.dumps(stats)}')
+    finally:
+        await server.stop()
+    try:
+        shutil.copy2(cache.get_raw_asset_path(asset_id, CACHE_ASSET_TYPE), output / 'cache-asset.raw')
+    except OSError as exc:
+        record(f'[cache] artifact copy failed: {exc}')
+    (output / 'cache-prototype.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    return result
 
 
 async def run_variant(
@@ -796,6 +1046,8 @@ async def run_variant(
     arm_after: float = 0.0,
     seed_settings: bool = False,
     seed_bundle_ca: bool = False,
+    empty_bundle_store: bool = False,
+    cache_prototype: bool = False,
     arm_hosts: Iterable[str] = (),
 ) -> dict[str, object]:
     """Run one launch variant and collect the evidence it produced."""
@@ -816,6 +1068,8 @@ async def run_variant(
             record(f'[{name}] startup settings: {seed_local_settings(binary, enabled=True)}')
         if seed_bundle_ca:
             record(f'[{name}] bundle CA store: {add_ca_to_bundle(binary, ca_path)}')
+        if empty_bundle_store:
+            record(f'[{name}] bundle CA store: {empty_bundle_ca(binary)}')
         port = proxy.port
         record(
             f'[{name}] proxy on 127.0.0.1:{port}; '
@@ -828,6 +1082,8 @@ async def run_variant(
             record(f'[{name}] system proxy: {setting[:600]}')
     tunnel_start = len(PROBE_RECORDS)
     tls_start = len(TLS_OUTCOMES)
+    player_tls_end = tls_start
+    cache_result: dict[str, object] | None = None
     try:
         # The launch has to leave this thread: the proxy is an asyncio server on this
         # loop, and blocking here means it never accepts the Player's connections
@@ -856,6 +1112,11 @@ async def run_variant(
                 if seen:
                     break
         outcome = await running
+        # The Player's own host table ends here: a prototype fetch afterwards would
+        # otherwise be counted as Player traffic
+        player_tls_end = len(TLS_OUTCOMES)
+        if cache_prototype and proxy is not None:
+            cache_result = await run_cache_prototype(proxy.port, output)
         if proxy is not None:
             tunnels = list(PROBE_RECORDS[tunnel_start:])
             record(f'[{name}] connections accepted by the proxy: {len(tunnels)}')
@@ -868,6 +1129,8 @@ async def run_variant(
             seed_local_settings(binary, enabled=False)
         if seed_bundle_ca:
             restore_bundle_ca(binary)
+        if empty_bundle_store:
+            restore_empty_bundle_ca(binary)
 
     logs = collect_new(LOG_ROOT, logs_before, output / 'logs', name)
     crashes = collect_new(CRASH_ROOT, crashes_before, output / 'logs', name)
@@ -893,7 +1156,7 @@ async def run_variant(
         record(f'[{name}] process output tail:')
         for line in str(outcome['output']).splitlines()[-15:]:
             record(f'    {line[:200]}')
-    report_tls_outcomes(name, TLS_OUTCOMES[tls_start:], output)
+    report_tls_outcomes(name, TLS_OUTCOMES[tls_start:player_tls_end], output)
     report_player_lines(logs)
     # Exercised means the proxy actually terminated a connection to the armed host,
     # which is decided when the CONNECT line is read rather than when it was accepted
@@ -909,6 +1172,7 @@ async def run_variant(
         'outcome': {k: v for k, v in outcome.items() if k != 'output'},
         'logs': [p.name for p in logs],
         'tunnels': tunnels,
+        'cache_prototype': cache_result,
     }
 
 
@@ -938,6 +1202,7 @@ async def _run(output: Path) -> int:
         record('FAIL: the Player executable is missing from the archive')
         return 1
     record(f'player binary: {binary} ({binary.stat().st_size} bytes)')
+    scan_player_binary(binary, output)
     service = network_service()
     record(f'network service for the proxy: {service!r}')
     # the handler appends into this very list, so it must be the one read below
@@ -946,11 +1211,32 @@ async def _run(output: Path) -> int:
 
     variants = [
         ('baseline', {'intercept': False, 'exclude_warmup': False, 'force_flag': False}),
+        (
+            'tunnel+cache',
+            {
+                'intercept': True,
+                'exclude_warmup': True,
+                'force_flag': False,
+                'cache_prototype': True,
+            },
+        ),
         ('cold', {'intercept': True, 'exclude_warmup': False, 'force_flag': False}),
         ('warmup', {'intercept': True, 'exclude_warmup': True, 'force_flag': False}),
                 # Never terminates TLS for any host: the pure-tunnel control for the
         # comparison with every intercept variant
         ('tunnel', {'intercept': True, 'exclude_warmup': True, 'force_flag': False}),
+        # Which store decides: everything tunnels (so the Player sees Roblox's real
+        # certificates) while the shipped CA list is emptied.  Unchanged behaviour
+        # means the file is not read; a total failure means it is
+        (
+            'tunnel+emptystore',
+            {
+                'intercept': True,
+                'exclude_warmup': True,
+                'force_flag': False,
+                'empty_bundle_store': True,
+            },
+        ),
         (
             'warmup+flag',
             {'intercept': True, 'exclude_warmup': True, 'force_flag': True}),
