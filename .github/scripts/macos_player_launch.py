@@ -1,12 +1,10 @@
 """Launch the shipping Roblox Player on a macOS runner and capture what it says.
 
-Four variants run in order, each with its own Player process:
-
-1. ``baseline``   - no proxy at all, the control
-2. ``cold``       - system proxy to our proxy, every intercepted host TLS-terminated
-3. ``warmup``     - same, but the intercepted hosts are tunnelled for 30 s
-4. ``warmup+flag``- same as ``warmup`` with ``DFFlagHttpUseEmbeddedCaCerts=False``
-                    forced into the settings response
+Each variant runs its own Player process. The controls are ``baseline`` (no proxy
+at all) and ``cold`` (every intercepted host TLS-terminated from the first byte);
+``warmup`` variants tunnel the intercepted hosts for the first seconds so the
+Player can boot, and variants with ``arm_hosts`` then terminate one host while the
+Player is still running.  ``cold+settings`` and ``cold+ca`` seed a trust anchor.
 
 For each variant the script records the Player's exit status or signal, how long
 it lived, Roblox's own ``~/Library/Logs/Roblox`` file and any
@@ -320,8 +318,11 @@ def install_proxy_probe(records: list[dict[str, object]]) -> None:
             if len(text) < 300:
                 entry['first'] = text + data.decode('utf-8', 'replace')
 
+        entry['wid'] = id(writer)
+        entry['mono'] = time.monotonic()
         TLS_OUTCOMES.append(entry)
         TLS_BY_WRITER[id(writer)] = entry
+        WRITER_OBJECTS[id(writer)] = writer
         try:
             await original(self, Tee(reader, sink), writer)
         finally:
@@ -517,6 +518,43 @@ def report_player_lines(files: Iterable[Path]) -> None:
             record(f'  S {line}')
 
 
+def entry_host(entry: dict[str, object]) -> str:
+    """Return the host a connection belongs to, from the interception or the proxy line."""
+    host = str(entry.get('host') or '')
+    first = ' '.join(str(entry.get('first', '')).split())
+    if not host and first.startswith('CONNECT '):
+        host = first.split(' ')[1].rsplit(':', 1)[0]
+    if not host and 'Host: ' in first:
+        host = first.split('Host: ', 1)[1].split(' ', 1)[0].strip()
+    return host or '?'
+
+
+def close_tunnels_for(hosts: Iterable[str]) -> int:
+    """Drop the open tunnels to the named hosts so their next fetch has to reconnect."""
+    wanted = {host.lower() for host in hosts}
+    closed = 0
+    for entry in TLS_OUTCOMES:
+        if entry_host(entry).lower() not in wanted or entry.get('tls'):
+            continue
+        writer = WRITER_OBJECTS.get(int(entry.get('wid', 0)))  # type: ignore[arg-type]
+        if writer is None or writer.is_closing():
+            continue
+        writer.close()
+        closed += 1
+    return closed
+
+
+def connects_after(hosts: Iterable[str], moment: float) -> int:
+    """Count connections to the named hosts that were accepted after a moment."""
+    wanted = {host.lower() for host in hosts}
+    return sum(
+        1
+        for entry in TLS_OUTCOMES
+        if entry_host(entry).lower() in wanted
+        and float(entry.get('mono', 0)) >= moment  # type: ignore[arg-type]
+    )
+
+
 CRASH_HANDLER_BOILERPLATE = (
     'All use of Roblox services',
     'Handler executable command line',
@@ -594,6 +632,7 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
                 'request': entry.get('request'),
             }
         )
+    base = min((float(entry.get('mono', 0)) for entry in entries), default=0.0)  # type: ignore[arg-type]
     if not grouped:
         record(f'[{name}] host outcomes: no connections reached the proxy')
         return
@@ -603,10 +642,18 @@ def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output:
         request_lines = group['request_lines'] if isinstance(group['request_lines'], list) else []
         detail = f' ({errors[0][:160]})' if errors else ''
         mode = 'intercepted' if int(group['intercepted']) else 'tunnelled'  # type: ignore[arg-type]
+        first_seen = min(
+            (
+                float(entry.get('mono', 0)) - base  # type: ignore[arg-type]
+                for entry in entries
+                if entry_host(entry) == host
+            ),
+            default=0.0,
+        )
         record(
-            f'[{name}] host {host} [{mode}]: {group["connects"]} connect(s), '
-            f'{group["tls_ok"]} TLS completed, {group["tls_failed"]} TLS failed, '
-            f'{group["requests"]} request(s){detail}'
+            f'[{name}] host {host} [{mode}]: {group["connects"]} connect(s) '
+            f'from {first_seen:.1f}s, {group["tls_ok"]} TLS completed, '
+            f'{group["tls_failed"]} TLS failed, {group["requests"]} request(s){detail}'
         )
         for line in request_lines:
             record(f'[{name}]   request: {line!r}')
@@ -630,6 +677,7 @@ async def run_variant(
     arm_after: float = 0.0,
     seed_settings: bool = False,
     seed_bundle_ca: bool = False,
+    arm_hosts: Iterable[str] = (),
 ) -> dict[str, object]:
     """Run one launch variant and collect the evidence it produced."""
     logs_before = snapshot(LOG_ROOT)
@@ -666,9 +714,26 @@ async def run_variant(
             asyncio.to_thread(launch, binary, seconds=LAUNCH_SECONDS, env_proxy=port)
         )
         if proxy is not None and arm_after:
-            await asyncio.sleep(arm_after)
-            proxy.set_intercept_excluded_hosts([])
-            record(f'[{name}] interception armed {arm_after:.0f}s into the launch')
+            targets = frozenset(arm_hosts) or frozenset(INTERCEPT_HOSTS)
+            eligible = set(INTERCEPT_HOSTS) | set(targets)
+            for attempt in range(1, ARM_ATTEMPTS + 1):
+                await asyncio.sleep(arm_after if attempt == 1 else ARM_RETRY_SECONDS)
+                armed_at = time.monotonic()
+                proxy.set_intercept_hosts(eligible)
+                proxy.set_intercept_excluded_hosts(sorted(eligible - set(targets)))
+                closed = close_tunnels_for(targets)
+                record(
+                    f'[{name}] arm attempt {attempt}: intercepting only {sorted(targets)}; '
+                    f'dropped {closed} open tunnel(s) so the next fetch must reconnect'
+                )
+                if running.done():
+                    record(f'[{name}] the Player ended before the armed host was exercised')
+                    break
+                await asyncio.sleep(ARM_SETTLE_SECONDS)
+                seen = connects_after(targets, armed_at)
+                record(f'[{name}] armed window: {seen} new connection(s) to the armed host(s)')
+                if seen:
+                    break
         outcome = await running
         if proxy is not None:
             tunnels = list(PROBE_RECORDS[tunnel_start:])
@@ -717,9 +782,14 @@ async def run_variant(
     }
 
 
+ARM_ATTEMPTS = 3
+ARM_RETRY_SECONDS = 6.0
+ARM_SETTLE_SECONDS = 6.0
+
 PROBE_RECORDS: list[dict[str, object]] = []
 TLS_OUTCOMES: list[dict[str, object]] = []
 TLS_BY_WRITER: dict[int, dict[str, object]] = {}
+WRITER_OBJECTS: dict[int, asyncio.StreamWriter] = {}
 
 
 def main() -> int:
@@ -773,6 +843,39 @@ async def _run(output: Path) -> int:
                 'exclude_warmup': True,
                 'force_flag': True,
                 'arm_after': 10.0,
+            },
+        ),
+        # The asset question: tunnel the whole boot, then terminate exactly one
+        # asset host while the Player is still running, and drop its open tunnels
+        # so the next fetch has to come through the interception path
+        (
+            'warmup+arm-assetdelivery',
+            {
+                'intercept': True,
+                'exclude_warmup': True,
+                'force_flag': True,
+                'arm_after': 5.0,
+                'arm_hosts': ('assetdelivery.roblox.com',),
+            },
+        ),
+        (
+            'warmup+arm-sc0',
+            {
+                'intercept': True,
+                'exclude_warmup': True,
+                'force_flag': True,
+                'arm_after': 5.0,
+                'arm_hosts': ('sc0.rbxcdn.com',),
+            },
+        ),
+        (
+            'warmup+arm-fts',
+            {
+                'intercept': True,
+                'exclude_warmup': True,
+                'force_flag': True,
+                'arm_after': 5.0,
+                'arm_hosts': ('fts.rbxcdn.com',),
             },
         ),
     ]
