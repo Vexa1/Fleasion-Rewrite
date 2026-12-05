@@ -746,3 +746,91 @@ be explained without that machine's Player log.
 - **A session that actually joins a game.** Without a signed-in account the Player
   never loads a place, so "assets load through the proxy" can only be tested as
   "the asset HTTP request completes", which is what these variants measure.
+
+## 16. Tunnel versus intercept: interception is what kills the asset fetches
+
+Run 25 (`40ee989`, green, job `145707367815`) adds the comparison that section 15
+could not make. The `tunnel` variant never terminates TLS for any host: every
+CONNECT is a plain forward tunnel for the whole launch. Because the proxy cannot
+read HTTP inside a tunnel, each connection now reports bytes in **both**
+directions: bytes the Player sent (`up`, counted at the client reader) and bytes
+returned to it (`down`, counted at the client writer). A request that was made and
+answered therefore shows a large `up` and a large `down`.
+
+The same run validates the certificate the interception path presents, with a
+client that trusts only our CA and verifies the hostname (`cert-validation.json`),
+plus a control that trusts the system roots and must fail.
+
+### 16.1 The same hosts, both ways
+
+| Host | `tunnel` (never terminated) | `warmup+arm-sc0` (terminated from 5 s) |
+| --- | --- | --- |
+| `assetdelivery.roblox.com` | 2 connects, up 5295 B, down 15289 B | (armed too late this run) |
+| `sc0.rbxcdn.com` | 1 connect, up 2338 B, down **167530 B** | 2 connects, up **190 B**, down **124 B**, 2 TLS completed, 0 requests |
+| `sc0ak.rbxcdn.com` | 1 connect, up 2224 B, down 112536 B | — |
+| `sc0aws.rbxcdn.com` | 1 connect, up 2211 B, down 113598 B | — |
+| `sc0gcp.rbxcdn.com` | 1 connect, up 2229 B, down 113801 B | — |
+| `contentdelivery.roblox.com` | 1 connect, up 2533 B, down 168065 B | — |
+| `clientsettingscdn.roblox.com` | 2 connects, up 4231 B, down 11977 B | — |
+
+```text
+[tunnel] host sc0.rbxcdn.com [tunnelled]: 1 connect(s) from 5.7s, up 2338 B, down 167530 B
+[tunnel] host clientsettingscdn.roblox.com [tunnelled]: 2 connect(s) from 0.2s, up 4231 B, down 11977 B
+[warmup+arm-sc0] host sc0.rbxcdn.com [intercepted]: 2 connect(s) from 4.0s, up 190 B, down 124 B, 2 TLS completed, 0 TLS failed, 0 request(s)
+[warmup+arm-sc0] armed host exercised: True
+```
+
+The answer is unambiguous: **asset fetches flow over the tunnel and fail under
+termination.** Through the tunnel `sc0.rbxcdn.com` returns 167 KB in one
+connection; the same host under interception receives 190 bytes from the Player -
+the handshake, nothing more - and returns 124 bytes (a close/alert). Nothing about
+the destination changes between the two runs, only whether the proxy terminates
+the TLS.
+
+### 16.2 The certificate is not the problem
+
+```text
+[certs] assetdelivery.roblox.com: valid via our CA; SAN covers host: True; notAfter: Mar  9 14:30:20 2029 GMT; chain: 1
+[certs] sc0.rbxcdn.com: valid via our CA; SAN covers host: True; notAfter: Mar  9 14:30:20 2029 GMT; chain: 1
+[certs] clientsettingscdn.roblox.com: valid via our CA; SAN covers host: True; notAfter: Mar  9 14:30:20 2029 GMT; chain: 1
+[certs] control with system roots, assetdelivery.roblox.com: failed: SSLCertVerificationError: ...
+```
+
+A stock `ssl` client with our CA as its only root, hostname checking on, validates
+all three: SANs cover the requested names, the leaf is signed by our CA and valid
+to 2029. The control proves the check is real - the same certificate fails against
+the system roots. So the `TlsVerificationFail` is Roblox's own trust store, not a
+malformed chain.
+
+### 16.3 Three harness defects this work exposed
+
+1. **Widening the certificate set widened interception.** Giving `sc0*` its own
+   leaf also made it eligible for termination, so run 24's "tunnel" launch
+   actually terminated `sc0.rbxcdn.com` (up 190 B, down 124 B, 2 TLS completed)
+   while claiming to be passthrough. The exclusion list is now the certified set,
+   which is what run 25 reports.
+2. **`up` counted only the CONNECT line.** The tunnel relay reads in blocks, not
+   lines, so a tee on `readline` saw 85 bytes for a request that was really 1787.
+   Counting `read`/`readexactly`/`readuntil` as well fixed it; verified locally
+   before the run.
+3. **`sc0*` had no leaf naming it.** It was served the shared multi-host default,
+   whose SANs listed only the original eight hosts, so an armed `sc0` would have
+   been rejected for the name alone. Every arming target now gets a leaf with its
+   own SAN, which is why section 16.2 can report a clean validation for it.
+
+### 16.4 What this settles, and what it does not
+
+Settled: interception itself breaks the connection. The Player completes the
+handshake with a chain that validates for a standard client and then stops
+sending; the identical request succeeds when the proxy only forwards bytes.
+
+Not settled: why Roblox rejects a chain that a standard client accepts. Candidates
+are its compiled-in store (section 6) and a post-handshake policy such as
+certificate pinning or CT enforcement, which would explain a handshake that
+completes and a request that never starts. Distinguishing them needs either the
+Player's own detail line (it logs only `TlsVerificationFail`) or a probe against a
+certificate from a public CA, which we cannot obtain for these hostnames.
+
+Still user-side: the ~5 s exit on their Mac. Nothing in these runs explains it, and
+no variant here reproduces it - every launch survives 30-35 s until the harness
+ends it.
