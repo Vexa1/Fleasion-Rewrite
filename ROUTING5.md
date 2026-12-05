@@ -504,3 +504,89 @@ far as the control.
   reads `ClientAppSettings.json` at all on the runner (log
   `[FLog::ClientSettings] LoadClientSettingsFromLocal`), before trying any other
   flag name.
+
+## 13. Does this build load file-delivered settings? The log says no
+
+The section 12 conclusion left one question open: could the trust-store switch be
+delivered by a file, so interception would work from the first byte? Runs 16 and
+17 answer it from Roblox's own log, not by inference.
+
+Run 17 (`b6e93ff`, green, seven variants, every one with a Player log and an exit
+status in `player-output/`) added `cold+ca`: append our CA to the CA list the
+Player ships in its own bundle, then intercept from the first byte.
+
+| Variant | Roblox log | Settings-load lines | Result |
+| --- | --- | --- | --- |
+| `baseline` | (varies) | n/a | runs to the renderer without a proxy |
+| `cold` | 12 lines | 0 | `fetch flag exception: HttpError: TlsVerificationFail` |
+| `warmup` | 292 lines | 11 | runs to the renderer through the tunnel |
+| `warmup+flag` | 279 lines | 11 | same, 90 accepted CONNECTs |
+| `cold+settings` | 12 lines | 0 | CA trusted, 4 settings files written, still `TlsVerificationFail` |
+| `cold+ca` | 12 lines | 0 | `cacert.pem: 151 -> 152 certificates`, still `TlsVerificationFail` |
+| `warmup+arm` | 283 lines | 11 | stays up; post-arm fetches fail on TLS |
+
+### 13.1 There is no local-settings load at all
+
+In the complete startups (`warmup`, `warmup+flag`, `warmup+arm`, 279-292 lines,
+the Player reaching its renderer), all eleven settings-related lines come from
+`[FLog::FlagCache]` and name one mechanism:
+
+```text
+[FLog::TombstoneCache] [FlagCache] Tombstone 1, expiry 360, holdout false, channel '' (production), read from file: /var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/Roblox/cache/tombstone.dat
+[DFLog::FlagCache] [FlagCache] writeFlagCache: Writing flag cache file to : /var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/Roblox/cache/flag_cache.dat
+[DFLog::FlagCache] [FlagCache] writeFlagCache: Compressing flag cache data (input size: 1540346 bytes)
+[DFLog::FlagCache] [FlagCache] writeFlagCache: Successfully wrote 427734 bytes to file: /var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/Roblox/cache/flag_cache.dat
+```
+
+`LoadClientSettingsFromLocal`, `GetClientSettingsFromLocal`,
+`ClientAppSettings`, `EngineFolder` — **zero occurrences**, in a log long enough
+to contain the whole startup. The 1,540,346-byte input is exactly the size of the
+settings document the proxy serves, so this cache is the fetched document, held
+in the per-boot temp folder and reused on the next start; it is not a
+user-editable settings file.
+
+So this build's settings path is: fetch over TLS, then cache. Nothing reads a
+file we can write. That is why seeding four `ClientAppSettings.json` locations
+changed nothing.
+
+### 13.2 The bundle CA list is not consulted either
+
+`cold+ca` appended our CA to `Contents/Resources/ssl/cacert.pem` (151 -> 152
+certificates, reported in the run log) and still failed identically:
+
+```text
+Warning [FLog::Output] settingsUrl: https://clientsettingscdn.roblox.com/v2/settings-compressed/application/MacDesktopClient/a2efd575....dcz
+Error [FLog::Error] fetch flag exception: HttpError: TlsVerificationFail
+```
+
+With section 6's finding that the binary carries 151 certificates compiled in and
+byte-identical to that file, the consistent reading is that verification uses the
+compiled set, and neither the resource file nor the keychain changes it.
+
+### 13.3 What the log proves, and what it does not
+
+Proven by Roblox's log across runs 16-17:
+
+- the Player reaches `applicationDidFinishLaunching` and its renderer on the
+  runner, and it keeps the tunnels it opens busy (up to 90 CONNECTs, all logged
+  by the proxy);
+- with interception from the first byte it never completes a request, and it
+  names the reason every time: `HttpError: TlsVerificationFail`;
+- it never attempts to load local settings (no log line exists to attempt), so a
+  file-delivered trust-store switch cannot reach it;
+- adding our CA to the bundle's CA list does not change that.
+
+Not proven here, and still open:
+
+- whether a forged or transplanted `flag_cache.dat` in
+  `/var/folders/.../T/Roblox/cache/` could carry the flag before the first fetch
+  (it has an 88-byte signature and compression type 1, so it would need to be
+  produced, not hand-written);
+- whether the user's own Mac session shows the same `TlsVerificationFail` path
+  (its log is not reachable from this workspace; section 1 already recorded the
+  crash report question).
+
+Until one of those changes, interception on macOS cannot complete a handshake,
+and the correct product behaviour is the passthrough window: with it the shipping
+Player loads its renderer, storage and APIs through the proxy and runs past the
+5-second mark, which is what `warmup` measures every run.
