@@ -956,3 +956,79 @@ Open: a legitimate way to name a CA the Player will load. The strings hint at on
 - but nothing measured so far sets it, and patching the binary is out of bounds. The
 ~5 s exit on the user's Mac is still unexplained; nothing here reproduces it (every
 launch again survived to the harness limit, 30 s `signal=15` or 35 s `signal=9`).
+
+## 18. The certificate-path strings are not settings, and both environment levers are inert
+
+Run 28 (`6195e85`, job `145828753614`, green) tests the only two unpatched ways a
+shipping client could be pointed at a CA we control: OpenSSL's documented
+`SSL_CERT_FILE` / `SSL_CERT_DIR` overrides, and the literal
+`Contents/Resources/cacert.pem` path the Player's own certs-path lookup names.
+
+### 18.1 What the three strings actually are
+
+Each one, read with its neighbours in the 126,100,336-byte binary:
+
+| String | What surrounds it | What it is |
+| --- | --- | --- |
+| `CaCertPemPathGuard` | `Http::svidJwtMutex`, `LastCsrfTokenGuard`, `ReqSyncGuard`, `[DFLog::HttpTrace] Http initialization` | a guard/lock class name in the HTTP string table, not a flag |
+| `[FLog::Error] Failed to get certs path: %s` | `Resources`, `cacert.pem`, `sc0.`, `contentstore` | the file store is looked up in the bundle's own resource dir; there is no setting that replaces the root |
+| `CURLOPT_CAINFO` | the `HttpRequestCurl` / websocket block, beside `CURLOPT_SSL_VERIFYPEER` and `CURLOPT_SSL_VERIFYHOST` | the CA is passed to libcurl by code. **`CURLOPT_CAINFO_BLOB` is not a string in this build** |
+
+No flag name containing `CaCert`, `CertPath`, `CertPem`, `TrustStore`, `CaBundle`
+or `CURL_CA` exists in the catalog; the only cert-named flag is
+`HttpUseEmbeddedCaCerts`, which selects between the compiled bundle and that
+bundle-relative path. The environment names the binary does contain are all
+OpenSSL's or libcurl's own - `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSLKEYLOGFILE`,
+`OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, `OPENSSL_MODULES`, `HTTP(S)_PROXY` - plus
+Roblox's `RBX_*` diagnostics, none of which names a trust anchor. The
+`RbxTransportTls` log line exists (66 occurrences) but this build's Player log
+never emits it, so it cannot report which path a given launch used.
+
+### 18.2 Both variants fail exactly like cold interception
+
+```text
+[cold+envstore] environment: {"SSL_CERT_FILE": "player-output/certs-0-1/ca.crt", "SSL_CERT_DIR": "player-output/envstore-cold+envstore"}
+[cold+envstore] host clientsettingscdn.roblox.com [intercepted]: 3 connect(s) from 0.2s, up 369 B (app 0 B), down 186 B, 3 TLS completed (TLSv1.2), 0 TLS failed, 0 request(s)
+[cold+envstore]   Error [FLog::Error] fetch flag exception: HttpError: TlsVerificationFail   (1.46 s)
+
+[cold+resourcesca] bundle CA store: cacert.pem: 151 -> 152 certificates
+[cold+resourcesca] Resources CA store: cacert.pem: 1 certificate(s), ours present: True
+[cold+resourcesca] host clientsettingscdn.roblox.com [intercepted]: 3 connect(s) from 0.2s, up 369 B (app 0 B), down 186 B, 3 TLS completed (TLSv1.2), 0 TLS failed, 0 request(s)
+[cold+resourcesca]   Error [FLog::Error] fetch flag exception: HttpError: TlsVerificationFail   (1.60 s)
+```
+
+Both produce the same 12-line Player log, the same three completed handshakes,
+the same zero-byte application phase and the same `TlsVerificationFail` at the
+first settings fetch. Giving OpenSSL a CA file changes nothing because the CA is
+supplied to libcurl by the program (`CURLOPT_CAINFO`); writing our anchor at the
+bundle-relative path changes nothing because the live flag keeps validation on
+the compiled store. So there is **no measured setting, flag or environment
+variable** that makes this Player trust a foreign CA, and none of the three
+strings is a setting: the first is a lock, the second is a log line, the third is
+the libcurl option the compiled blob is fed through.
+
+The one pre-network channel left is the settings cache: `flag_cache.dat` in
+`/var/folders/.../T/Roblox/cache` is read at startup, carries an 88-byte
+signature plus a compression type, and logs `invalid_signature` when it
+mismatches. Rewriting it would have to reproduce whatever check that signature
+stands for; that is the only untested way to deliver `HttpUseEmbeddedCaCerts=False`
+before the first fetch, and it is not a binary patch. Nothing beyond this run has
+evidence for it.
+
+### 18.3 The plaintext asset endpoint is now part of the app
+
+`ProxyMaster` starts `AssetCacheServer` right after the proxy listener comes up
+(loopback only, ephemeral port), logs `Asset cache endpoint: http://127.0.0.1:<port>
+(loopback plain HTTP)`, exposes it as `asset_cache_url`, and stops it inside
+`stop()` with the proxy. `tests/test_proxy_asset_cache_endpoint.py` exercises a
+cache hit, a counted miss and the shutdown. The same run's prototype still passes
+end to end (25342 B asset through the tunnel, byte-identical cache copy, plaintext
+hit/miss/replacement).
+
+What this does not do is put the Player on that endpoint. No setting or flag names
+a replacement base URL: asset URLs come from Roblox's own services
+(`assetdelivery`, the `sc0*` CDNs) and substituting one requires terminating the
+TLS that section 16 measured as fatal. The endpoint is therefore available to the
+app and to a caller that wants cached or replaced bytes over a channel with no
+certificate decision, but **nothing measured makes the shipping Player reach it
+by itself**.
