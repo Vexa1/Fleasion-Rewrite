@@ -41,6 +41,7 @@ from fleasion.utils.certs import generate_ca, generate_host_cert, generate_multi
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+EMBEDDED_CA_FLAG = 'DFFlagHttpUseEmbeddedCaCerts'
 VERSION_HOST = 'clientsettingscdn.roblox.com'
 VERSION_PATH = '/v2/client-version/MacPlayer'
 PLAYER_SETUP_BASE = 'https://setup.rbxcdn.com/mac/'
@@ -317,9 +318,55 @@ def install_proxy_probe() -> list[dict[str, object]]:
     return records
 
 
+def trust_ca(ca: Path) -> str:
+    """Install our CA in the system keychain, which the Player reads when the flag is off."""
+    return run(
+        [
+            'sudo',
+            'security',
+            'add-trusted-cert',
+            '-d',
+            '-r',
+            'trustRoot',
+            '-k',
+            '/Library/Keychains/System.keychain',
+            str(ca),
+        ],
+        timeout=120,
+    )
+
+
+def seed_local_settings(binary: Path, *, enabled: bool) -> str:
+    """Write the trust-store flag where the Player reads it at startup.
+
+    The response-carried flag cannot help the fetch that carries it, so the startup
+    files are the only way to select the system store before any request exists.
+    """
+    bundle = binary.parents[2]
+    targets = [
+        bundle / 'Contents/Resources/ClientSettings/ClientAppSettings.json',
+        bundle / 'Contents/MacOS/ClientSettings/ClientAppSettings.json',
+    ]
+    written: list[str] = []
+    for target in targets:
+        try:
+            if not enabled:
+                target.unlink(missing_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                json.dumps({EMBEDDED_CA_FLAG: False}) + '\n', encoding='utf-8'
+            )
+        except OSError as exc:
+            written.append(f'{target.name}: {exc}')
+            continue
+        written.append(f'{target.name}: {"written" if enabled else "removed"}')
+    return ', '.join(written)
+
+
 async def build_proxy(
     output: Path, *, exclude_hosts: Iterable[str], force_flag: bool
-) -> FleasionProxy:
+) -> tuple[FleasionProxy, Path]:
     """Start a real proxy instance with the requested interception policy."""
     work = output / f'certs-{len(exclude_hosts)}-{int(force_flag)}'
     work.mkdir(parents=True, exist_ok=True)
@@ -347,7 +394,7 @@ async def build_proxy(
     )
     await proxy.start()
     proxy.set_intercept_excluded_hosts(sorted(exclude_hosts))
-    return proxy
+    return proxy, ca
 
 
 def report_player_lines(files: Iterable[Path]) -> None:
@@ -381,6 +428,7 @@ async def run_variant(
     exclude_warmup: bool,
     force_flag: bool,
     arm_after: float = 0.0,
+    seed_settings: bool = False,
 ) -> dict[str, object]:
     """Run one launch variant and collect the evidence it produced."""
     logs_before = snapshot(LOG_ROOT)
@@ -390,7 +438,12 @@ async def run_variant(
     tunnels: list[dict[str, object]] = []
     if intercept:
         exclude = INTERCEPT_HOSTS if exclude_warmup else ()
-        proxy = await build_proxy(output, exclude_hosts=exclude, force_flag=force_flag)
+        proxy, ca_path = await build_proxy(
+            output, exclude_hosts=exclude, force_flag=force_flag
+        )
+        if seed_settings:
+            record(f'[{name}] keychain: {trust_ca(ca_path) or "CA trusted"}')
+            record(f'[{name}] startup settings: {seed_local_settings(binary, enabled=True)}')
         port = proxy.port
         record(
             f'[{name}] proxy on 127.0.0.1:{port}; '
@@ -421,6 +474,8 @@ async def run_variant(
             await proxy.stop()
         if service is not None:
             set_system_proxy(service, None)
+        if seed_settings:
+            seed_local_settings(binary, enabled=False)
 
     logs = collect_new(LOG_ROOT, logs_before, output / 'logs', name)
     crashes = collect_new(CRASH_ROOT, crashes_before, output / 'logs', name)
@@ -483,6 +538,15 @@ async def _run(output: Path) -> int:
         ('cold', {'intercept': True, 'exclude_warmup': False, 'force_flag': False}),
         ('warmup', {'intercept': True, 'exclude_warmup': True, 'force_flag': False}),
         ('warmup+flag', {'intercept': True, 'exclude_warmup': True, 'force_flag': True}),
+        (
+            'cold+settings',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'seed_settings': True,
+            },
+        ),
         (
             'warmup+arm',
             {
