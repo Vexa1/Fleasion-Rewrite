@@ -796,6 +796,42 @@ def restore_trust_store_paths(binary: Path) -> None:
         the_file.unlink(missing_ok=True)
 
 
+def curl_trust_environment(binary: Path, ca: Path, directory: Path) -> dict[str, str]:
+    """Point every OpenSSL and curl trust variable at our CA plus the public roots.
+
+    Parameters
+    ----------
+    binary : Path
+        Path to the shipped ``RobloxPlayer`` executable.
+    ca : Path
+        PEM file of the probe certificate authority.
+    directory : Path
+        Working directory for the merged bundle and hashed cert directory.
+
+    Returns
+    -------
+    dict[str, str]
+        Environment overrides for the launch.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    bundle = binary.parents[2] / 'Contents/Resources/ssl/cacert.pem'
+    upstream = bundle.read_text(encoding='utf-8', errors='replace') if bundle.exists() else ''
+    ca_pem = ca.read_text(encoding='utf-8')
+    merged = directory / 'ca-bundle.pem'
+    merged.write_text(upstream + '\n' + ca_pem, encoding='utf-8')
+    hashed = directory / 'certs'
+    hashed.mkdir(parents=True, exist_ok=True)
+    hash_name = _openssl_subject_hash(ca_pem)
+    (hashed / f'{hash_name}.0').write_text(ca_pem, encoding='utf-8')
+    (hashed / 'cert.pem').write_text(ca_pem, encoding='utf-8')
+    return {
+        'SSL_CERT_FILE': str(merged),
+        'SSL_CERT_DIR': str(hashed),
+        'CURL_CA_BUNDLE': str(merged),
+        'CURL_CA_PATH': str(hashed),
+    }
+
+
 def openssl_trust_environment(ca: Path, directory: Path) -> dict[str, str]:
     """Return OpenSSL's documented default-store overrides, pointed at our CA.
 
@@ -1469,6 +1505,9 @@ async def run_variant(
     env_store: bool = False,
     seed_resource_ca: bool = False,
     seed_cert_paths: bool = False,
+    seed_startup_settings: bool = False,
+    curl_ca: bool = False,
+    trust_keychain: bool = False,
     keylog: bool = False,
     patch_cache: bool = False,
     cache_prototype: bool = False,
@@ -1505,6 +1544,13 @@ async def run_variant(
             record(f'[{name}] Resources CA store: {add_ca_to_resource_store(binary, ca_path)}')
         if seed_cert_paths:
             record(f'[{name}] CA paths: {seed_trust_store_paths(binary, ca_path)}')
+        if seed_startup_settings:
+            record(f'[{name}] startup settings: {seed_local_settings(binary, enabled=True)}')
+        if trust_keychain:
+            record(f'[{name}] keychain: {trust_ca(ca_path) or "CA trusted"}')
+        if curl_ca:
+            extra_env.update(curl_trust_environment(binary, ca_path, output / f'curlca-{name}'))
+            record(f'[{name}] curl trust: {json.dumps(extra_env)}')
         if env_store:
             extra_env = openssl_trust_environment(ca_path, output / f'envstore-{name}')
             record(f'[{name}] environment: {json.dumps(extra_env)}')
@@ -1589,6 +1635,8 @@ async def run_variant(
         restore_flag_caches(patched_caches)
         if seed_cert_paths:
             restore_trust_store_paths(binary)
+        if seed_startup_settings:
+            seed_local_settings(binary, enabled=False)
 
     logs = collect_new(LOG_ROOT, logs_before, output / 'logs', name)
     crashes = collect_new(CRASH_ROOT, crashes_before, output / 'logs', name)
@@ -1760,6 +1808,48 @@ async def _run(output: Path) -> int:
         # cache and put our CA in the file store the switch selects
         # Every trust-store path the binary could resolve, seeded with our CA,
         # while the settings hosts stay tunnelled so the boot reaches assets
+        # The three local channels, each with the settings hosts tunnelled so
+        # the boot reaches assets: bundle settings JSON, curl trust variables,
+        # and the system keychain
+        (
+            'cold+settingstunnel+localsettings',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'seed_startup_settings': True,
+                'exclude_hosts': (
+                    'clientsettingscdn.roblox.com',
+                    'ecsv2.roblox.com',
+                ),
+            },
+        ),
+        (
+            'cold+settingstunnel+curlca',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'curl_ca': True,
+                'exclude_hosts': (
+                    'clientsettingscdn.roblox.com',
+                    'ecsv2.roblox.com',
+                ),
+            },
+        ),
+        (
+            'cold+settingstunnel+keychain',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'trust_keychain': True,
+                'exclude_hosts': (
+                    'clientsettingscdn.roblox.com',
+                    'ecsv2.roblox.com',
+                ),
+            },
+        ),
         (
             'cold+settingstunnel+allpaths',
             {
