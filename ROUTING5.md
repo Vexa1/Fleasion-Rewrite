@@ -435,3 +435,72 @@ That is the answer to the original question: the certificate-store switch does
 not rescue interception, because the switch itself is delivered on the very
 fetch that interception breaks. A passthrough window is what lets the Player
 get far enough to run at all, and re-arming afterwards keeps it alive.
+
+### 12.7 The startup-settings attempt, and the connection evidence
+
+Run 14 (`dec458a`) added `cold+settings`: the harness installs its CA into
+`/Library/Keychains/System.keychain` (`sudo security add-trusted-cert -d -r
+trustRoot`, reported as `CA trusted`), writes `DFFlagHttpUseEmbeddedCaCerts:
+false` into both
+`Contents/Resources/ClientSettings/ClientAppSettings.json` and
+`Contents/MacOS/ClientSettings/ClientAppSettings.json` (reported as `written`),
+and then intercepts from the first byte. Result, 1.45 s into the launch:
+
+```text
+[FLog::Error] fetch flag exception: HttpError: TlsVerificationFail
+[FLog::Error] fetch flag exception: HttpError: TlsVerificationFail
+```
+
+A 12-line log, same as `cold`. So on this build the startup settings file did not
+move the Player onto the system store: either this Player does not read those
+paths, or the flag is read but the served chain is still rejected for another
+reason. That experiment is a negative result, not a conclusion about which.
+
+Run 15 (`cb387e8`), with the accepted-connection record fixed, settles what the
+tunnels carry. These are the first bytes the proxy received, verbatim:
+
+```text
+[cold] connections accepted by the proxy: 19
+[cold] tunnel from 127.0.0.1:49288: 123 bytes: 'CONNECT clientsettingscdn.roblox.com:443 HTTP/1.1 Host: clientsettingscdn.roblox.com:443 Proxy-Connection: Keep-Alive'
+[cold] tunnel from 127.0.0.1:49280: 119 bytes: 'CONNECT accountsettings.roblox.com:443 HTTP/1.1 Host: accountsettings.roblox.com:443 Proxy-Connection: Keep-Alive'
+[cold] tunnel from 127.0.0.1:49281: 97 bytes: 'CONNECT apis.roblox.com:443 HTTP/1.1 Host: apis.roblox.com:443 Proxy-Connection: Keep-Alive'
+[cold] tunnel from 127.0.0.1:49286: 99 bytes: 'CONNECT users.roblox.com:443 HTTP/1.1 Host: users.roblox.com:443 Proxy-Connection: Keep-Alive'
+[cold] tunnel from 127.0.0.1:49285: 101 bytes: 'CONNECT locale.roblox.com:443 HTTP/1.1 Host: locale.roblox.com:443 Proxy-Connection: Keep-Alive'
+```
+
+`[warmup] connections accepted by the proxy: 77`, the same hosts plus the
+asset/CDN traffic that follows a successful settings fetch. So the earlier
+"zero-byte connections" reading was a measurement artefact twice over: first the
+harness blocked the proxy's event loop, then it copied an empty record list. What
+the Player actually does is send a normal `CONNECT` per host and then a TLS
+handshake; under interception that handshake is where it stops, with
+`TlsVerificationFail`, and no HTTP request is ever sent.
+
+The same run also produced the control that was missing until now: `baseline`
+(no proxy at all) ran 35 s and wrote **276 lines**, reaching the renderer on the
+runner's own session. The runner is therefore a valid environment for this
+experiment: with no proxy the shipping Player runs to its UI, with interception
+it stops at `TlsVerificationFail`, and with a passthrough window it runs just as
+far as the control.
+
+| Variant | Accepted CONNECTs | Player log | Outside a proxy |
+| --- | --- | --- | --- |
+| `baseline` | n/a (proxy off) | 276 lines | runs the renderer |
+| `cold` | 19 | 12 lines | stops at `TlsVerificationFail` |
+| `warmup` | 77 | 277 lines | runs the renderer through the tunnel |
+| `cold+settings` | 19 | 12 lines | still `TlsVerificationFail` |
+
+### 12.8 Where this leaves the original question
+
+- The Player is not killed at ~5 s by the runner, by code signing, by quarantine
+  or by the missing GUI: it reaches `applicationDidFinishLaunching` every time
+  and, without interception, its renderer.
+- What kills the intercepted session is TLS verification of our leaf on
+  `clientsettingscdn.roblox.com`, named by Roblox as `TlsVerificationFail`, and
+  repeated for `content`/`assetdelivery` traffic once those are reached.
+- The trust-store flag cannot be delivered by the response that needs it, and
+  this build did not pick it up from the startup settings files in the staged
+  bundle. That is the open thread: the next discriminator is whether the Player
+  reads `ClientAppSettings.json` at all on the runner (log
+  `[FLog::ClientSettings] LoadClientSettingsFromLocal`), before trying any other
+  flag name.
