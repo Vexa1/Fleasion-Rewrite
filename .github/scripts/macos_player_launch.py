@@ -657,6 +657,145 @@ def restore_resource_ca(binary: Path) -> None:
         target.unlink(missing_ok=True)
 
 
+COMPILED_CERT_FILE = '/_work/openssl/openssl/tmp/macos/x86_64/ssl/cert.pem'
+COMPILED_CERT_DIR = '/_work/openssl/openssl/tmp/macos/x86_64/ssl/certs'
+
+
+def _openssl_subject_hash(ca_pem: str) -> str:
+    """Return the directory hash OpenSSL stores this subject under.
+
+    Parameters
+    ----------
+    ca_pem : str
+        PEM text of the certificate authority.
+
+    Returns
+    -------
+    str
+        Eight lowercase hexadecimal digits.
+    """
+    from cryptography import x509  # ruff: ignore[import-outside-top-level]
+
+    certificate = x509.load_pem_x509_certificate(ca_pem.encode())
+    # OpenSSL names cert-directory entries by SHA1 of the subject
+    digest = hashlib.sha1(  # ruff: ignore[hashlib-insecure-hash-function]
+        certificate.subject.public_bytes()
+    ).digest()[:4]
+    return f'{int.from_bytes(digest, "little"):08x}'
+
+
+def _write_ca_file(target: Path, ca_pem: str) -> str:
+    """Write the CA, appending a block when the target is Roblox's own bundle.
+
+    Parameters
+    ----------
+    target : Path
+        Candidate trust-store file.
+    ca_pem : str
+        PEM text of the certificate authority.
+
+    Returns
+    -------
+    str
+        What happened to this path, for the run log.
+    """
+    try:
+        text = _bundle_text(target, ca_pem)
+        if text is None:
+            return f'{target} (already present)'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding='utf-8')
+    except OSError as exc:
+        return f'{target} FAILED: {exc}'
+    return f'{target} ({len(text)} B)'
+
+
+def _bundle_text(target: Path, ca_pem: str) -> str | None:
+    """Return the text to write, or nothing when Roblox's bundle already has it.
+
+    Parameters
+    ----------
+    target : Path
+        Candidate trust-store file.
+    ca_pem : str
+        PEM text of the certificate authority.
+
+    Returns
+    -------
+    str | None
+        Combined bundle text, or ``None`` when the CA block is already there.
+    """
+    if not (target.name == 'cacert.pem' and target.exists()):
+        return ca_pem
+    existing = target.read_text(encoding='utf-8', errors='replace')
+    if ca_pem in existing:
+        return None
+    return existing + '\n' + ca_pem
+
+
+def seed_trust_store_paths(binary: Path, ca: Path) -> str:
+    """Write our CA to every trust-store path this build could resolve.
+
+    The binary names ``Resources``/``ssl``/``cacert.pem`` for its own lookup and
+    carries OpenSSL's build-time default store paths, so one launch can settle
+    which of them the HTTP stack reads by seeding all of them at once.
+
+    Parameters
+    ----------
+    binary : Path
+        Path to the shipped ``RobloxPlayer`` executable.
+    ca : Path
+        PEM file of the probe certificate authority.
+
+    Returns
+    -------
+    str
+        One ``path (state)`` entry per candidate, joined by semicolons.
+    """
+    ca_pem = ca.read_text(encoding='utf-8')
+    resources = binary.parents[2] / 'Contents/Resources'
+    hash_name = _openssl_subject_hash(ca_pem)
+    targets: list[Path] = [
+        resources / 'ssl/cacert.pem',
+        resources / 'cacert.pem',
+        resources / 'ssl/certs/cert.pem',
+        resources / f'ssl/certs/{hash_name}.0',
+        Path.home() / COMPILED_CERT_FILE.lstrip('/'),
+        Path.home() / COMPILED_CERT_DIR.lstrip('/') / f'{hash_name}.0',
+        Path(COMPILED_CERT_FILE),
+        Path(COMPILED_CERT_DIR) / f'{hash_name}.0',
+    ]
+    return '; '.join(_write_ca_file(target, ca_pem) for target in targets)
+
+
+def restore_trust_store_paths(binary: Path) -> None:
+    """Undo the trust-store writes this probe created.
+
+    Parameters
+    ----------
+    binary : Path
+        Path to the shipped ``RobloxPlayer`` executable.
+    """
+    restore_bundle_ca(binary)
+    resources = binary.parents[2] / 'Contents/Resources'
+    for target in (
+        resources / 'cacert.pem',
+        resources / 'ssl/certs/cert.pem',
+    ):
+        target.unlink(missing_ok=True)
+    for directory in (
+        resources / 'ssl/certs',
+        Path.home() / COMPILED_CERT_DIR.lstrip('/'),
+        Path(COMPILED_CERT_DIR),
+    ):
+        shutil.rmtree(directory, ignore_errors=True)
+    for the_file in (
+        Path.home() / COMPILED_CERT_FILE.lstrip('/'),
+        Path(COMPILED_CERT_FILE),
+    ):
+        the_file.unlink(missing_ok=True)
+
+
 def openssl_trust_environment(ca: Path, directory: Path) -> dict[str, str]:
     """Return OpenSSL's documented default-store overrides, pointed at our CA.
 
@@ -1329,6 +1468,7 @@ async def run_variant(
     empty_bundle_store: bool = False,
     env_store: bool = False,
     seed_resource_ca: bool = False,
+    seed_cert_paths: bool = False,
     keylog: bool = False,
     patch_cache: bool = False,
     cache_prototype: bool = False,
@@ -1363,6 +1503,8 @@ async def run_variant(
             record(f'[{name}] bundle CA store: {empty_bundle_ca(binary)}')
         if seed_resource_ca:
             record(f'[{name}] Resources CA store: {add_ca_to_resource_store(binary, ca_path)}')
+        if seed_cert_paths:
+            record(f'[{name}] CA paths: {seed_trust_store_paths(binary, ca_path)}')
         if env_store:
             extra_env = openssl_trust_environment(ca_path, output / f'envstore-{name}')
             record(f'[{name}] environment: {json.dumps(extra_env)}')
@@ -1445,6 +1587,8 @@ async def run_variant(
         if seed_resource_ca:
             restore_resource_ca(binary)
         restore_flag_caches(patched_caches)
+        if seed_cert_paths:
+            restore_trust_store_paths(binary)
 
     logs = collect_new(LOG_ROOT, logs_before, output / 'logs', name)
     crashes = collect_new(CRASH_ROOT, crashes_before, output / 'logs', name)
@@ -1614,6 +1758,21 @@ async def _run(output: Path) -> int:
         # The settings hosts answer, so the boot reaches its cache read at ~1.5 s
         # and only asks for assets at ~4 s: flip the trust-store switch in that
         # cache and put our CA in the file store the switch selects
+        # Every trust-store path the binary could resolve, seeded with our CA,
+        # while the settings hosts stay tunnelled so the boot reaches assets
+        (
+            'cold+settingstunnel+allpaths',
+            {
+                'intercept': True,
+                'exclude_warmup': False,
+                'force_flag': True,
+                'seed_cert_paths': True,
+                'exclude_hosts': (
+                    'clientsettingscdn.roblox.com',
+                    'ecsv2.roblox.com',
+                ),
+            },
+        ),
         (
             'cold+settingstunnel+cache',
             {

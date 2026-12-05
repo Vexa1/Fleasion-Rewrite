@@ -49,7 +49,7 @@ jobs:
           PLAYER_OUTPUT: player-output
           # The first Player launch on a fresh runner never dials Roblox, so the
           # primer run comes first and the third launch is the measured one
-          PLAYER_VARIANTS: 'warmup*2,cold+settingstunnel+cache'
+          PLAYER_VARIANTS: 'warmup*2,cold+settingstunnel+allpaths'
         run: |
           set -euo pipefail
           uv run python .github/scripts/macos_player_launch.py
