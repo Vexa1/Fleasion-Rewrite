@@ -285,3 +285,91 @@ What this settles:
 
 Still Mac-only: launching `RobloxPlayer` itself, which needs a logged-in GUI
 session and an account. That is the one remaining hand-off in §10.
+
+## 12. The shipping Player, launched on the runner (runs 6-10)
+
+The hand-off in §10 is done: the workflow now launches
+`RobloxPlayer.app/Contents/MacOS/RobloxPlayer` itself on `macos-latest`
+(`macos-26-arm64`, macOS 26.7.2) under four variants, and uploads Roblox's own
+`~/Library/Logs/Roblox` files, any `DiagnosticReports` entry, and the exit
+status or signal for each attempt (`.github/scripts/macos_player_launch.py`,
+artifact `player-output/`).
+
+### 12.1 What went wrong first, and what it taught
+
+| Run | Launch step | Result |
+| --- | --- | --- |
+| 6 (`4f12900`) | 15 s, all four variants | `PermissionError: [Errno 13] Permission denied` on the Player binary |
+| 7 (`34ecc04`) | as above | same `EACCES`, before Roblox ran at all |
+| 8 (`215af14`) | 98 s | four real launches, 20 s each, killed by our SIGTERM |
+
+The first two failures were our own staging bug, not Roblox: `zipfile.extractall`
+does not restore the execute bit (or symlinks) from the Mach-O bundle. Unpacking
+with `ditto -x -k`, clearing quarantine and restoring `0o777` fixed it, and the
+harness now records `codesign --verify --deep --strict` (which passes: the
+extracted bundle is still `Developer ID Application: Roblox Corporation
+(2CFABCH843)`).
+
+So the answer to §10's open question is: **the Player does start on a GitHub
+macOS runner.** It reaches `applicationDidFinishLaunching`, creates its own
+Roblox log, spawns `RobloxCrashHandler`, and stays alive for the whole window.
+
+### 12.2 What Roblox's own log says (runs 8-9, all armed variants)
+
+`0.749.0.7491426_..._Player_<id>_last.log`, seven lines, complete:
+
+```text
+[FLog::Output] All use of Roblox services must comply with Roblox's Terms of Use, ...
+2026-12-05T11:33:09.169Z,1.169040,aaa9e40,6 [FLog::Output] (AppDelegate) applicationDidFinishLaunching
+... [FLog::UpdateController] UpdateController: versionQueryUrl: https://clientsettingscdn.roblox.com/v2/client-version/MacPlayer
+... [FLog::UpdateController] MacUpdateController: updaterFullPath: .../RobloxPlayerInstaller.app/Contents/MacOS/RobloxPlayerInstaller
+... [FLog::Output] settingsUrl: https://clientsettingscdn.roblox.com/v2/settings-compressed/application/MacDesktopClient/a2efd575....dcz
+... [FLog::UpdateController] Update check thread started
+... [FLog::UpdateController] Checking if updater exists at .../RobloxPlayerInstaller. Returning 1
+```
+
+Then nothing for the remaining 19-29 s, and no `DiagnosticReports` entry in any
+variant. This is not the ~5 s crash from the user's Mac: on the runner the
+process neither crashes nor exits, it stops logging immediately after starting
+its first settings/version fetch.
+
+### 12.3 The network evidence (run 10, `2364d05`)
+
+Two things had to be fixed before the network question could even be asked:
+
+- the proxy was being set on the **first** service `networksetup` lists, which is
+  not necessarily the one carrying traffic; it is now applied to every service
+  and read back with `scutil --proxy`, which shows `HTTPSEnable : 1`,
+  `HTTPSProxy : 127.0.0.1`, `HTTPSPort : <our port>`;
+- the harness now samples `lsof -nP -a -p <pid> -i` at 3/8/15/29 s, so "never
+  dialled" is distinguishable from "dialled and abandoned".
+
+With that in place, per variant (30 s window, `expired=True`, `returncode=-15`,
+`signal=15` — our SIGTERM, not Roblox exiting):
+
+| Variant | Effective system proxy | Sockets the Player holds | Roblox log |
+| --- | --- | --- | --- |
+| `baseline` (no proxy) | `HTTPEnable : 0 HTTPSEnable : 0` | none at 3/8/15/29 s | none written in the window |
+| `cold` (intercept) | on, our port | 5 `ESTABLISHED` to the proxy at 15 s and 29 s | 7 lines, stalls at the version check |
+| `warmup` (tunnel) | on, our port | 5 `ESTABLISHED` at 3/8/15/29 s | 7 lines, same stall |
+| `warmup+flag` | on, our port | as `warmup` | 7 lines, same stall |
+
+`baseline` never opens a socket at all, so on a runner with no logged-in user the
+Player has nothing to fetch and writes no Player log; the moment a proxy is
+configured it dials it, keeps the tunnels open for the whole window, and still
+logs no completed request.
+
+### 12.4 What this changes about the investigation
+
+- The "~5 s crash" is not reproducible on the runner; what is reproducible is a
+  Player that launches, arms its update/settings fetch, and then holds idle
+  tunnels. Any hypothesis that requires a native crash needs the user's own
+  `DiagnosticReports` entry (§1), not this runner.
+- The certificate store is still unobservable: the Player never gets far enough
+  to validate the intercepted hosts, because it never sends a request on the
+  connections it opens. Fixing `DFFlagHttpUseEmbeddedCaCerts` in the response
+  cannot matter until a request reaches the proxy.
+- The remaining question is narrow and answerable with the same harness: does
+  the Player send any bytes on those five tunnels (and if not, is it waiting on
+  something a runner cannot provide, such as a window server or a signed-in
+  session)?
