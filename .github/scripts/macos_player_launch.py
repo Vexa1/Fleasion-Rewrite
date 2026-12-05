@@ -320,12 +320,48 @@ def install_proxy_probe(records: list[dict[str, object]]) -> None:
             if len(text) < 300:
                 entry['first'] = text + data.decode('utf-8', 'replace')
 
+        TLS_OUTCOMES.append(entry)
+        TLS_BY_WRITER[id(writer)] = entry
         try:
             await original(self, Tee(reader, sink), writer)
         finally:
             entry['closed'] = True
 
     FleasionProxy._handle_client = counting  # ruff: ignore[private-member-access]
+    install_tls_outcome_probe()
+
+
+def install_tls_outcome_probe() -> None:
+    """Record how the interception handshake and the first request ended.
+
+    A connection that never sends a request looks identical to one whose TLS
+    handshake completed from the outside, so both steps are reported per writer.
+    """
+    original_start_tls = asyncio.StreamWriter.start_tls
+    original_session = FleasionProxy._run_http_session_safely  # ruff: ignore[private-member-access]
+
+    async def upgraded(self: asyncio.StreamWriter, *args: Any, **kwargs: Any) -> Any:
+        entry = TLS_BY_WRITER.get(id(self))
+        try:
+            result = await original_start_tls(self, *args, **kwargs)
+        except BaseException as exc:
+            if entry is not None:
+                entry['tls'] = f'{type(exc).__name__}: {exc}'
+            raise
+        if entry is not None:
+            entry['tls'] = 'ok'
+        return result
+
+    async def session(self: Any, first: Any, reader: Any, writer: Any, host: str, **kwargs: Any) -> Any:
+        entry = TLS_BY_WRITER.get(id(writer))
+        if entry is not None:
+            entry['host'] = host
+            entry['request'] = str(getattr(first, 'first_line', b'')[:200])
+            entry['request_count'] = int(entry.get('request_count', 0)) + 1  # type: ignore[arg-type]
+        return await original_session(self, first, reader, writer, host, **kwargs)
+
+    asyncio.StreamWriter.start_tls = upgraded  # type: ignore[method-assign]
+    FleasionProxy._run_http_session_safely = session  # ruff: ignore[private-member-access]
 
 
 def trust_ca(ca: Path) -> str:
@@ -443,6 +479,9 @@ async def build_proxy(
 def report_player_lines(files: Iterable[Path]) -> None:
     """Print Roblox's own log bodies and highlight the lines that matter."""
     for path in files:
+        if 'CrashHandler' in path.name:
+            # Reported on its own so its lines are not buried in a body dump
+            continue
         if not path.name.endswith('.log') and '.ips' not in path.name:
             continue
         try:
@@ -466,6 +505,93 @@ def report_player_lines(files: Iterable[Path]) -> None:
         record(f'  settings-load lines: {len(settings)}')
         for line in settings[:25]:
             record(f'  S {line}')
+
+
+CRASH_HANDLER_BOILERPLATE = (
+    'All use of Roblox services',
+    'Handler executable command line',
+    'Running the crashpad handler main function',
+    'RobloxChannel has been set',
+)
+
+
+def report_crash_handler_lines(name: str, files: Iterable[Path]) -> None:
+    """Print the crash handler's own lines, without the crashpad boilerplate."""
+    for path in files:
+        if 'CrashHandler' not in path.name:
+            continue
+        try:
+            lines = path.read_text(errors='replace').splitlines()
+        except OSError as exc:
+            record(f'[{name}] crash handler {path.name}: unreadable ({exc})')
+            continue
+        record(f'[{name}] crash handler {path.name}: {len(lines)} lines')
+        for line in lines:
+            if any(token in line for token in CRASH_HANDLER_BOILERPLATE):
+                continue
+            record(f'[{name}]   ch: {line[:300]}')
+
+
+def report_tls_outcomes(name: str, entries: Iterable[dict[str, object]], output: Path) -> None:
+    """Summarise per host how each accepted connection's TLS and request ended."""
+    grouped: dict[str, dict[str, object]] = {}
+    rows: list[dict[str, object]] = []
+    for entry in entries:
+        first = ' '.join(str(entry.get('first', '')).split())
+        host = str(entry.get('host') or '')
+        if not host and first.startswith('CONNECT '):
+            host = first.split(' ')[1].rsplit(':', 1)[0]
+        host = host or '?'
+        group = grouped.setdefault(
+            host,
+            {'connects': 0, 'tls_ok': 0, 'tls_failed': 0, 'requests': 0, 'errors': [], 'request_lines': []},
+        )
+        group['connects'] = int(group['connects']) + 1  # type: ignore[arg-type]
+        tls = str(entry.get('tls') or '')
+        if tls == 'ok':
+            group['tls_ok'] = int(group['tls_ok']) + 1  # type: ignore[arg-type]
+        elif tls:
+            group['tls_failed'] = int(group['tls_failed']) + 1  # type: ignore[arg-type]
+            errors = group['errors']
+            if isinstance(errors, list) and tls not in errors and len(errors) < 3:
+                errors.append(tls)
+        count = int(entry.get('request_count', 0))  # type: ignore[arg-type]
+        if count:
+            group['requests'] = int(group['requests']) + count  # type: ignore[arg-type]
+            line = str(entry.get('request', ''))
+            lines_ = group['request_lines']
+            if isinstance(lines_, list) and line and line not in lines_ and len(lines_) < 3:
+                lines_.append(line)
+        rows.append(
+            {
+                'host': host,
+                'peer': entry.get('peer'),
+                'bytes': entry.get('bytes'),
+                'tls': tls,
+                'request': entry.get('request'),
+            }
+        )
+    if not grouped:
+        record(f'[{name}] host outcomes: no connections reached the proxy')
+        return
+    for host in sorted(grouped):
+        group = grouped[host]
+        errors = group['errors'] if isinstance(group['errors'], list) else []
+        request_lines = group['request_lines'] if isinstance(group['request_lines'], list) else []
+        detail = f' ({errors[0][:160]})' if errors else ''
+        record(
+            f'[{name}] host {host}: {group["connects"]} connect(s), '
+            f'{group["tls_ok"]} TLS completed, {group["tls_failed"]} TLS failed, '
+            f'{group["requests"]} request(s){detail}'
+        )
+        for line in request_lines:
+            record(f'[{name}]   request: {line!r}')
+    try:
+        (output / f'{name}-tls-outcomes.json').write_text(
+            json.dumps(rows, indent=2) + '\n', encoding='utf-8'
+        )
+    except OSError as exc:
+        record(f'[{name}] host outcomes not written: {exc}')
 
 
 async def run_variant(
@@ -508,6 +634,7 @@ async def run_variant(
         if setting:
             record(f'[{name}] system proxy: {setting[:600]}')
     tunnel_start = len(PROBE_RECORDS)
+    tls_start = len(TLS_OUTCOMES)
     try:
         # The launch has to leave this thread: the proxy is an asyncio server on this
         # loop, and blocking here means it never accepts the Player's connections
@@ -539,6 +666,7 @@ async def run_variant(
         f'expired={outcome.get("expired")} returncode={outcome.get("returncode")} '
         f'signal={outcome.get("signal")}'
     )
+    report_crash_handler_lines(name, logs)
     for tunnel in tunnels:
         flat = ' '.join(str(tunnel.get('first', '')).split())
         record(
@@ -555,6 +683,7 @@ async def run_variant(
         record(f'[{name}] process output tail:')
         for line in str(outcome['output']).splitlines()[-15:]:
             record(f'    {line[:200]}')
+    report_tls_outcomes(name, TLS_OUTCOMES[tls_start:], output)
     report_player_lines(logs)
     return {
         'name': name,
@@ -565,6 +694,8 @@ async def run_variant(
 
 
 PROBE_RECORDS: list[dict[str, object]] = []
+TLS_OUTCOMES: list[dict[str, object]] = []
+TLS_BY_WRITER: dict[int, dict[str, object]] = {}
 
 
 def main() -> int:
