@@ -74,8 +74,10 @@ SETTINGS_TOKENS = (
     'flag_cache',
 )
 # The plaintext cache prototype fetches one public asset through the tunnel and
-# serves it back with no TLS anywhere in the path (ROUTING5 section 17)
-CACHE_ASSET_IDS = ('1818', '1')
+# serves it back with no TLS anywhere in the path (ROUTING5 section 17).  Asset
+# delivery itself refused anonymous requests (409), while the thumbnail route
+# answers and hands back a CDN URL, so the same two-step the Player uses is used
+CACHE_ASSET_IDS = ('1818', '1234')
 CACHE_ASSET_TYPE = 1
 CACHE_MISS_ID = '999999999999'
 # A chain the anchor store accepted can still be refused by a pin or by
@@ -930,6 +932,24 @@ def fetch_through_tunnel(proxy_port: int, url: str) -> bytes:
         return response.read()
 
 
+def fetch_asset_through_tunnel(proxy_port: int, asset_id: str) -> tuple[bytes, str]:
+    """Return the image Roblox serves for one asset id, fetched through tunnels only.
+
+    ``thumbnails.roblox.com`` answers anonymously and names a CDN URL, which is the
+    same two-step the Player performs.  Both requests go through the proxy's tunnel
+    path, so no certificate of ours is presented anywhere.
+    """
+    meta_url = f'https://thumbnails.roblox.com/v1/assets?assetIds={asset_id}&size=150x150&format=Png'
+    meta = json.loads(fetch_through_tunnel(proxy_port, meta_url))
+    entries = meta.get('data') if isinstance(meta, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        image_url = entry.get('imageUrl') if isinstance(entry, dict) else None
+        if isinstance(image_url, str) and image_url:
+            return fetch_through_tunnel(proxy_port, image_url), image_url
+    msg = f'no imageUrl for asset {asset_id}'
+    raise ValueError(msg)
+
+
 def fetch_plain(url: str) -> tuple[int, bytes, dict[str, str]]:
     """Fetch over plain HTTP with no proxy and no certificate in the path."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -955,16 +975,17 @@ async def run_cache_prototype(proxy_port: int, output: Path) -> dict[str, object
     source_url = ''
     failure = ''
     for candidate in CACHE_ASSET_IDS:
-        url = f'https://assetdelivery.roblox.com/v1/asset/?id={candidate}'
         try:
-            body = await asyncio.to_thread(fetch_through_tunnel, proxy_port, url)
+            body, image_url = await asyncio.to_thread(
+                fetch_asset_through_tunnel, proxy_port, candidate
+            )
         except (OSError, urllib.error.URLError, ValueError) as exc:
             failure = f'{type(exc).__name__}: {exc}'
             continue
         if not body:
             failure = 'empty body'
             continue
-        delivered, asset_id, source_url = body, candidate, url
+        delivered, asset_id, source_url = body, candidate, image_url
         break
     result: dict[str, object] = {
         'asset_id': asset_id,
@@ -979,7 +1000,10 @@ async def run_cache_prototype(proxy_port: int, output: Path) -> dict[str, object
         )
         return result
     digest = hashlib.sha256(delivered).hexdigest()
-    record(f'[cache] tunnel delivered {len(delivered)} B for asset {asset_id} sha256={digest[:16]}')
+    record(
+        f'[cache] tunnel delivered {len(delivered)} B for asset {asset_id} '
+        f'from {source_url} sha256={digest[:16]}'
+    )
     cache.store_raw_asset(asset_id, CACHE_ASSET_TYPE, delivered)
     stored = cache.get_raw_asset(asset_id, CACHE_ASSET_TYPE) or b''
     record(f'[cache] cache stored {len(stored)} B byte-identical: {stored == delivered}')
