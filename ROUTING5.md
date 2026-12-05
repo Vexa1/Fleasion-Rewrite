@@ -1177,3 +1177,78 @@ arriving is the route open; an invalid-signature line is the route closed becaus
 the cache is server-signed; no cache read at all means the path is not the one
 the Player uses (the variant logs where it looked). `tests/test_macos_flag_cache.py`
 pins the parser, the patch and the untouched unparsed file.
+
+## 21. Measured: the key log is off, the cache is signed and read late, and a settings tunnel restores boot
+
+Three runs on `cac3f54`, `88e65ed` and `ecdc241` (`macOS flag cache probe`, jobs
+`145852006343`, `145855761328`, `145857425879`) close two channels and open one
+configuration.
+
+### 21.1 `SSLKEYLOGFILE` does nothing
+
+`tunnel+keylog` set the variable and tunnelled 69 connections:
+
+```
+[tunnel+keylog] keylog: SSLKEYLOGFILE=player-output/keys-tunnel+keylog.log
+[tunnel+keylog] keylog: no file at player-output/keys-tunnel+keylog.log
+```
+
+The string is in libcurl's table but this build never installs the key-log
+callback, so the tunnel cannot be read with logged secrets. No certificate
+verification logic was touched.
+
+### 21.2 The cache format, and why it cannot help the first fetch
+
+The file is `u32 signatureSize` (88, little-endian), an 88-character base64
+signature, `u8 compression` (`1`), then a **zstd**-compressed JSON document:
+
+```
+[cold+flagcache] flag cache: flag_cache.dat: little-endian, signature 88 B 5a564a31...,
+compression 1, zstd payload at +0, 26474 settings; DFFlagHttpUseEmbeddedCaCerts=False,
+381837 B payload, 381930 B file (was 427734)
+```
+
+The writer logs the same fields (`Wrote signatureSize: 88`, `Wrote compression
+type: 1`, `Compression complete ... ratio 3.60x`). The patch is real: 26,474
+settings, flag set, header preserved. It still does not move the cold launch,
+because the cache is consulted only once boot proceeds:
+
+- cold launch with a failing settings fetch: log stops at 1.25–1.33 s with
+  `fetch flag exception: HttpError: TlsVerificationFail` / `ConnectFail` and
+  `settings-load lines: 0`; no cache activity is logged at all, and no cache read
+  line appears even with a patched cache present.
+- with the settings hosts tunnelled, the same binary logs
+  `Tombstone 1 ... read from file` at **1.56 s**, writes the cache at 3.9 s, and
+  makes its first asset request at **4.09 s**.
+
+So the flag cache is written and read in the seconds *after* settings resolve; a
+player whose first fetch fails never reaches it.
+
+### 21.3 Tunnelling only the settings hosts restores the session
+
+`cold+settingstunnel` keeps `clientsettingscdn.roblox.com` and
+`ecsv2.roblox.com` on the tunnel for the whole launch and intercepts only the
+rest:
+
+```
+[cold+settingstunnel] settings-load lines: 11
+[cold+settingstunnel] duration=35.17s expired=True returncode=-9 signal=9
+[cold+settingstunnel] host assetdelivery.roblox.com [intercepted]: ... 0 request(s)
+[cold+settingstunnel] ... TlsVerificationFail ...
+```
+
+That is the first configuration in this campaign where the Player boots, loads
+settings, and keeps asking for assets for 34 s on the intercepted path instead of
+stalling at 1.3 s. It still cannot verify our leaf, so every asset request fails
+with `SSL certificate OpenSSL verify result: unable to get local issuer
+certificate (20)` and the request count stays at zero.
+
+`cold+settingstunnel+cache` (same, plus the patched cache and our CA in the file
+store) changes none of that: settings load, 35.26 s, three TLSv1.2 asset
+handshakes, **0 requests**, same OpenSSL error, and no cache-read line. The
+cache's trust-store switch therefore does not reach the asset connections.
+
+Practical consequence for a user on a Mac: keeping the two settings hosts
+tunnelled is what takes the session past the ~5 s freeze, because the freeze is
+the first settings fetch failing, not a native crash. Asset replacement still
+needs the compiled trust store satisfied.
