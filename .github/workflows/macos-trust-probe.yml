@@ -1,0 +1,66 @@
+name: macOS trust probe
+
+# Manual workflow: run the macOS-only trust investigation on a real Darwin host.
+# Nothing here touches a user machine: the probe uses a throwaway CA and its own
+# proxy instance against the public Roblox endpoints.
+on:
+  workflow_dispatch:
+    inputs:
+      run_full_tests:
+        description: 'Also run the whole macOS test suite'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Darwin trust probe
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the probing revision
+        uses: actions/checkout@v4
+
+      - name: Install the pinned Python
+        run: uv python install
+
+      - name: Cache Rust build for libfleasion
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: libfleasion
+
+      - name: Sync dependencies
+        run: uv sync --locked --group dev
+
+      - name: Run the Darwin trust and launcher tests
+        run: |
+          set -euo pipefail
+          uv run pytest -q \
+            tests/test_certificate_flags.py \
+            tests/test_macos_launch_warmup.py \
+            tests/test_macos_rosemary_launcher.py \
+            tests/test_macos_proxy_helper.py \
+            tests/test_proxy_server.py \
+            tests/test_tls_feature_parity.py
+
+      - name: Run the whole suite
+        if: ${{ inputs.run_full_tests }}
+        run: uv run pytest -q
+
+      - name: Probe certificate trust, delivery and the Player binary
+        env:
+          PROBE_OUTPUT: probe-output
+        run: |
+          set -euo pipefail
+          uv run python .github/scripts/macos_trust_probe.py
+
+      - name: Keep the probe report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-trust-probe
+          path: probe-output/
+          if-no-files-found: warn
