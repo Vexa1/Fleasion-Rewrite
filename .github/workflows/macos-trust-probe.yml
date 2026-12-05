@@ -41,7 +41,10 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          enable-cache: true
+          # No cache: its restore output is long enough to push the probe report
+          # out of the readable part of a truncated CI log
+          enable-cache: false
+          quiet: true
 
       - name: Install the pinned Python
         run: uv python install
@@ -52,7 +55,9 @@ jobs:
           workspaces: libfleasion
 
       - name: Sync dependencies
-        run: uv sync --locked --group dev
+        env:
+          UV_NO_PROGRESS: '1'
+        run: uv sync --locked --group dev -q
 
       # The probe runs first so its Darwin evidence lands even when a test fails
       - name: Probe certificate trust, delivery and the Player binary

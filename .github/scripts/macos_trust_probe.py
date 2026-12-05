@@ -312,15 +312,18 @@ def probe_player(report_dir: Path) -> None:
     record(f'file: {run(["file", str(binary)])}')
     record(f'codesign: {run(["codesign", "-dv", "--verbose=2", str(binary)])[:600]}')
 
+    data = binary.read_bytes()
     undefined = run(['nm', '-u', str(binary)])
     for symbol in ('SecTrust', 'SecPolicyCreateSSL', 'SSL_CTX_load_verify_locations'):
         record(f'nm -u {symbol}: {undefined.count(symbol)} reference(s)')
-    if 'SSL_CTX_load_verify_locations' not in undefined:
+    # A bundled BoringSSL defines the symbol instead of importing it, so accept
+    # either an undefined symbol or the literal name still present in the image
+    if 'SSL_CTX_load_verify_locations' not in undefined and not data.count(
+        b'SSL_CTX_load_verify_locations'
+    ):
         fail('Player no longer references SSL_CTX_load_verify_locations')
     if 'SecTrust' in undefined:
         record('note: this build does reference SecTrust; re-check the store argument')
-
-    data = binary.read_bytes()
     embedded = _pem_digests(data)
     record(f'certificates compiled into the binary: {len(embedded)}')
     bundle_pem = next(extracted.rglob('cacert.pem'), None)
