@@ -666,3 +666,83 @@ is running (our 30 s SIGTERM, `returncode=-15`, or SIGKILL after the tunnel
 variants ignore SIGTERM, `returncode=-9`), not because it caught a crash. The
 runner therefore has no native-crash evidence for the ~5 s exit the user saw on
 their own Mac; that log still has to come from that machine.
+
+## 15. Arming a single asset host after warmup: the asset answer
+
+Run 23 (`898d038`, green, job `145696571740`, 13 launches) does what section 14
+could not: it tunnels the whole boot, then terminates exactly one asset host while
+the Player is still running, drops that host's open tunnels so the next fetch has
+to reconnect, and retries the launch if the Player never dialled the host.
+
+The arming gesture was verified off the runner first: with the proxy in warmup
+mode a connection to `assetdelivery.roblox.com` is tunnelled (`tls: None`), and
+after `set_intercept_hosts` + `set_intercept_excluded_hosts` + `close_tunnels_for`
+the next connection to the same host is `mode: intercepted` with `tls: ok`, and
+the stale tunnel is dropped (`dropped 1 open tunnel(s)`).
+
+### 15.1 What each armed asset host did
+
+| Variant | Armed host | Connects | TLS completed | Requests | Player log |
+| --- | --- | --- | --- | --- | --- |
+| `warmup+arm-assetdelivery` | `assetdelivery.roblox.com` | 3 (from 4.8 s) | 2 | **0** | `TlsVerificationFail` ×2 at 4.57 s / 4.59 s |
+| `warmup+arm-sc0` | `sc0.rbxcdn.com` | 2 (from 11.9 s) | 2 | **0** | `TlsVerificationFail` at 12.95 s and 33.83 s |
+| `warmup+arm-fts`, `-fts-early`, `-fts-early#2`, `-fts-early#3` | `fts.rbxcdn.com` | 0 in all four launches | 0 | 0 | host never dialled |
+
+```text
+[warmup+arm-assetdelivery] armed window: 2 new connection(s) to the armed host(s)
+[warmup+arm-assetdelivery] host assetdelivery.roblox.com [intercepted]: 3 connect(s) from 4.8s, 2 TLS completed, 0 TLS failed, 0 request(s)
+[warmup+arm-assetdelivery] armed host exercised: True
+    ... error:11 message:HttpError: TlsVerificationFail url:{ "https://assetdelivery.r...
+[warmup+arm-sc0] host sc0.rbxcdn.com [intercepted]: 2 connect(s) from 11.9s, 2 TLS completed, 0 TLS failed, 0 request(s)
+[warmup+arm-sc0] armed host exercised: True
+    ... error:11 message:HttpError: TlsVerificationFail url:{ "https://sc0.rbxcdn.com/...
+```
+
+So the answer is **no**: no asset host completes a request through the proxy.
+Interception of an asset host is now exercised mid-session, the handshake
+completes on our side, the Player sends no request, and it logs
+`TlsVerificationFail` against that very URL. `assetdelivery` and `sc0.rbxcdn.com`
+behave exactly like `clientsettingscdn`: handshake, then nothing.
+
+### 15.2 Two harness defects, both fixed
+
+1. **The fts window could not fire by timing.** `fts` is fetched once at
+   ~3.6-10.6 s in the launches that fetch it at all, so a 5 s arm had nothing to
+   catch. Arming at 1.5 s fixed the clock but not the outcome: in run 23 the only
+   `fts` connection in the whole run is in `warmup` at 5.6 s (tunnelled), and all
+   four fts-armed launches never dialled it. Adding launch retries (`launches: 3`)
+   made that visible instead of silently reporting a miss.
+2. **"Exercised" was measured at the wrong instant.** Interception is decided when
+   the CONNECT line is read, not when the socket was accepted, so run 22 counted a
+   hit as a miss (`sc0 [intercepted]: 2 connect(s) ... armed window: 0`). The flag
+   now means "the proxy actually terminated a connection to the armed host", which
+   is what run 23 reports.
+
+### 15.3 Does the session last past ~5 s?
+
+| Variant | Wall time | Ended by |
+| --- | --- | --- |
+| `baseline` | 30.30 s | our SIGTERM (`signal=15`) |
+| `cold` | 30.05 s | our SIGTERM (`signal=15`) |
+| `warmup`, `warmup+flag` | 35.40 s, 35.21 s | our SIGKILL (`signal=9`) |
+| `warmup+arm*` (all four) | 35.19-35.48 s | our SIGKILL (`signal=9`) |
+
+Every variant outlives 5 s by more than a factor of six, and none of them exits on
+its own: the process is still running when the harness ends it. Arming one asset
+host does not shorten the session, and `cold` - interception from the first byte -
+also stays alive for 30 s. The ~5 s exit the user saw on their own Mac does not
+reproduce on the runner in any variant, so it is still unexplained, and it cannot
+be explained without that machine's Player log.
+
+### 15.4 What is still not answerable here
+
+- **Why the Player stops after the handshake.** We know it is not negotiation
+  (section 14.1), and now we know it happens for asset hosts too, but the runner
+  never shows the verification failure's detail; the Player only logs
+  `HttpError: TlsVerificationFail`.
+- **The ~5 s exit on the user's Mac.** Needs
+  `~/Library/Logs/Roblox/0.749.0.7491426_20261204T235106Z_Player_ce14b_last.log`
+  and any `DiagnosticReports` entry: neither is reachable from this workspace.
+- **A session that actually joins a game.** Without a signed-in account the Player
+  never loads a place, so "assets load through the proxy" can only be tested as
+  "the asset HTTP request completes", which is what these variants measure.
