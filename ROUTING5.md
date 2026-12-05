@@ -104,7 +104,9 @@ direct evidence of which CA file (if any) was loaded.
 
 ## 7. Variant implemented: launch warmup passthrough
 
-`FLEASION_MACOS_LAUNCH_WARMUP_SECONDS` (default unset/0 = current behaviour).
+`FLEASION_MACOS_LAUNCH_WARMUP_SECONDS` (default 30 s on a managed macOS
+launch; `0` restores cold interception; capped at 600 s; a malformed value falls
+back to the default rather than silently disabling the window).
 When set, a managed macOS launch arms `ProxyMaster.begin_macos_launch_warmup()`
 immediately before `launch_managed_process`. The window adds every
 `INTERCEPT_HOSTS` entry to the proxy's exclusion set, so CONNECTs for those hosts
@@ -145,11 +147,81 @@ way once the window ends. The durable options are therefore:
 3. find a way to make the Player read the file store at startup — the local
    `ClientAppSettings.json` allowlist question is still open.
 
-## 8. Fix shape, once step 1 or 4 identifies the cause
+## 8. Variant implemented: trust-store switch delivered in the response
 
-- If trust delivery: install the root in a domain `SecTrust` honours (or verify
-  and fail loudly before launch when the trust setting is not effective), and
-  keep the bundle patch as the second path.
-- If store selection: force the store that demonstrably contains our root, which
-  cannot be done through `ClientAppSettings.json` — it needs the settings
-  response, so the first fetch must already be trusted by another means.
+The Player selects its CA store from `DFFlagHttpUseEmbeddedCaCerts`, whose live
+upstream value is `True`. A managed macOS launch therefore now delivers
+`False` inside the ClientSettings document the proxy already rewrites, which is
+the only channel Roblox applies without an allowlist (ROUTING3 §2).
+
+Implementation:
+
+- `proxy/addons/custom_fflags.py`: `EMBEDDED_CA_FLAG` /
+  `EMBEDDED_CA_FLAG_VALUE`, `CustomFFlagModifier(force_ca_flag=...)`,
+  `forced_flags()`, `delivers_flags()`. The forced flag is applied **after** the
+  user's disabled-list filter, so a disabled entry cannot strip the switch and a
+  user-supplied `True` cannot override it.
+- `proxy/master.py`: passes `force_ca_flag=IS_MACOS`, so only a macOS proxy forces
+  the switch; every other platform keeps the upstream value.
+- `proxy/server.py`: the three delivery gates were `custom_fflag_modifier.is_enabled()`,
+  i.e. the switch was only delivered when the user had enabled custom FastFlags.
+  With FastFlags off (the default) the rewrite never ran. They now use
+  `delivers_flags()`.
+
+In-VM evidence, real proxy against the live CDN, `force_ca_flag=True`, custom
+FastFlags **disabled**:
+
+```
+WARMUP  peer: TLSv1.3 issuer='DigiCert Inc'
+WARMUP  status: HTTP/1.1 200 OK payload_bytes=1540346
+WARMUP  DFFlagHttpUseEmbeddedCaCerts = 'True' (tunnel: unmodified upstream document)
+ARMED   peer: TLSv1.2 issuer='Fleasion'
+ARMED   status: HTTP/1.1 200 OK payload_bytes=1540347
+ARMED   JSON parses, applicationSettings keys=26474
+ARMED   DFFlagHttpUseEmbeddedCaCerts = 'False'
+ARMED   delivered signature ok: True
+```
+
+The first three lines are the finding that decides the case: the tunnelled fetch
+that the warmup lets through returns Roblox's document **verbatim**, with the flag
+still `True`. Rewriting requires terminating TLS, and the warmup exists precisely
+because terminating TLS is what the Player rejects. Delivery is therefore correct
+(proven on the armed request: `False`, 26,474 settings intact, valid JSON) but it
+cannot bootstrap itself: Roblox never receives it during the one window in which
+it would be trusted. This closes ROUTING3 §3's chicken-and-egg question with a
+measurement rather than an assumption — response delivery alone is **not** enough,
+so the warmup window is the load-bearing part and is now on by default.
+
+Consequence for the 5-second mark: the first settings fetch is the one that kills
+the launch, and the tunnel now makes it succeed. Anything the Player fetches while
+the window is open also succeeds over the genuine chain; once the window closes,
+intercepted hosts fail again. A session that must keep loading assets for longer
+than the window needs the splice transport (`_use_splice_transport`, no CA at all)
+rather than a longer window.
+
+## 9. Campaign variants and their observations
+
+| # | Variant | Observation |
+|---|---------|-------------|
+| 1 | Cold interception (baseline, from the captured Fleasion log) | `HttpError: TlsVerificationFail` at 0.764 s and 0.769 s on `settings-compressed/application/MacDesktopClient`; `client-version` `Http status code: 0`; no Player crash report; process gone by ~5.2 s — a clean exit after the fatal settings fetch, not a crash |
+| 2 | TLS matrix, 14 variants (cipher suites, ALPN order, no ALPN, no SNI, single suite, session resumption) | Every variant still delivered the request; the only ways to reproduce "nothing arrived" were an untrusted CA, an SAN mismatch, or a client with a TLS 1.3 floor — i.e. the zero-byte CONNECTs were client trust rejection, not handshake negotiation |
+| 3 | CONNECT tunnel keep-alive | Second request on the same tunnel answered normally; EOF appeared only when the upstream closed, so the `ephemeralcounters` broken pipe follows the Player exiting, not an early proxy close |
+| 4 | Live wire probe of all 8 `INTERCEPT_HOSTS` | All serve the `intercept-default` leaf over TLS 1.2 with SANs covered and `HTTP/1.1 200 OK` when the client trusts our CA |
+| 5 | Player binary audit (0.749.0.7491426) | No `SecTrust*` / `SecPolicyCreateSSL` symbols; verifies via `SSL_CTX_load_verify_locations` + `X509_verify_cert`; 151 embedded `BEGIN CERTIFICATE` blocks identical to `Resources/ssl/cacert.pem` — keychain trust and bundle patches cannot affect the decision while the flag is `True` |
+| 6 | Warmup only (env-gated, 6 tests) | Tunnelled settings fetch: TLS 1.3, `DigiCert Inc`, `HTTP/1.1 200 OK`; same proxy armed: `VERIFY FAILED: unable to get local issuer certificate` — the Player's failure reproduced locally |
+| 7 | Warmup + response flag delivery (this change) | Armed request returns `DFFlagHttpUseEmbeddedCaCerts="False"` in valid JSON with 26,474 settings preserved; the tunnelled request returns the unmodified document with `"True"` |
+| 8 | Delivery with custom FastFlags disabled | Flag was **not** applied: the response gates used `is_enabled()`. Fixed by `delivers_flags()`; after the fix the same run reports `'False'` and `signature ok: True` |
+
+## 10. What is still needed on the Mac
+
+One launch is the only missing datum, and it cannot be produced on this host
+(`/Users`, `/Applications`, `~/Library`, `security`, `sw_vers` do not exist; the
+kernel is Linux 7.0.0-38-generic). Run:
+
+```
+FLEASION_MACOS_LAUNCH_WARMUP_SECONDS=30 open -a Fleasion
+```
+
+and in the fresh Player log check `RbxTransportTls` / `Loading trusted CA
+certificate from` for the store actually loaded, and that `TlsVerificationFail`
+no longer appears at ~0.8 s.

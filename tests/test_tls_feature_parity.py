@@ -570,6 +570,7 @@ def test_custom_flag_response_delivery_parity(tmp_path: Path, protocol: str) -> 
                 handles_path=handles_settings_path,
                 delivery_generation=lambda: 17,
                 is_enabled=lambda: True,
+                delivers_flags=lambda: True,
                 requires_fresh_response=lambda: False,
                 modify_response_with_delivery=modify,
                 note_response_success=acknowledge,

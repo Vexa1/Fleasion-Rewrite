@@ -47,13 +47,13 @@ def _master(excluded: set[str] | None = None) -> tuple[ProxyMaster, _RecordingPr
 @pytest.mark.parametrize(
     ('raw', 'expected'),
     [
-        (None, 0.0),
-        ('', 0.0),
+        (None, 30.0),
+        ('', 30.0),
         ('8', 8.0),
         (' 2.5 ', 2.5),
-        ('nope', 0.0),
+        ('nope', 30.0),
         ('-4', 0.0),
-        ('999', 120.0),
+        ('999', 600.0),
     ],
 )
 def test_warmup_seconds_come_from_the_environment(

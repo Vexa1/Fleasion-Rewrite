@@ -36,7 +36,9 @@ def windows_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize('custom_enabled', [False, True])
-def test_legacy_ca_flag_is_not_forced_or_exempt_from_user_filters(*, custom_enabled: bool) -> None:
+def test_legacy_ca_flag_is_not_forced_or_exempt_from_user_filters(
+    monkeypatch: pytest.MonkeyPatch, *, custom_enabled: bool
+) -> None:
     saved_flags = {EMBEDDED_CA_FLAG: 'True', 'FFlagExample': 'True'}
     config = SimpleNamespace(
         custom_fflags_enabled=custom_enabled,
@@ -139,11 +141,12 @@ def test_macos_custom_flags_leave_local_client_settings_untouched(
     assert json.loads(response) == payload
 
 
-@pytest.mark.parametrize('platform', ['darwin', 'linux'])
+@pytest.mark.parametrize(('platform', 'forces_ca_flag'), [('darwin', True), ('linux', False)])
 @pytest.mark.parametrize('enabled', [False, True])
-def test_other_platforms_preserve_upstream_ca_flag(
+def test_macos_switches_the_store_while_other_platforms_preserve_it(
     monkeypatch: pytest.MonkeyPatch,
     platform: str,
+    forces_ca_flag: bool,
     *,
     enabled: bool,
 ) -> None:
@@ -151,20 +154,77 @@ def test_other_platforms_preserve_upstream_ca_flag(
     monkeypatch.setattr(custom_fflags_module.sys, 'platform', platform)
     modifier = CustomFFlagModifier(
         SimpleNamespace(custom_fflags_enabled=enabled, custom_fflags={'FFlagExample': 'True'}),
+        force_ca_flag=forces_ca_flag,
     )
     original = b'{"applicationSettings":{"DFFlagHttpUseEmbeddedCaCerts":"True"}}'
     modified = modifier.modify_response('/v2/settings/application/PCDesktopClient', original)
+    settings = json.loads(modified)['applicationSettings']
 
     assert modifier.is_enabled() is enabled
-    assert EMBEDDED_CA_FLAG not in modifier.runtime_flags()
-    assert json.loads(modified)['applicationSettings'][EMBEDDED_CA_FLAG] == 'True'
-    assert (DYNAMIC_VARIABLE_RELOAD_INTERVAL_FLAG in json.loads(modified)['applicationSettings']) is enabled
-    assert ('FFlagExample' in json.loads(modified)['applicationSettings']) is enabled
+    assert (EMBEDDED_CA_FLAG in modifier.runtime_flags()) is forces_ca_flag
+    assert settings[EMBEDDED_CA_FLAG] == ('False' if forces_ca_flag else 'True')
+    assert (DYNAMIC_VARIABLE_RELOAD_INTERVAL_FLAG in settings) is enabled
+    assert ('FFlagExample' in settings) is enabled
+
+
+def test_macos_delivers_the_store_switch_with_custom_flags_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The trust switch must not depend on the user enabling custom FastFlags."""
+    monkeypatch.setattr(custom_fflags_module, 'IS_WINDOWS', False)
+    modifier = CustomFFlagModifier(
+        SimpleNamespace(custom_fflags_enabled=False, custom_fflags={}),
+        force_ca_flag=True,
+    )
+    original = (
+        b'{"applicationSettings":{"DFFlagHttpUseEmbeddedCaCerts":"True",'
+        b'"DFIntTaskSchedulerTargetFps":"240"},"extra":"kept"}'
+    )
+
+    modified = modifier.modify_response('/v2/settings/application/MacDesktopClient', original)
+    payload = json.loads(modified)
+    settings = payload['applicationSettings']
+
+    assert settings[EMBEDDED_CA_FLAG] == 'False'
+    assert settings['DFIntTaskSchedulerTargetFps'] == '240'
+    assert payload['extra'] == 'kept'
+    assert modifier.requires_fresh_response()
+    assert modifier.body_carries_signature(
+        modified, ((EMBEDDED_CA_FLAG, 'False'),)
+    )
+
+
+def test_store_switch_is_off_unless_the_launch_opts_in() -> None:
+    modifier = CustomFFlagModifier(
+        SimpleNamespace(custom_fflags_enabled=False, custom_fflags={}),
+    )
+    original = b'{"applicationSettings":{"DFFlagHttpUseEmbeddedCaCerts":"True"}}'
+
+    assert modifier.runtime_flags() == {}
+    assert not modifier.delivers_flags()
+    assert (
+        modifier.modify_response('/v2/settings/application/MacDesktopClient', original)
+        is original
+    )
+
+
+def test_macos_bootstrapper_document_stays_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(custom_fflags_module, 'IS_WINDOWS', False)
+    modifier = CustomFFlagModifier(
+        SimpleNamespace(custom_fflags_enabled=False, custom_fflags={}),
+        force_ca_flag=True,
+    )
+    original = b'{"applicationSettings":{"DFFlagHttpUseEmbeddedCaCerts":"True"}}'
+
+    assert (
+        modifier.modify_response('/v2/settings/application/PCClientBootstrapper', original)
+        is original
+    )
 
 
 @pytest.mark.parametrize('enabled', [False, True])
 def test_explicit_user_ca_flag_is_respected_only_while_custom_flags_are_enabled(
-    *, enabled: bool
+    monkeypatch: pytest.MonkeyPatch, *, enabled: bool
 ) -> None:
     modifier = CustomFFlagModifier(
         SimpleNamespace(

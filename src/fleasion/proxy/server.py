@@ -3907,7 +3907,7 @@ class FleasionProxy:
                     custom_fflag_modifier.delivery_generation() if custom_fflag_request else None
                 )
                 custom_fflag_request_enabled = (
-                    custom_fflag_request and custom_fflag_modifier.is_enabled()
+                    custom_fflag_request and custom_fflag_modifier.delivers_flags()
                 )
                 cache = getattr(self, '_client_settings_local_cache', None)
                 cache_key = (
@@ -4014,7 +4014,7 @@ class FleasionProxy:
                                     }:
                                         break
                                     if hold_outcome == ClientSettingsHoldOutcome.CHANGED:
-                                        if not custom_fflag_modifier.is_enabled():
+                                        if not custom_fflag_modifier.delivers_flags():
                                             break
                                         desired_signature = tuple(
                                             sorted(custom_fflag_modifier.runtime_flags().items())
@@ -4377,7 +4377,7 @@ class FleasionProxy:
                 upstream_settings_body = resp_body_raw
 
                 custom_fflag_response_enabled = (
-                    custom_fflag_request and custom_fflag_modifier.is_enabled()
+                    custom_fflag_request and custom_fflag_modifier.delivers_flags()
                 )
                 if custom_fflag_response_enabled and status_code >= 400:
                     custom_fflag_modifier.log_response_failure(

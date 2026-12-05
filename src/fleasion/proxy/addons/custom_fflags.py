@@ -46,6 +46,11 @@ BOOTSTRAPPER_CLIENT_SETTINGS_PLATFORM = 'PCClientBootstrapper'
 DYNAMIC_VARIABLE_RELOAD_INTERVAL_FLAG = 'DFIntSecondsBetweenDynamicVariableReloading'
 DYNAMIC_VARIABLE_RELOAD_INTERVAL_SECONDS = '0'
 IS_WINDOWS = sys.platform == 'win32'
+# The macOS Player validates intercepted hosts against the CA store compiled into
+# its binary while this flag keeps its upstream value, so our leaf is rejected.
+# Delivering False makes it read the file store that carries the Fleasion CA.
+EMBEDDED_CA_FLAG = 'DFFlagHttpUseEmbeddedCaCerts'
+EMBEDDED_CA_FLAG_VALUE = 'False'
 WINDOWS_FLAG_CACHE_PATH = LOCAL_APPDATA / 'Temp' / 'Roblox' / 'cache' / 'flag_cache.dat'
 CLIENT_SETTINGS_PARSED_CACHE_MAX_ENTRIES = 2
 CLIENT_SETTINGS_PARSED_CACHE_MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -92,11 +97,15 @@ class CustomFFlagModifier:
         flag_cache_path: Path | None = None,
         settings_path: Path | None = None,
         reload_settings_from_disk: bool = False,
+        force_ca_flag: bool = False,
     ) -> None:
         if not _is_custom_fflag_config(config_manager):
             msg = 'Custom FastFlag config is missing its enabled state or flag mapping'
             raise TypeError(msg)
         self.config_manager = config_manager
+        # Set for managed macOS launches: the Player otherwise validates our leaf
+        # against the CA bundle compiled into its binary
+        self._force_ca_flag = force_ca_flag
         self._flag_cache_path = flag_cache_path
         self._windows_seeded_flag_names: set[str] = set()
         self._last_fresh_response_flags: tuple[tuple[str, str], ...] | None = None
@@ -285,7 +294,7 @@ class CustomFFlagModifier:
             else self.config_manager.custom_fflags_enabled
         )
         if not enabled:
-            return {}
+            return self.forced_flags()
         flags = normalize_custom_fflags(saved_flags)
         disabled = (
             self._disk_disabled
@@ -317,7 +326,23 @@ class CustomFFlagModifier:
         # interval for testing. It deliberately overrides any saved value and is never
         # persisted to the user's custom flag list
         flags[DYNAMIC_VARIABLE_RELOAD_INTERVAL_FLAG] = DYNAMIC_VARIABLE_RELOAD_INTERVAL_SECONDS
+        # Forced after filtering so a disabled entry cannot strip the trust switch
+        flags.update(self.forced_flags())
         return flags
+
+    def forced_flags(self) -> dict[str, str]:
+        """Return flags delivered regardless of the user's own FastFlag settings."""
+        if not self._force_ca_flag:
+            return {}
+        return {EMBEDDED_CA_FLAG: EMBEDDED_CA_FLAG_VALUE}
+
+    def delivers_flags(self) -> bool:
+        """Return whether this session has any flag to deliver to Roblox.
+
+        A forced trust flag is delivered even when the user has not enabled
+        custom FastFlags, so delivery must not be gated on ``is_enabled``.
+        """
+        return bool(self.runtime_flags())
 
     def requires_fresh_response(self) -> bool:
         """Return whether changed overrides still need successful delivery.
@@ -328,7 +353,7 @@ class CustomFFlagModifier:
         headers until a response carrying the active override set is actually
         delivered to Roblox; ``note_response_success`` commits that delivery.
         """
-        if not self.is_enabled():
+        if not self.is_enabled() and not self.forced_flags():
             return False
         active_flags = self._flag_signature(self.runtime_flags())
         with self._delivery_state_lock:
@@ -459,7 +484,7 @@ class CustomFFlagModifier:
             return False
         return all(application_settings.get(name) == value for name, value in delivered_signature)
 
-    def modify_response_with_delivery(
+    def modify_response_with_delivery(  # ruff: ignore[too-many-return-statements]
         self,
         path: str,
         body: bytes,
@@ -472,10 +497,12 @@ class CustomFFlagModifier:
         Roblox, so freshness is never acknowledged merely because processing
         began.
         """
-        if not self.is_enabled() or not self.handles_path(path):
+        if not self.handles_path(path):
             return body, None
 
         flags = self.runtime_flags()
+        if not flags:
+            return body, None
         delivered_signature = self._flag_signature(flags)
 
         # Identical upstream documents (including decompressed bodies) reuse

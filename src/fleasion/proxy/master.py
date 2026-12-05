@@ -4363,7 +4363,12 @@ def _generate_proxy_certificate(
 
 
 MACOS_LAUNCH_WARMUP_ENV = 'FLEASION_MACOS_LAUNCH_WARMUP_SECONDS'
-_MACOS_LAUNCH_WARMUP_MAX_SECONDS = 120.0
+_MACOS_LAUNCH_WARMUP_MAX_SECONDS = 600.0
+# A managed macOS launch cannot verify our interception leaf until the settings
+# response has delivered DFFlagHttpUseEmbeddedCaCerts=False, so interception
+# stays off long enough to cover the launch and the first asset requests. Set the
+# environment variable to 0 to disable the window and use cold interception.
+_MACOS_LAUNCH_WARMUP_DEFAULT_SECONDS = 30.0
 
 
 def macos_launch_warmup_seconds() -> float:
@@ -4377,11 +4382,12 @@ def macos_launch_warmup_seconds() -> float:
     """
     raw = os.environ.get(MACOS_LAUNCH_WARMUP_ENV, '').strip()
     if not raw:
-        return 0.0
+        return _MACOS_LAUNCH_WARMUP_DEFAULT_SECONDS
     try:
         value = float(raw)
     except ValueError:
-        return 0.0
+        # A malformed value must not silently disable the trust fix
+        return _MACOS_LAUNCH_WARMUP_DEFAULT_SECONDS
     return min(max(value, 0.0), _MACOS_LAUNCH_WARMUP_MAX_SECONDS)
 
 
@@ -4413,7 +4419,11 @@ class ProxyMaster:
         self.username_spoofer = UsernameSpoofer(config_manager)
         self.profile_picture_spoofer = ProfilePictureSpoofer(config_manager)
         self.custom_fflag_modifier = CustomFFlagModifier(
-            config_manager, reload_settings_from_disk=True
+            config_manager,
+            reload_settings_from_disk=True,
+            # The macOS Player checks our leaf against its compiled-in CA bundle
+            # until the settings response switches it to the file store
+            force_ca_flag=IS_MACOS,
         )
 
         self._texture_stripper: TextureStripper | None = None
