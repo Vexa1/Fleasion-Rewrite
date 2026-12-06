@@ -1346,7 +1346,7 @@ HttpUseEmbeddedCaCerts
 The store is a compiled blob, allocated by the HTTP client itself; `false` does
 not switch the verifier to a file or system store that anything local can seed.
 
-## 24. The settings tunnel is a diagnostic, not the default launch
+## 24. The settings tunnel is the macOS launch default
 
 The harness now runs one configuration, `cold+settingstunnel`: it tunnels
 `clientsettingscdn.roblox.com` and `ecsv2.roblox.com` for the whole launch and
@@ -1358,25 +1358,32 @@ the "arm one host" windows and the plaintext cache prototype.
 deleted too, and the flag-cache workflow is now the settings-tunnel workflow
 (`cold+settingstunnel*3`, two primer launches and the measured one).
 
-Could this be what Fleasion does by default? The mechanism exists on the default
-macOS route. `proxy_mode` defaults to `env`, so a managed launch runs the Env
-Proxy path (`explicit_proxy=True`), and there the exclusion set is honoured
-(`FleasionProxy._should_intercept_explicit_host` refuses to terminate a host in
-`_intercept_excluded_hosts` and tunnels it instead). `begin_macos_launch_warmup`
-already writes that same set — it excludes every intercepted host for 30 s and
-then restores the pre-launch exclusions — so adding `CLIENT_SETTINGS_HOSTS` to
-the startup exclusions would keep both settings hosts on the tunnel for good,
-including after the warmup ends.
+Could this be what Fleasion does by default? It is now. The macOS Env Proxy
+route (the default: `proxy_mode` is `env`) starts with both
+`CUSTOM_FFLAGS_INTERCEPT_HOSTS` in `_env_proxy_intercept_excluded_hosts`, so
+`FleasionProxy._should_intercept_explicit_host` tunnels them, and the 30 s
+launch warmup saves and restores that exclusion, so they stay tunnelled after
+the window ends. That is the configuration that outlives the Player's first
+settings fetch.
 
-It still cannot be the default:
+What had to be resolved first:
 
-- The settings response is the only channel for custom FastFlags and for
-  `DFFlagHttpUseEmbeddedCaCerts`. `CustomFFlagModifier` rewrites a document the
-  proxy terminated itself; an excluded host passes through byte for byte, so the
-  FFlag feature would silently do nothing on every launch.
-  `_desired_intercept_hosts` adds `CUSTOM_FFLAGS_INTERCEPT_HOSTS` precisely
-  because that feature has to terminate those hosts — excluding them is the same
-  decision as switching the feature off.
+- FFlag rewriting only happens on a response the proxy terminates, so the
+  exclusion is a function of whether a rewrite is in play.
+  `ProxyMaster._apply_clientsettings_launch_route` keeps the hosts tunnelled only
+  when neither custom FastFlags nor the forced embedded-CA flag ask for a
+  rewrite, and `refresh_custom_fflag_interception` re-runs the same decision the
+  moment the toggle changes (`_sync_clientsettings_passthrough`). Enabling custom
+  FastFlags takes both hosts back into interception; disabling them returns them
+  to the tunnel. This uses the existing `CUSTOM_FFLAGS_INTERCEPT_HOSTS` set, with
+  `_set_clientsettings_passthrough` as the one place that adds or removes it
+  (Linux's pinned Sober bootstrap already used the same mechanism).
+- `force_ca_flag` used to be `IS_MACOS` for every session, which would have
+  counted as "rewriting in play" forever and made the tunnel impossible. It now
+  follows the custom-FastFlag toggle: off on a tunnelled default launch, where
+  there is no settings response to carry it, and on again with the first custom
+  FastFlag. The Hosts File route keeps intercepting the settings hosts whenever
+  they are routed, so the flag still arrives there when FastFlags are enabled.
 - The asset path does not improve. The baseline measured 0 assetdelivery
   requests, 0 application bytes and 42 `TlsVerificationFail` events (§23), so
   the session still never loads a game. Its 35 s is the harness deadline, not a
@@ -1384,24 +1391,52 @@ It still cannot be the default:
 - `ecsv2.roblox.com` is not in `INTERCEPT_HOSTS` at all, so in product terms the
   two settings hosts are `clientsettings.roblox.com` and
   `clientsettingscdn.roblox.com`; the harness exclusion of `ecsv2` was a no-op.
-- In the managed hosts-file mode the same exclusion would not work: the
-  hosts-mode handlers (`_handle_client`, `_handle_direct_splice`) decide from
-  `_intercept_hosts` alone, so the settings hosts would have to be dropped from
-  the route set instead, which also stops routing them through Fleasion.
+- The managed Hosts File route cannot honour a per-host exclusion: its handlers
+  (`_handle_client`, `_handle_direct_splice`) decide from `_intercept_hosts`
+  alone, and the connection has already reached loopback before the proxy sees
+  it. `_apply_clientsettings_launch_route` therefore returns no exclusion there
+  and logs that the settings tunnel applies to the Env Proxy route only; it does
+  not pretend the tunnel is active.
 
-The shipping app already gets the "past five seconds" part from the launch
-warmup: `launch_managed` arms `begin_macos_launch_warmup`, which defaults to 30 s
-(`FLEASION_MACOS_LAUNCH_WARMUP_SECONDS` overrides it), so the first settings
-fetch is not terminated. What it does not have is an asset path, and that is the
-remaining failure. The harness stops at the deadline, so what happens at the
-first settings poll after the window closes is still unmeasured; the user's own
+The launch warmup still runs first: `launch_managed` arms
+`begin_macos_launch_warmup`, which defaults to 30 s
+(`FLEASION_MACOS_LAUNCH_WARMUP_SECONDS` overrides it) and covers the first
+settings fetch. The difference is what happens after it: the settings hosts stay
+tunnelled instead of being intercepted again. The harness stops at its deadline,
+so what happens at a settings poll after 30 s is still unmeasured; the user's own
 Player log is the evidence for that, not another probe variant.
 
-Verdict: the settings tunnel can be an explicit diagnostic mode, not the default
-launch behaviour. It trades Fleasion's settings/FFlag delivery for a longer idle
-and leaves every asset fetch failing exactly as before.
+Verdict, corrected: the settings tunnel is the macOS Env Proxy launch default.
+The earlier verdict in this section — that it could only be a diagnostic because
+excluding the settings hosts switched `CustomFFlagModifier` off — described the
+state before the exclusion was tied to the rewrite request and no longer holds.
+What the tunnel buys is survival past the first settings fetch, not assets: every
+asset fetch still fails verification, so the mission's asset goal remains open.
 
-The pruned harness reproduced that baseline in run `47584179826` (job
+### 24.1 Tests for both halves of the rule
+
+`tests/test_macos_launch_warmup.py` covers the routing decision and the toggle
+that reverses it:
+
+- default Env Proxy launch: `_apply_clientsettings_launch_route(env_proxy_mode=True)`
+  returns exactly `CUSTOM_FFLAGS_INTERCEPT_HOSTS`, both settings hosts included,
+  and leaves the forced CA flag off;
+- custom FastFlags enabled: the same call returns no exclusions and turns the
+  forced CA flag on, so the hosts are intercepted and the rewrite can land;
+- a modifier that was forced to deliver the embedded-CA flag on its own also
+  takes the hosts back into interception, which is the second trigger the rule
+  names;
+- Hosts File route: no exclusion is reported, because that route cannot tunnel
+  them;
+- toggling custom FastFlags moves both hosts in and out of the exclusion set
+  through `set_intercept_excluded_hosts`, and a toggle during the launch warmup
+  changes what the warmup restores.
+
+The existing launch-warmup and certificate-flag assertions still pass; the only
+edits they needed were the renamed patch target of
+`_set_clientsettings_passthrough`.
+
+The pruned harness reproduced the baseline in run `47584179826` (job
 `145875248632`, `cold+settingstunnel*3`): the first launch never dialled and was
 killed at 30 s, then the two measured launches lasted 35.34 s and 35.14 s with 11
 settings-load lines each, two tunnelled connections each to

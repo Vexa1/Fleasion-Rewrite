@@ -336,6 +336,10 @@ class CustomFFlagModifier:
             return {}
         return {EMBEDDED_CA_FLAG: EMBEDDED_CA_FLAG_VALUE}
 
+    def set_force_ca_flag(self, enabled: bool) -> None:
+        """Set whether the embedded-CA flag is delivered with a rewrite."""
+        self._force_ca_flag = bool(enabled)
+
     def delivers_flags(self) -> bool:
         """Return whether this session has any flag to deliver to Roblox.
 

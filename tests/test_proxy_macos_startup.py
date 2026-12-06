@@ -1249,11 +1249,11 @@ def test_linux_sober_clientsettings_stays_tunneled_until_route_is_armed() -> Non
     )
     setattr(proxy, '_env_proxy_intercept_excluded_hosts', {'sober.vinegarhq.org'})
 
-    getattr(proxy, '_set_linux_sober_clientsettings_passthrough')(True)
+    getattr(proxy, '_set_clientsettings_passthrough')(True)
     assert set(proxy_master.CUSTOM_FFLAGS_INTERCEPT_HOSTS) <= excluded_updates[-1]
     assert 'sober.vinegarhq.org' in excluded_updates[-1]
 
-    getattr(proxy, '_set_linux_sober_clientsettings_passthrough')(False)
+    getattr(proxy, '_set_clientsettings_passthrough')(False)
     assert not set(proxy_master.CUSTOM_FFLAGS_INTERCEPT_HOSTS) & excluded_updates[-1]
     assert 'sober.vinegarhq.org' in excluded_updates[-1]
 
