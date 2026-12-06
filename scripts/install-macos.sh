@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Download, verify, install and open the published Fleasion macOS build
 #
-# Every release ships a SHA256SUMS.txt next to its assets, so this script checks
-# the download against the published checksum instead of a copy baked into it
-#
+# Releases ship a SHA256SUMS.txt next to their assets and this script verifies the
+# download against it. Releases published before that file existed only carry the
+# digest GitHub reports for each asset, which is the fallback. No checksum at all
+# means no install
+
 # Usage:
 #   scripts/install-macos.sh                 install the newest release and open it
 #   scripts/install-macos.sh --run           exec the binary so launch errors print
@@ -41,13 +43,44 @@ fail() {
     exit 1
 }
 
-# Print the SHA-256 a release publishes for an asset, empty when it has none
+# Resolve the SHA-256 a release publishes for an asset
+#
+# Prints a short source label and writes the checksum to $4, or prints nothing
+# when neither the release's SHA256SUMS.txt nor the API digest has it
 release_checksum() {
-    local name="$1" file="$2"
-    if curl -fsSL -o "$file" \
+    local name="$1" sums="$2" api="$3" out="$4" published
+    if curl -fsSL -o "$sums" \
         "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS.txt" 2>/dev/null
     then
-        awk -v name="$name" '{ sub(/^\*/, "", $2) } $2 == name { print $1; exit }' "$file"
+        published=$(awk -v name="$name" '{ sub(/^\*/, "", $2) } $2 == name { print $1; exit }' "$sums")
+        if [ -n "$published" ]; then
+            printf '%s\n' "$published" > "$out"
+            printf 'SHA256SUMS.txt\n'
+            return 0
+        fi
+    fi
+    # Each asset object starts with its own API url, so split on that marker and
+    # read the digest out of the block whose name matches; this survives both
+    # pretty-printed and compact JSON
+    if curl -fsSL -o "$api" "https://api.github.com/repos/$REPO/releases/tags/$TAG" 2>/dev/null
+    then
+        published=$(tr -d '\n\r' < "$api" | awk -v name="$name" '
+            {
+                gsub(/"url": "https:\/\/api\.github\.com\/repos\/[^"]*\/releases\/assets\/[0-9]+"/, "\n&")
+                n = split($0, blocks, "\n")
+                for (i = 1; i <= n; i++) {
+                    if (index(blocks[i], "\"name\": \"" name "\"") == 0 && index(blocks[i], "\"name\":\"" name "\"") == 0) { continue }
+                    if (!match(blocks[i], /"sha256:[0-9a-f]+/)) { continue }
+                    digest = substr(blocks[i], RSTART + 1, RLENGTH - 1)
+                    sub(/^sha256:/, "", digest)
+                    if (length(digest) == 64) { print digest; exit }
+                }
+            }
+        ')
+        if [ -n "$published" ]; then
+            printf '%s\n' "$published" > "$out"
+            printf 'the GitHub releases API digest for %s\n' "$TAG"
+        fi
     fi
 }
 
@@ -107,17 +140,11 @@ fi
 printf 'Verifying SHA-256\n'
 actual=$(shasum -a 256 "$ZIP" | awk '{print $1}')
 if [ "$SHA_SET" -eq 0 ]; then
-    SHA256=$(release_checksum "$asset_name" "$work/SHA256SUMS.txt")
-    if [ -n "$SHA256" ]; then
-        printf 'Using the checksum published with %s\n' "$TAG"
-    else
-        case "$TAG" in
-            # v2.4.2b1 was published before releases carried SHA256SUMS.txt
-            v2.4.2b1) SHA256='2e32c93fc5fc3abed329faf12f595ce0672d7a2d122b44a1840e7bcdce021d36'
-                      printf 'Using the checksum recorded for %s\n' "$TAG" ;;
-        esac
-    fi
-    [ -n "$SHA256" ] || fail "release $TAG publishes no SHA-256 for $asset_name; pass --sha256 HEX"
+    checksum_source=$(release_checksum "$asset_name" \
+        "$work/SHA256SUMS.txt" "$work/release.json" "$work/digest")
+    SHA256=$(cat "$work/digest" 2>/dev/null || true)
+    [ -n "$SHA256" ] || fail "no checksum is published for $asset_name in $TAG, so the download cannot be verified; pass --sha256 HEX"
+    printf 'Using the checksum from %s\n' "$checksum_source"
 fi
 if [ "$actual" != "$SHA256" ]; then
     fail "checksum mismatch for $ZIP
