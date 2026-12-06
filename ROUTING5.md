@@ -956,3 +956,489 @@ Open: a legitimate way to name a CA the Player will load. The strings hint at on
 - but nothing measured so far sets it, and patching the binary is out of bounds. The
 ~5 s exit on the user's Mac is still unexplained; nothing here reproduces it (every
 launch again survived to the harness limit, 30 s `signal=15` or 35 s `signal=9`).
+
+## 18. The certificate-path strings are not settings, and both environment levers are inert
+
+Run 28 (`6195e85`, job `145828753614`, green) tests the only two unpatched ways a
+shipping client could be pointed at a CA we control: OpenSSL's documented
+`SSL_CERT_FILE` / `SSL_CERT_DIR` overrides, and the literal
+`Contents/Resources/cacert.pem` path the Player's own certs-path lookup names.
+
+### 18.1 What the three strings actually are
+
+Each one, read with its neighbours in the 126,100,336-byte binary:
+
+| String | What surrounds it | What it is |
+| --- | --- | --- |
+| `CaCertPemPathGuard` | `Http::svidJwtMutex`, `LastCsrfTokenGuard`, `ReqSyncGuard`, `[DFLog::HttpTrace] Http initialization` | a guard/lock class name in the HTTP string table, not a flag |
+| `[FLog::Error] Failed to get certs path: %s` | `Resources`, `cacert.pem`, `sc0.`, `contentstore` | the file store is looked up in the bundle's own resource dir; there is no setting that replaces the root |
+| `CURLOPT_CAINFO` | the `HttpRequestCurl` / websocket block, beside `CURLOPT_SSL_VERIFYPEER` and `CURLOPT_SSL_VERIFYHOST` | the CA is passed to libcurl by code. **`CURLOPT_CAINFO_BLOB` is not a string in this build** |
+
+No flag name containing `CaCert`, `CertPath`, `CertPem`, `TrustStore`, `CaBundle`
+or `CURL_CA` exists in the catalog; the only cert-named flag is
+`HttpUseEmbeddedCaCerts`, which selects between the compiled bundle and that
+bundle-relative path. The environment names the binary does contain are all
+OpenSSL's or libcurl's own - `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSLKEYLOGFILE`,
+`OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, `OPENSSL_MODULES`, `HTTP(S)_PROXY` - plus
+Roblox's `RBX_*` diagnostics, none of which names a trust anchor. The
+`RbxTransportTls` log line exists (66 occurrences) but this build's Player log
+never emits it, so it cannot report which path a given launch used.
+
+### 18.2 Both variants fail exactly like cold interception
+
+```text
+[cold+envstore] environment: {"SSL_CERT_FILE": "player-output/certs-0-1/ca.crt", "SSL_CERT_DIR": "player-output/envstore-cold+envstore"}
+[cold+envstore] host clientsettingscdn.roblox.com [intercepted]: 3 connect(s) from 0.2s, up 369 B (app 0 B), down 186 B, 3 TLS completed (TLSv1.2), 0 TLS failed, 0 request(s)
+[cold+envstore]   Error [FLog::Error] fetch flag exception: HttpError: TlsVerificationFail   (1.46 s)
+
+[cold+resourcesca] bundle CA store: cacert.pem: 151 -> 152 certificates
+[cold+resourcesca] Resources CA store: cacert.pem: 1 certificate(s), ours present: True
+[cold+resourcesca] host clientsettingscdn.roblox.com [intercepted]: 3 connect(s) from 0.2s, up 369 B (app 0 B), down 186 B, 3 TLS completed (TLSv1.2), 0 TLS failed, 0 request(s)
+[cold+resourcesca]   Error [FLog::Error] fetch flag exception: HttpError: TlsVerificationFail   (1.60 s)
+```
+
+Both produce the same 12-line Player log, the same three completed handshakes,
+the same zero-byte application phase and the same `TlsVerificationFail` at the
+first settings fetch. Giving OpenSSL a CA file changes nothing because the CA is
+supplied to libcurl by the program (`CURLOPT_CAINFO`); writing our anchor at the
+bundle-relative path changes nothing because the live flag keeps validation on
+the compiled store. So there is **no measured setting, flag or environment
+variable** that makes this Player trust a foreign CA, and none of the three
+strings is a setting: the first is a lock, the second is a log line, the third is
+the libcurl option the compiled blob is fed through.
+
+The one pre-network channel left is the settings cache: `flag_cache.dat` in
+`/var/folders/.../T/Roblox/cache` is read at startup, carries an 88-byte
+signature plus a compression type, and logs `invalid_signature` when it
+mismatches. Rewriting it would have to reproduce whatever check that signature
+stands for; that is the only untested way to deliver `HttpUseEmbeddedCaCerts=False`
+before the first fetch, and it is not a binary patch. Nothing beyond this run has
+evidence for it.
+
+### 18.3 The plaintext asset endpoint is now part of the app
+
+`ProxyMaster` starts `AssetCacheServer` right after the proxy listener comes up
+(loopback only, ephemeral port), logs `Asset cache endpoint: http://127.0.0.1:<port>
+(loopback plain HTTP)`, exposes it as `asset_cache_url`, and stops it inside
+`stop()` with the proxy. `tests/test_proxy_asset_cache_endpoint.py` exercises a
+cache hit, a counted miss and the shutdown. The same run's prototype still passes
+end to end (25342 B asset through the tunnel, byte-identical cache copy, plaintext
+hit/miss/replacement).
+
+What this does not do is put the Player on that endpoint. No setting or flag names
+a replacement base URL: asset URLs come from Roblox's own services
+(`assetdelivery`, the `sc0*` CDNs) and substituting one requires terminating the
+TLS that section 16 measured as fatal. The endpoint is therefore available to the
+app and to a caller that wants cached or replaced bytes over a channel with no
+certificate decision, but **nothing measured makes the shipping Player reach it
+by itself**.
+
+## 19. The captured session's own log: what is reachable, and what it says
+
+### 19.1 The full file is not reachable from any environment this campaign controls
+
+Tried, in this order:
+
+1. the workspace and git tree - `grep -rl 'ce14b|20261204T235106Z'` matches only
+   this document, never a log file;
+2. Freebuff artifact search across chats - no hit for the session id or the log name;
+3. the same paths on the local host - `~/Library` does not exist and neither does
+   `/Users/imransultani`; this host is Linux with its own home directory;
+4. the GitHub Actions Mac - `.github/scripts/macos_player_launch.py` runs on
+   `macos-latest`, whose home is `/Users/runner` and whose disk is a fresh runner.
+   It never had the user's files, so "run it on the Mac" cannot read that Mac.
+
+The only bytes of this log the campaign holds are the five quoted in section 1,
+which were captured from the user's machine before this workspace existed. The
+tail of the file - the part that would name the exit - has never been copied.
+
+### 19.2 What those five lines support, and what they do not
+
+The whole excerpt, in order:
+
+```text
+23:51:06.703  Warning  settingsUrl: https://clientsettingscdn.roblox.com/v2/settings-compressed/application/MacDesktopClient/<hash>.dcz
+23:51:06.764  Error    fetch flag exception: HttpError: TlsVerificationFail
+23:51:06.764  Error    Failed to access version URL .../v2/client-version/MacPlayer, Http status code: 0
+23:51:06.769  Error    fetch flag exception: HttpError: TlsVerificationFail
+23:51:10.198  Warning  TelemetryBatchManager: pending request not found
+```
+
+Read against the session record (process start around 23:51:06, gone by ~5.2 s,
+so ~23:51:11.2):
+
+- **Not a native crash or a signal.** `~/Library/Logs/DiagnosticReports/` held no
+  `RobloxPlayer` entry for that window, only `freebuff`, `bun` and `codebuff`.
+  macOS writes an `.ips` for an uncaught signal or crash; none exists.
+- **No fault or shutdown marker in the captured lines.** There is no assertion, no
+  unhandled exception, no watchdog line, no `Shutting down`/`applicationWillTerminate`
+  and no Hyperion/byfron/bootstrapper line in the 0.7-4.2 s region.
+- **The only cause it names is TLS.** The first settings fetch and the version
+  check both fail with `HttpError: TlsVerificationFail` inside 70 ms of start.
+- **The last logged event is `TelemetryBatchManager` at 4.198 s**, roughly one second
+  before the process is recorded as gone. Nothing is written in that final second.
+
+That supports a **no-fault-recorded** conclusion: an early, quiet exit after the
+first settings fetch failed, not an orderly shutdown and not a crash. It does not
+prove *why* the process chose to exit, because the file's tail is missing; the
+line that would say (a fatal-init exit, a restart, an updater handoff) is exactly
+the part that was never copied. The runner reproduces the same prefix every time
+and never exits on its own, so the missing tail is the only remaining evidence.
+
+### 19.3 The route to read it: one command on that Mac
+
+`scripts/collect_player_evidence.py` (stdlib only, runs under the system
+`python3`) copies the session's files, asks the unified log what the process did,
+classifies the result and writes a zip:
+
+```
+python3 scripts/collect_player_evidence.py collect --session 20261204T235106Z
+```
+
+It reads `~/Library/Logs/Roblox/*20261204T235106Z*`, every Roblox-named report
+under `~/Library/Logs/DiagnosticReports` and `/Library/Logs/DiagnosticReports`
+including `Retired/`, `FleasionNT/logs/fleasion.log`, the `/Library/Logs`
+`Fleasion.*` helpers and optionally a `player-output/` directory, then writes
+`player-evidence-20261204T235106Z/` with `report.txt`, `analysis.json` (sizes and
+sha256), `system-log.txt` and a zip of all of it. Its verdict is one of
+`crash-report`, `fault-marker`, `clean-shutdown`, `no-fault-recorded` or `no-log`,
+and the report prints the marker groups, the TLS/HTTP lines and the last 20 lines
+verbatim. Applied to the five captured lines, it returns:
+
+```text
+VERDICT: no-fault-recorded
+no crash report, no assertion/exception/watchdog/signal marker and no shutdown
+line; the log ends at 4.198 s of process time. The exit itself is not logged in
+this file
+```
+
+Five tests (`tests/test_player_forensics.py`) pin that verdict, the assertion and
+shutdown paths, the `.ips` exception/signal read, and the collector's copy,
+manifest and zip. The Darwin test step now runs that file too.
+
+If the collector cannot be run, the minimum needed is that one log plus any
+`RobloxPlayer-*.ips` from the same minute:
+
+```
+cp ~/Library/Logs/Roblox/0.749.0.7491426_20261204T235106Z_Player_ce14b_last.log ~/Desktop/
+ls -la ~/Library/Logs/DiagnosticReports | grep -i roblox
+```
+
+Until those arrive, no further change can be driven by this evidence without
+guessing, which is exactly what the campaign has stopped doing.
+
+## 20. Two new channels: the Player's TLS key log, and its flag cache
+
+Both come from strings in the shipping binary, and neither touches certificate
+verification.
+
+### 20.1 `SSLKEYLOGFILE`
+
+`SSLKEYLOGFILE` appears in the bundled libcurl/OpenSSL string table (offset
+110766556), between `QLOGDIR` and the OpenSSL context errors. curl's OpenSSL
+backend reads that variable and installs a key-log callback, so a Player launched
+with it set should write `CLIENT_RANDOM` (TLS 1.2) or the TLS 1.3 traffic secrets
+for every HTTPS connection it makes — including the ones the proxy only tunnels.
+Variant `tunnel+keylog` sets it, tunnels everything, and reports the file's line
+count and key labels.
+
+If labels appear, a tunnel becomes readable without any trust anchor: decrypt the
+server's records with the logged secrets, rewrite the response and re-encrypt with
+the same keys. That is the only route found so far that replaces assets without
+the Player having to trust a CA at all. No labels means the callback is not
+installed in this build and the route is dead.
+
+### 20.2 Flag cache
+
+The reader's own messages give the layout, in order: signature size (u32),
+signature, compression type (u8), payload.
+
+```
+[DFLog::FlagCache] Reading flag cache, file size: {} bytes
+[DFLog::FlagCache] Failed to read signature size from file: {}
+[DFLog::FlagCache] Signature size {} exceeds file size {}
+[DFLog::FlagCache] Failed to read compression type from file: {}
+[DFLog::FlagCache] Unknown compression type {} in file: {}
+[DFLog::FlagCache] Signature validated
+[DFLog::FlagCache] Successfully parsed and verified cached settings
+```
+
+`patch_flag_cache` tries both byte orders, accepts a zlib, gzip or raw payload
+only when it parses as the settings document, sets
+`DFFlagHttpUseEmbeddedCaCerts=False`, and writes the header back verbatim —
+signature included — so the launch measures whether the reader validates the
+signature against the payload or merely carries it. Variant `cold+flagcache` runs
+after a warmup launch has written a cache, seeds `Contents/Resources/cacert.pem`
+with our CA (the store that flag selects), and then intercepts from the first
+byte.
+
+The Player log separates the outcomes: `Signature validated` with requests
+arriving is the route open; an invalid-signature line is the route closed because
+the cache is server-signed; no cache read at all means the path is not the one
+the Player uses (the variant logs where it looked). `tests/test_macos_flag_cache.py`
+pins the parser, the patch and the untouched unparsed file.
+
+## 21. Measured: the key log is off, the cache is signed and read late, and a settings tunnel restores boot
+
+Three runs on `cac3f54`, `88e65ed` and `ecdc241` (`macOS flag cache probe`, jobs
+`145852006343`, `145855761328`, `145857425879`) close two channels and open one
+configuration.
+
+### 21.1 `SSLKEYLOGFILE` does nothing
+
+`tunnel+keylog` set the variable and tunnelled 69 connections:
+
+```
+[tunnel+keylog] keylog: SSLKEYLOGFILE=player-output/keys-tunnel+keylog.log
+[tunnel+keylog] keylog: no file at player-output/keys-tunnel+keylog.log
+```
+
+The string is in libcurl's table but this build never installs the key-log
+callback, so the tunnel cannot be read with logged secrets. No certificate
+verification logic was touched.
+
+### 21.2 The cache format, and why it cannot help the first fetch
+
+The file is `u32 signatureSize` (88, little-endian), an 88-character base64
+signature, `u8 compression` (`1`), then a **zstd**-compressed JSON document:
+
+```
+[cold+flagcache] flag cache: flag_cache.dat: little-endian, signature 88 B 5a564a31...,
+compression 1, zstd payload at +0, 26474 settings; DFFlagHttpUseEmbeddedCaCerts=False,
+381837 B payload, 381930 B file (was 427734)
+```
+
+The writer logs the same fields (`Wrote signatureSize: 88`, `Wrote compression
+type: 1`, `Compression complete ... ratio 3.60x`). The patch is real: 26,474
+settings, flag set, header preserved. It still does not move the cold launch,
+because the cache is consulted only once boot proceeds:
+
+- cold launch with a failing settings fetch: log stops at 1.25–1.33 s with
+  `fetch flag exception: HttpError: TlsVerificationFail` / `ConnectFail` and
+  `settings-load lines: 0`; no cache activity is logged at all, and no cache read
+  line appears even with a patched cache present.
+- with the settings hosts tunnelled, the same binary logs
+  `Tombstone 1 ... read from file` at **1.56 s**, writes the cache at 3.9 s, and
+  makes its first asset request at **4.09 s**.
+
+So the flag cache is written and read in the seconds *after* settings resolve; a
+player whose first fetch fails never reaches it.
+
+### 21.3 Tunnelling only the settings hosts restores the session
+
+`cold+settingstunnel` keeps `clientsettingscdn.roblox.com` and
+`ecsv2.roblox.com` on the tunnel for the whole launch and intercepts only the
+rest:
+
+```
+[cold+settingstunnel] settings-load lines: 11
+[cold+settingstunnel] duration=35.17s expired=True returncode=-9 signal=9
+[cold+settingstunnel] host assetdelivery.roblox.com [intercepted]: ... 0 request(s)
+[cold+settingstunnel] ... TlsVerificationFail ...
+```
+
+That is the first configuration in this campaign where the Player boots, loads
+settings, and keeps asking for assets for 34 s on the intercepted path instead of
+stalling at 1.3 s. It still cannot verify our leaf, so every asset request fails
+with `SSL certificate OpenSSL verify result: unable to get local issuer
+certificate (20)` and the request count stays at zero.
+
+`cold+settingstunnel+cache` (same, plus the patched cache and our CA in the file
+store) changes none of that: settings load, 35.26 s, three TLSv1.2 asset
+handshakes, **0 requests**, same OpenSSL error, and no cache-read line. The
+cache's trust-store switch therefore does not reach the asset connections.
+
+Practical consequence for a user on a Mac: keeping the two settings hosts
+tunnelled is what takes the session past the ~5 s freeze, because the freeze is
+the first settings fetch failing, not a native crash. Asset replacement still
+needs the compiled trust store satisfied.
+
+## 22. The trust store is compiled, not a file the harness can seed
+
+`cold+settingstunnel+allpaths` (run `47579268939`, job `145859721198`) writes our
+CA to every path this build could resolve and leaves the settings hosts on the
+tunnel so the boot reaches assets:
+
+```
+CA paths: .../Contents/Resources/ssl/cacert.pem (250003 B);
+          .../Contents/Resources/cacert.pem (1164 B);
+          .../Contents/Resources/ssl/certs/cert.pem (1164 B);
+          .../Contents/Resources/ssl/certs/11adb33e.0 (1164 B);
+          /Users/runner/_work/openssl/openssl/tmp/macos/x86_64/ssl/cert.pem (1164 B);
+          /Users/runner/_work/openssl/openssl/tmp/macos/x86_64/ssl/certs/11adb33e.0 (1164 B);
+          /_work/... FAILED: [Errno 30] Read-only file system
+```
+
+The launch still loads settings (`settings-load lines: 11`), accepts 124
+connections and lives 35.3 s, but every intercepted asset handshake carries no
+application bytes and the log repeats `TlsVerificationFail` 43 times:
+
+```
+host assetdelivery.roblox.com [intercepted]: 2 connect(s), up 230 B (app 0 B), down 124 B,
+  2 TLS completed (TLSv1.2), 0 TLS failed, 0 request(s)
+```
+
+So the 151-certificate store is compiled into the binary: the bundle file, a
+`Resources/cacert.pem` beside it, an OpenSSL hashed directory and the build-time
+default paths all leave the decision unchanged. Only `DFFlagHttpUseEmbeddedCaCerts`
+selects a different store, and that flag cannot be delivered before the first
+verification because delivering it requires a TLS session that verification is
+what rejects.
+
+### 22.1 Settings served by Fleasion cannot arrive
+
+`cold+settings` already serves a faithful 26,474-setting document with
+`DFFlagHttpUseEmbeddedCaCerts="False"` (§17). With the settings host intercepted,
+the Player's log shows three TLSv1.2 handshakes, `up 369 B (app 0 B)`,
+`down 186 B` and `0 request(s)`, then `fetch flag exception: HttpError:
+TlsVerificationFail` at 1.25 s and `settings-load lines: 0`. The client never
+sends an HTTP request on the connection, so no payload, however faithful, is
+ever read. That is the mechanism that blocks the flag-delivery direction, not the
+document's shape.
+
+## 23. Local trust channels: all three measured, all three inert
+
+Runs `47579906485` and `47580787208`, all against the settings-tunnel baseline,
+same harness, fresh launch each time. Numbers are per Player log section; lifetime
+is the harness kill at the 35 s deadline (`returncode=-9`), not a crash.
+
+| variant | assetdelivery requests | app bytes up | TlsVerificationFail | settings-load | lifetime |
+| --- | --- | --- | --- | --- | --- |
+| `cold+settingstunnel` (baseline) | 0 | 0 B | 42 | 11 | 35.31 s |
+| `+localsettings` | 0 | 0 B | 44 | 12 | 35.23 s |
+| `+curlca` | 0 | 0 B | 44 | 12 | 35.24 s |
+| `+keychain` | 0 | 0 B | 44 | 11 | 35.25 s |
+| `+localsettings+allpaths` | 0 | 0 B | 46 | 12 | 35.22 s |
+| `+localsettings+curlca` | 0 | 0 B | 50 | 12 | 35.24 s |
+| `+localsettingsfull` (all three) | 0 | 0 B | 42 | 12 | 35.26 s |
+
+Every intercepted asset handshake still completes TLSv1.2 and is abandoned with
+no application bytes, e.g.
+
+```
+host assetdelivery.roblox.com [intercepted]: 2 connect(s) from 3.0s,
+  up 230 B (app 0 B), down 124 B, 2 TLS completed (TLSv1.2), 0 request(s)
+```
+
+### 23.1 The startup settings file is read, and only read
+
+The bundle settings JSON is genuinely consumed before the first asset socket:
+
+```
+2026-12-05T23:02:10.247Z,1.247447 [FLog::Output] LoadClientSettingsFromLocal:
+  "{"DFFlagHttpUseEmbeddedCaCerts": false}
+```
+
+That is 1.25 s in the first run and 1.56/1.85/2.22 s in the combos, against first
+asset handshakes at 2.5–4.9 s, so the ordering premise holds: the document is
+parsed at startup, echoed in the log, and the flag still changes nothing. The HTTP
+verifier's CA set is not selectable through the local settings, the OpenSSL
+environment (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `CURL_CA_PATH`),
+the keychain, or any file we wrote. The binary states why in its own string
+table, where the flag name sits next to its failure modes:
+
+```
+HttpUseEmbeddedCaCerts
+[DFLog::HttpTraceError] Failed to allocate embedded CA certificate store
+[DFLog::HttpTraceError] Failed to load embedded CA certificates
+```
+
+The store is a compiled blob, allocated by the HTTP client itself; `false` does
+not switch the verifier to a file or system store that anything local can seed.
+
+## 24. The settings tunnel is the macOS launch default
+
+The harness now runs one configuration, `cold+settingstunnel`: it tunnels
+`clientsettingscdn.roblox.com` and `ecsv2.roblox.com` for the whole launch and
+TLS-terminates every asset host, with `force_ca_flag=True`. Everything else went
+with the variants that used it — the trust-store writers, the OpenSSL/curl
+environment overrides, the keychain install, the flag-cache reader, the keylog,
+the "arm one host" windows and the plaintext cache prototype.
+`tests/test_macos_flag_cache.py` covered only the deleted cache reader, so it is
+deleted too, and the flag-cache workflow is now the settings-tunnel workflow
+(`cold+settingstunnel*3`, two primer launches and the measured one).
+
+Could this be what Fleasion does by default? It is now. The macOS Env Proxy
+route (the default: `proxy_mode` is `env`) starts with both
+`CUSTOM_FFLAGS_INTERCEPT_HOSTS` in `_env_proxy_intercept_excluded_hosts`, so
+`FleasionProxy._should_intercept_explicit_host` tunnels them, and the 30 s
+launch warmup saves and restores that exclusion, so they stay tunnelled after
+the window ends. That is the configuration that outlives the Player's first
+settings fetch.
+
+What had to be resolved first:
+
+- FFlag rewriting only happens on a response the proxy terminates, so the
+  exclusion is a function of whether a rewrite is in play.
+  `ProxyMaster._apply_clientsettings_launch_route` keeps the hosts tunnelled only
+  when neither custom FastFlags nor the forced embedded-CA flag ask for a
+  rewrite, and `refresh_custom_fflag_interception` re-runs the same decision the
+  moment the toggle changes (`_sync_clientsettings_passthrough`). Enabling custom
+  FastFlags takes both hosts back into interception; disabling them returns them
+  to the tunnel. This uses the existing `CUSTOM_FFLAGS_INTERCEPT_HOSTS` set, with
+  `_set_clientsettings_passthrough` as the one place that adds or removes it
+  (Linux's pinned Sober bootstrap already used the same mechanism).
+- `force_ca_flag` used to be `IS_MACOS` for every session, which would have
+  counted as "rewriting in play" forever and made the tunnel impossible. It now
+  follows the custom-FastFlag toggle: off on a tunnelled default launch, where
+  there is no settings response to carry it, and on again with the first custom
+  FastFlag. The Hosts File route keeps intercepting the settings hosts whenever
+  they are routed, so the flag still arrives there when FastFlags are enabled.
+- The asset path does not improve. The baseline measured 0 assetdelivery
+  requests, 0 application bytes and 42 `TlsVerificationFail` events (§23), so
+  the session still never loads a game. Its 35 s is the harness deadline, not a
+  working session.
+- `ecsv2.roblox.com` is not in `INTERCEPT_HOSTS` at all, so in product terms the
+  two settings hosts are `clientsettings.roblox.com` and
+  `clientsettingscdn.roblox.com`; the harness exclusion of `ecsv2` was a no-op.
+- The managed Hosts File route cannot honour a per-host exclusion: its handlers
+  (`_handle_client`, `_handle_direct_splice`) decide from `_intercept_hosts`
+  alone, and the connection has already reached loopback before the proxy sees
+  it. `_apply_clientsettings_launch_route` therefore returns no exclusion there
+  and logs that the settings tunnel applies to the Env Proxy route only; it does
+  not pretend the tunnel is active.
+
+The launch warmup still runs first: `launch_managed` arms
+`begin_macos_launch_warmup`, which defaults to 30 s
+(`FLEASION_MACOS_LAUNCH_WARMUP_SECONDS` overrides it) and covers the first
+settings fetch. The difference is what happens after it: the settings hosts stay
+tunnelled instead of being intercepted again. The harness stops at its deadline,
+so what happens at a settings poll after 30 s is still unmeasured; the user's own
+Player log is the evidence for that, not another probe variant.
+
+Verdict, corrected: the settings tunnel is the macOS Env Proxy launch default.
+The earlier verdict in this section — that it could only be a diagnostic because
+excluding the settings hosts switched `CustomFFlagModifier` off — described the
+state before the exclusion was tied to the rewrite request and no longer holds.
+What the tunnel buys is survival past the first settings fetch, not assets: every
+asset fetch still fails verification, so the mission's asset goal remains open.
+
+### 24.1 Tests for both halves of the rule
+
+`tests/test_macos_launch_warmup.py` covers the routing decision and the toggle
+that reverses it:
+
+- default Env Proxy launch: `_apply_clientsettings_launch_route(env_proxy_mode=True)`
+  returns exactly `CUSTOM_FFLAGS_INTERCEPT_HOSTS`, both settings hosts included,
+  and leaves the forced CA flag off;
+- custom FastFlags enabled: the same call returns no exclusions and turns the
+  forced CA flag on, so the hosts are intercepted and the rewrite can land;
+- a modifier that was forced to deliver the embedded-CA flag on its own also
+  takes the hosts back into interception, which is the second trigger the rule
+  names;
+- Hosts File route: no exclusion is reported, because that route cannot tunnel
+  them;
+- toggling custom FastFlags moves both hosts in and out of the exclusion set
+  through `set_intercept_excluded_hosts`, and a toggle during the launch warmup
+  changes what the warmup restores.
+
+The existing launch-warmup and certificate-flag assertions still pass; the only
+edits they needed were the renamed patch target of
+`_set_clientsettings_passthrough`.
+
+The pruned harness reproduced the baseline in run `47584179826` (job
+`145875248632`, `cold+settingstunnel*3`): the first launch never dialled and was
+killed at 30 s, then the two measured launches lasted 35.34 s and 35.14 s with 11
+settings-load lines each, two tunnelled connections each to
+`clientsettingscdn.roblox.com` and to `ecsv2.roblox.com`, and
+`assetdelivery.roblox.com` still at 0 requests and 0 application bytes.

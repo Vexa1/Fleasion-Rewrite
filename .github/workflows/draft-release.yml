@@ -24,12 +24,40 @@ jobs:
           merge-multiple: true
           skip-decompress: true
 
+      # scripts/install-macos.sh verifies the macOS download against this file
+      - name: Write SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-files
+          shopt -s nullglob
+          assets=(*)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo '::error::No release assets were downloaded.'
+            exit 1
+          fi
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Create draft GitHub release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.build-packages.outputs.app_version }}
           target_commitish: ${{ github.sha }}
           name: Fleasion v${{ needs.build-packages.outputs.app_version }}
+          body: |
+            ## Install on macOS
+
+            One command downloads, verifies, installs and opens the macOS build:
+
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/Vexa1/Fleasion-Rewrite/main/scripts/install-macos.sh | bash
+            ```
+
+            The script downloads the `MacOS-Universal.zip` asset, checks it against the
+            `SHA256SUMS.txt` attached to this release, installs it to `~/Applications` and
+            opens the app. Re-run it at any time to upgrade. On macOS 15 and later, approve
+            the app once under System Settings → Privacy & Security → Open Anyway.
           draft: true
           prerelease: ${{ needs.build-packages.outputs.is_prerelease == 'true' }}
           generate_release_notes: true

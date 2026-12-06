@@ -4427,8 +4427,12 @@ class ProxyMaster:
             config_manager,
             reload_settings_from_disk=True,
             # The macOS Player checks our leaf against its compiled-in CA bundle
-            # until the settings response switches it to the file store
-            force_ca_flag=IS_MACOS,
+            # until the settings response switches it to the file store. The flag
+            # can only travel on a response the proxy terminates, so it follows
+            # the FFlag toggle instead of forcing interception for every session
+            force_ca_flag=(
+                IS_MACOS and bool(getattr(config_manager, 'custom_fflags_enabled', False))
+            ),
         )
 
         self._texture_stripper: TextureStripper | None = None
@@ -5186,12 +5190,7 @@ class ProxyMaster:
         pfp_spoofer = getattr(self, 'profile_picture_spoofer', None)
         if pfp_spoofer is not None and pfp_spoofer.is_enabled():
             hosts.update(PROFILE_PICTURE_SPOOFER_INTERCEPT_HOSTS)
-        custom_modifier = getattr(self, 'custom_fflag_modifier', None)
-        if (
-            custom_modifier is not None
-            and custom_modifier.is_enabled()
-            and self._linux_sober_custom_fflag_routes_ready()
-        ):
+        if self._settings_rewrite_requested() and self._linux_sober_custom_fflag_routes_ready():
             hosts.update(CUSTOM_FFLAGS_INTERCEPT_HOSTS)
         return hosts
 
@@ -5255,9 +5254,115 @@ class ProxyMaster:
         _pid, started_at = process
         return self._sober_boottime() - started_at >= route_delay
 
-    def _set_linux_sober_clientsettings_passthrough(self, enabled: bool) -> None:
-        """Keep Sober's pinned ClientSettings bootstrap outside TLS interception."""
-        if self._proxy is None:
+    def _custom_flags_rewrite_requested(self) -> bool:
+        """Return whether the user has enabled custom FastFlags."""
+        modifier = getattr(self, 'custom_fflag_modifier', None)
+        return bool(modifier is not None and modifier.is_enabled())
+
+    def _settings_rewrite_requested(self) -> bool:
+        """Return whether a ClientSettings response rewrite is in play."""
+        if self._custom_flags_rewrite_requested():
+            return True
+        modifier = getattr(self, 'custom_fflag_modifier', None)
+        forced = getattr(modifier, 'forced_flags', None)
+        return bool(callable(forced) and forced())
+
+    def _apply_clientsettings_launch_route(self, *, env_proxy_mode: bool) -> set[str]:
+        """Decide whether the macOS launch keeps the settings hosts on the tunnel.
+
+        The Env Proxy route tunnels both settings hosts by default because that is
+        the only measured configuration in which the Player survives its first
+        settings fetch. A rewrite can only be delivered on a response the proxy
+        terminates, so a requested rewrite takes the hosts back into interception.
+        The Hosts File route terminates whatever it routes, so it cannot tunnel
+        them and says so instead of claiming the exclusion applies.
+
+        Parameters
+        ----------
+        env_proxy_mode : bool
+            Whether the Env Proxy route is the one being started.
+
+        Returns
+        -------
+        set[str]
+            Hosts that must stay out of interception on this route.
+        """
+        if not IS_MACOS:
+            return set()
+        if not env_proxy_mode:
+            log_buffer.log(
+                'TLS',
+                'macOS Hosts File routing terminates every routed host, including the '
+                'settings hosts, so FFlag rewriting keeps working there; the launch '
+                'settings tunnel applies to the Env Proxy route only',
+            )
+            return set()
+        if self._settings_rewrite_requested():
+            log_buffer.log(
+                'TLS',
+                'macOS launch: FFlag rewriting is in play, so the settings hosts are '
+                'intercepted instead of tunnelled',
+            )
+            return set()
+        log_buffer.log(
+            'TLS',
+            'macOS launch: settings hosts stay on the tunnel so the first settings '
+            'fetch is not TLS-terminated; custom FastFlags take them back into interception',
+        )
+        return set(CUSTOM_FFLAGS_INTERCEPT_HOSTS)
+
+    def _initial_env_proxy_excluded_hosts(self) -> set[str]:
+        """Return the hosts the Env Proxy route starts with on the tunnel.
+
+        Returns
+        -------
+        set[str]
+            Hosts excluded from interception when the route starts.
+        """
+        excluded: set[str] = set()
+        if IS_LINUX:
+            excluded.update(self._linux_env_proxy_excluded_hosts())
+        if IS_MACOS:
+            excluded.update(self._apply_clientsettings_launch_route(env_proxy_mode=True))
+        return excluded
+
+    def _sync_clientsettings_passthrough(self) -> None:
+        """Reapply the settings-host decision after an FFlag toggle."""
+        if not IS_MACOS:
+            return
+        env_proxy_mode = bool(getattr(self, '_active_env_proxy_mode', False))
+        modifier = getattr(self, 'custom_fflag_modifier', None)
+        if modifier is not None:
+            # A tunnelled launch has no settings response to rewrite, so the
+            # embedded-CA flag follows the FFlag toggle rather than forcing
+            # interception of its own
+            modifier.set_force_ca_flag(IS_MACOS and self._custom_flags_rewrite_requested())
+        if not env_proxy_mode:
+            return
+        intercepting = self._settings_rewrite_requested()
+        self._set_clientsettings_passthrough(not intercepting)
+        log_buffer.log(
+            'TLS',
+            'macOS launch: settings hosts are now '
+            f'{"intercepted" if intercepting else "tunnelled"}',
+        )
+
+    def _set_clientsettings_passthrough(self, enabled: bool) -> None:
+        """Keep the settings hosts on the tunnel, or take them back into interception.
+
+        Linux uses this for Sober's pinned bootstrap fetch and macOS uses it for
+        the launch default; both work on ``CUSTOM_FFLAGS_INTERCEPT_HOSTS``. When a
+        macOS launch warmup is armed only its restore target changes, because the
+        window itself keeps every intercepted host on the tunnel.
+        """
+        saved = getattr(self, '_macos_launch_warmup_saved_excluded', None)
+        if saved is not None:
+            target = set(saved)
+            if enabled:
+                target.update(CUSTOM_FFLAGS_INTERCEPT_HOSTS)
+            else:
+                target.difference_update(CUSTOM_FFLAGS_INTERCEPT_HOSTS)
+            self._macos_launch_warmup_saved_excluded = target
             return
         excluded_hosts = set(
             cast('set[str]', getattr(self, '_env_proxy_intercept_excluded_hosts', set[str]()))
@@ -5267,7 +5372,9 @@ class ProxyMaster:
         else:
             excluded_hosts.difference_update(CUSTOM_FFLAGS_INTERCEPT_HOSTS)
         self._env_proxy_intercept_excluded_hosts = excluded_hosts
-        self._proxy.set_intercept_excluded_hosts(excluded_hosts)
+        proxy = getattr(self, '_proxy', None)
+        if proxy is not None:
+            proxy.set_intercept_excluded_hosts(excluded_hosts)
 
     def begin_macos_launch_warmup(self, seconds: float | None = None) -> bool:
         """Keep every intercepted host on tunnel passthrough for one launch.
@@ -5287,7 +5394,7 @@ class ProxyMaster:
                 self._macos_launch_warmup_timer = None
             if self._macos_launch_warmup_saved_excluded is None:
                 self._macos_launch_warmup_saved_excluded = set(
-                    cast('set[str]', self._env_proxy_intercept_excluded_hosts)
+                    self._env_proxy_intercept_excluded_hosts
                 )
             excluded = set(self._macos_launch_warmup_saved_excluded)
             excluded.update(INTERCEPT_HOSTS)
@@ -5394,7 +5501,7 @@ class ProxyMaster:
                             'FastFlags will '
                             f"arrive on {client_name}'s 120-second dynamic refresh",
                         )
-                    self._set_linux_sober_clientsettings_passthrough(not ready)
+                    self._set_clientsettings_passthrough(not ready)
                     self.refresh_username_spoofer_interception()
                     previous_ready = ready
                 stop_event.wait(_SOBER_CUSTOM_FFLAG_POLL_SECONDS)
@@ -5574,6 +5681,7 @@ class ProxyMaster:
     def refresh_custom_fflag_interception(self) -> None:
         """Apply the current custom FastFlag proxy toggle immediately."""
         self.prime_custom_fflag_cache()
+        self._sync_clientsettings_passthrough()
         self.refresh_username_spoofer_interception()
 
     def prepare_custom_fflags_for_player_launch(self) -> None:
@@ -6150,7 +6258,10 @@ class ProxyMaster:
     def release_macos_managed_rosemary_hosts(self, generation: int) -> None:
         """Remove global redirects only for the guest that owns them."""
         with self._macos_managed_hosts_lock:
-            if generation != self._macos_managed_hosts_generation or not self._macos_managed_hosts_armed:
+            if (
+                generation != self._macos_managed_hosts_generation
+                or not self._macos_managed_hosts_armed
+            ):
                 return
             self._macos_managed_hosts_armed = False
             if not self._use_env_proxy_mode():
@@ -6165,8 +6276,10 @@ class ProxyMaster:
         ):
             log_buffer.log('Proxy', 'macOS proxy requires an opted-in managed Rosemary launch')
             return
-        if IS_MACOS and not self._use_env_proxy_mode() and not getattr(
-            self, '_macos_managed_hosts_armed', False
+        if (
+            IS_MACOS
+            and not self._use_env_proxy_mode()
+            and not getattr(self, '_macos_managed_hosts_armed', False)
         ):
             log_buffer.log('Proxy', 'macOS Hosts File routing deferred until managed Roblox launch')
             return
@@ -6709,8 +6822,12 @@ class ProxyMaster:
 
         use_linux_helper = (not env_proxy_mode) and _use_linux_privileged_helper()
         env_proxy_intercept_excluded_hosts: set[str] = set()
-        if env_proxy_mode and IS_LINUX:
-            env_proxy_intercept_excluded_hosts.update(self._linux_env_proxy_excluded_hosts())
+        if env_proxy_mode:
+            env_proxy_intercept_excluded_hosts.update(self._initial_env_proxy_excluded_hosts())
+        else:
+            # The Hosts File route cannot tunnel a host, so this only records that
+            # the launch settings tunnel does not apply to it
+            self._apply_clientsettings_launch_route(env_proxy_mode=False)
         self._env_proxy_intercept_excluded_hosts = set(env_proxy_intercept_excluded_hosts)
         listen_port = (
             MACOS_PROXY_BACKEND_PORT
@@ -6968,13 +7085,13 @@ class ProxyMaster:
         if IS_LINUX and getattr(self, '_sober_native_keylog_armed', False):
             # The native Sober libcurl keylog permits the pinned bootstrap
             # ClientSettings response to be intercepted on its first fetch.
-            self._set_linux_sober_clientsettings_passthrough(enabled=False)
+            self._set_clientsettings_passthrough(enabled=False)
             self.refresh_username_spoofer_interception()
             env_proxy_intercept_excluded_hosts -= CUSTOM_FFLAGS_INTERCEPT_HOSTS
         ready_event = getattr(self, '_env_proxy_ready', None)
         if ready_event is not None:
             ready_event.set()
-        if env_proxy_intercept_excluded_hosts:
+        if IS_LINUX and env_proxy_intercept_excluded_hosts:
             client_name = getattr(
                 self._linux_client_installation(),
                 'display_name',
@@ -6984,6 +7101,12 @@ class ProxyMaster:
                 'Proxy',
                 f'{client_name} bootstrap hosts remain tunneled even when Proxy-tab '
                 'intercept-all is enabled: '
+                f'{", ".join(sorted(env_proxy_intercept_excluded_hosts))}',
+            )
+        elif IS_MACOS and env_proxy_intercept_excluded_hosts:
+            log_buffer.log(
+                'Proxy',
+                'macOS launch: settings hosts stay tunnelled for this session: '
                 f'{", ".join(sorted(env_proxy_intercept_excluded_hosts))}',
             )
         proxy.clear_request_log()

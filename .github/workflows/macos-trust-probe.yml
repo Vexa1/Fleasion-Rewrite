@@ -61,7 +61,7 @@ jobs:
           UV_NO_PROGRESS: '1'
         run: uv sync --locked --group dev -q
 
-      - name: Launch the shipping Player under each proxy variant
+      - name: Launch the shipping Player with the settings hosts tunnelled
         if: always()
         env:
           PLAYER_OUTPUT: player-output
@@ -90,6 +90,7 @@ jobs:
             tests/test_macos_launch_warmup.py \
             tests/test_macos_rosemary_launcher.py \
             tests/test_macos_proxy_helper.py \
+            tests/test_player_forensics.py \
             tests/test_proxy_server.py \
             tests/test_tls_feature_parity.py; do
             echo "::group::$file"

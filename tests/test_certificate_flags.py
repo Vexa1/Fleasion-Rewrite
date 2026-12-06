@@ -305,7 +305,7 @@ def test_sober_arms_delayed_interception_with_custom_flags_off(
         if enabled is False:
             armed.set()
 
-    monkeypatch.setattr(proxy, '_set_linux_sober_clientsettings_passthrough', record_passthrough)
+    monkeypatch.setattr(proxy, '_set_clientsettings_passthrough', record_passthrough)
     monkeypatch.setattr(proxy, 'refresh_username_spoofer_interception', lambda: None)
     proxy._start_linux_sober_custom_fflag_timer()  # pyright: ignore[reportPrivateUsage]
     try:
