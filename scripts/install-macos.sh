@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Download, verify, install and open the published Fleasion macOS build
 #
+# Every release ships a SHA256SUMS.txt next to its assets, so this script checks
+# the download against the published checksum instead of a copy baked into it
+#
 # Usage:
-#   scripts/install-macos.sh                 install the pinned build and open it
+#   scripts/install-macos.sh                 install the newest release and open it
 #   scripts/install-macos.sh --run           exec the binary so launch errors print
 #   scripts/install-macos.sh --zip FILE      install from an already downloaded zip
+#   scripts/install-macos.sh --tag TAG       install a specific release
 #   scripts/install-macos.sh --tag TAG --sha256 HEX
 #
 # The script is idempotent: re-running it replaces the same build in place
@@ -12,20 +16,20 @@
 set -euo pipefail
 
 REPO='Vexa1/Fleasion-Rewrite'
-TAG='v2.4.2b1'
-# Recorded from the published v2.4.2b1 macOS asset
-SHA256='2e32c93fc5fc3abed329faf12f595ce0672d7a2d122b44a1840e7bcdce021d36'
+TAG='latest'
 DEST="$HOME/Applications"
 ZIP=''
 RUN=0
+SHA256=''
 SHA_SET=0
 
 usage() {
     cat <<'USAGE'
 Usage:
-  scripts/install-macos.sh                 install the pinned build and open it
+  scripts/install-macos.sh                 install the newest release and open it
   scripts/install-macos.sh --run           exec the binary so launch errors print
   scripts/install-macos.sh --zip FILE      install from an already downloaded zip
+  scripts/install-macos.sh --tag TAG       install a specific release
   scripts/install-macos.sh --tag TAG --sha256 HEX
 
 The script is idempotent: re-running it replaces the same build in place
@@ -35,6 +39,16 @@ USAGE
 fail() {
     printf 'error: %s\n' "$1" >&2
     exit 1
+}
+
+# Print the SHA-256 a release publishes for an asset, empty when it has none
+release_checksum() {
+    local name="$1" file="$2"
+    if curl -fsSL -o "$file" \
+        "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS.txt" 2>/dev/null
+    then
+        awk -v name="$name" '{ sub(/^\*/, "", $2) } $2 == name { print $1; exit }' "$file"
+    fi
 }
 
 while [ "$#" -gt 0 ]; do
@@ -50,8 +64,13 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-if [ "$TAG" != 'v2.4.2b1' ] && [ "$SHA_SET" -eq 0 ]; then
-    fail "--tag $TAG needs --sha256 HEX (only v2.4.2b1 has a recorded checksum)"
+if [ "$TAG" = 'latest' ]; then
+    TAG=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1" 2>/dev/null \
+        | grep -o '"tag_name": *"[^"]*"' \
+        | head -n 1 \
+        | sed 's/.*"\([^"]*\)"$/\1/' || true)
+    [ -n "$TAG" ] || fail 'could not resolve the newest release; pass --tag TAG'
+    printf 'Using the newest release %s\n' "$TAG"
 fi
 
 mkdir -p "$DEST"
@@ -60,6 +79,7 @@ trap 'rm -rf "$work"' EXIT
 
 if [ -n "$ZIP" ]; then
     [ -f "$ZIP" ] || fail "no such file: $ZIP"
+    asset_name=$(basename "$ZIP")
 else
     asset_path=''
     for page in \
@@ -86,6 +106,19 @@ fi
 
 printf 'Verifying SHA-256\n'
 actual=$(shasum -a 256 "$ZIP" | awk '{print $1}')
+if [ "$SHA_SET" -eq 0 ]; then
+    SHA256=$(release_checksum "$asset_name" "$work/SHA256SUMS.txt")
+    if [ -n "$SHA256" ]; then
+        printf 'Using the checksum published with %s\n' "$TAG"
+    else
+        case "$TAG" in
+            # v2.4.2b1 was published before releases carried SHA256SUMS.txt
+            v2.4.2b1) SHA256='2e32c93fc5fc3abed329faf12f595ce0672d7a2d122b44a1840e7bcdce021d36'
+                      printf 'Using the checksum recorded for %s\n' "$TAG" ;;
+        esac
+    fi
+    [ -n "$SHA256" ] || fail "release $TAG publishes no SHA-256 for $asset_name; pass --sha256 HEX"
+fi
 if [ "$actual" != "$SHA256" ]; then
     fail "checksum mismatch for $ZIP
   expected: $SHA256
