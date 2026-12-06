@@ -189,11 +189,18 @@ class CustomFFlagModifier:
         with self._delivery_state_lock:
             if generation is not None and generation != self._delivery_generation:
                 return False
+            previous_signature = self._last_fresh_response_flags
             success_at = time.monotonic()
             self._last_fresh_response_flags = delivered_signature
             self._last_response_success_at = success_at
             self._first_response_failure_at = None
             self._last_failure_log_at.clear()
+        if delivered_signature and delivered_signature != previous_signature:
+            log_buffer.log(
+                'CustomFFlags',
+                f'Delivered {len(delivered_signature)} FastFlag override(s) to the Player '
+                'in a ClientSettings response',
+            )
         return True
 
     def log_response_failure(self, key: str, message: str) -> None:

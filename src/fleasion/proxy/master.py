@@ -5339,7 +5339,13 @@ class ProxyMaster:
             modifier.set_force_ca_flag(IS_MACOS and self._custom_flags_rewrite_requested())
         if not env_proxy_mode:
             return
-        self._set_clientsettings_passthrough(not self._settings_rewrite_requested())
+        intercepting = self._settings_rewrite_requested()
+        self._set_clientsettings_passthrough(not intercepting)
+        log_buffer.log(
+            'TLS',
+            'macOS launch: settings hosts are now '
+            f'{"intercepted" if intercepting else "tunnelled"}',
+        )
 
     def _set_clientsettings_passthrough(self, enabled: bool) -> None:
         """Keep the settings hosts on the tunnel, or take them back into interception.

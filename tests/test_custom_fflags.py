@@ -1625,8 +1625,26 @@ def test_successful_client_settings_response_resets_failure_stall_timer(
     now[0] = 225.0
     modifier.log_response_failure('decode', 'second failure')
 
-    assert len(calls) == 2
-    assert calls[1][1] == 'second failure'
+    failures = [message for category, message in calls if 'Delivered' not in message]
+    assert failures == ['first failure', 'second failure']
+
+
+def test_a_delivered_flag_set_is_logged_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def _capture_log(category: str, message: str) -> None:
+        calls.append((category, message))
+
+    monkeypatch.setattr(custom_fflags_module.log_buffer, 'log', _capture_log)
+    config = SimpleNamespace(custom_fflags_enabled=True, custom_fflags={'FFlagExample': 'True'})
+    modifier = CustomFFlagModifier(config)
+
+    assert modifier.note_response_success() is True
+    assert modifier.note_response_success() is True
+
+    assert [message for _category, message in calls] == [
+        'Delivered 2 FastFlag override(s) to the Player in a ClientSettings response'
+    ]
 
 
 def test_runtime_flags_skip_members_of_disabled_fastflag_folders() -> None:
