@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from fleasion.utils import (
+    macos_rosemary_diagnostics,
     macos_rosemary_gate,
     macos_rosemary_home,
     macos_rosemary_installer,
@@ -310,7 +311,24 @@ def _managed_updater_requested(
             if exited_since is None:
                 exited_since = now
             if now - exited_since >= 3:
-                msg = 'Rosemary exited before Roblox completed its update check'
+                detail = ', '.join(
+                    f'{entry.path.name}:current={entry.current},updating={entry.updating},'
+                    f'updater_started={entry.updater_started}'
+                    for entry in logs[-3:]
+                ) or 'no new Roblox Player log files'
+                log_buffer.log(
+                    'Launcher',
+                    f'Rosemary stopped without a recognized Roblox update decision: {detail}',
+                )
+                reporter = getattr(session, 'report_exit', None)
+                if callable(reporter):
+                    reporter()
+                code = getattr(getattr(session, 'process', None), 'returncode', None)
+                status = macos_rosemary_diagnostics.exit_status(code)
+                msg = (
+                    f'Rosemary exited before Roblox completed its update check ({status}); '
+                    'see the Fleasion log for Rosemary stderr'
+                )
                 raise ManagedLaunchError(msg)
         time.sleep(0.25)
     msg = 'Roblox did not report an update decision through Rosemary'
@@ -372,6 +390,11 @@ def _external_rosemary_environment() -> dict[str, str]:
             'QML2_IMPORT_PATH',
             'QT_QPA_PLATFORM_PLUGIN_PATH',
             'QT_QPA_FONTDIR',
+            'DYLD_LIBRARY_PATH',
+            'DYLD_FALLBACK_LIBRARY_PATH',
+            'DYLD_INSERT_LIBRARIES',
+            'DYLD_FRAMEWORK_PATH',
+            'DYLD_FALLBACK_FRAMEWORK_PATH',
         }:
             env.pop(name, None)
     return env
@@ -429,8 +452,24 @@ def ensure_managed_prefix(
         raise ManagedLaunchError(msg)
 
 
+def _bundled_sdl3_directory() -> Path | None:
+    """Find Fleasion's private SDL3 runtime, never a user's Homebrew installation."""
+    if not getattr(sys, 'frozen', False):
+        return None
+    root = getattr(sys, '_MEIPASS', None)
+    directory = Path(root) / 'rosemary-libs' if isinstance(root, str) else None
+    if directory is None or not (directory / 'libSDL3.dylib').is_file():
+        msg = 'Fleasion macOS package is missing its bundled SDL3 runtime; reinstall a complete Fleasion app'
+        raise ManagedLaunchError(msg)
+    return directory
+
+
 def _rosemary_environment(proxy_url: str | None, *, runtime_executable: Path) -> dict[str, str]:
     env = _external_rosemary_environment()
+    sdl3_directory = _bundled_sdl3_directory()
+    if sdl3_directory is not None:
+        # Upstream Rosemary dlopens libSDL3.dylib by basename
+        env['DYLD_LIBRARY_PATH'] = str(sdl3_directory)
     # Never inherit unrelated host proxy settings into the managed guest
     for name in (*_proxy_environment('').keys(), 'ROSEMARY_ENVIRON'):
         env.pop(name, None)
@@ -557,6 +596,7 @@ def launch_managed(
     if macos_rosemary_memory.active_session() is not None:
         msg = 'Roblox is already running through Fleasion-managed Rosemary'
         raise ManagedLaunchError(msg)
+    _bundled_sdl3_directory()
     if announce:
         announce('Verifying the pinned Rosemary runtime...')
     selected = macos_rosemary_updates.selected_build()
@@ -665,11 +705,19 @@ def launch_managed(
                 env=_rosemary_environment(proxy_url, runtime_executable=executable),
             )
             macos_rosemary_memory.set_active_session(session)
+            phase = getattr(session, 'set_phase', None)
+            if callable(phase):
+                phase('Roblox update check')
             try:
                 update_requested = _check_managed_session(session, executable, app, probe)
             except BaseException:
+                reporter = getattr(session, 'report_exit', None)
+                if not session.running and callable(reporter):
+                    reporter()
                 _stop_owned_updating_guest(session, executable, app)
                 raise
+            if not update_requested and session.running and callable(phase):
+                phase('gameplay')
             if not update_requested:
                 if session.running:
                     log_buffer.log(
@@ -691,6 +739,8 @@ def launch_managed(
                 ),
                 None,
             )
+            if callable(phase):
+                phase('official Roblox updater handoff')
             _stop_owned_updating_guest(session, executable, app)
             if hosts_generation is not None:
                 hosts_proxy.release_macos_managed_rosemary_hosts(hosts_generation)
